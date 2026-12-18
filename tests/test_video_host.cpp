@@ -356,6 +356,96 @@ void probe_failure_cases() {
   std::filesystem::remove_all(dir);
 }
 
+// HEIC / HEIF / AVIF through the ffmpeg fallback: the sniffer routes an ftyp image brand to the mov demuxer, a
+// single-item file decodes, and a multi-item file with no primary item (a tiled / grid image) is refused instead
+// of silently returning one tile. The fixtures are small HEICs built for these tests (x265 frames wrapped in the
+// ISO-BMFF container): heic_single (one item, pitm -> it), heic_burst (two items, pitm -> the first), heic_grid
+// (two items, no pitm: ffmpeg sees two streams and neither is default), heic_truncated (heic_single cut short).
+// The sniffing and grid-refusal cases stand in for ffmpeg (missing binaries, a fake ffprobe), so they run on a
+// host without ffmpeg; the decode cases need one.
+void heic_cases() {
+  const std::string dir = std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/heic";
+  const std::string single = read_all(dir + "/heic_single.heic");
+  const std::string burst = read_all(dir + "/heic_burst.heic");
+  const std::string grid = read_all(dir + "/heic_grid.heic");
+  const std::string truncated = read_all(dir + "/heic_truncated.heic");
+  CHECK(single.size() > 1000 && burst.size() > 1000 && grid.size() > 1000 && truncated.size() > 500,
+        "the heic fixtures are present");
+  u::Image im;
+  std::string err;
+  // ---- the sniffer and the grid refusal, without any real ffmpeg ----
+  u::VideoTools missing;
+  missing.ffmpeg = missing.ffprobe = "/nonexistent/xen-fake-ffmpeg";
+  // An HEIC-brand file passes the sniffer: it reaches the probe and dies on the missing ffprobe, not on
+  // "not a readable image".
+  CHECK(!u::decode_image_ffmpeg(single, missing, 5, im, err), "heic: missing tools refuse the image");
+  CHECK(err.rfind("the image could not be probed", 0) == 0, "heic: the heic brand reached the probe (%s)", err.c_str());
+  // An AVIF brand routes the same way.
+  const std::string avifish = std::string("\x00\x00\x00\x18", 4) + "ftypavif" + std::string(4, '\0') + "avifmif1";
+  CHECK(!u::decode_image_ffmpeg(avifish, missing, 5, im, err), "avif: missing tools refuse the image");
+  CHECK(err.rfind("the image could not be probed", 0) == 0, "avif: the avif brand reached the probe (%s)", err.c_str());
+  // A video-brand ISO-BMFF (an mp4 uploaded as an image part) is still refused by the sniffer.
+  const std::string mp4ish = std::string("\x00\x00\x00\x18", 4) + "ftypiso2" + std::string(4, '\0') + "iso2isom";
+  CHECK(!u::decode_image_ffmpeg(mp4ish, missing, 5, im, err), "heic: a video-brand ftyp is refused");
+  CHECK(err == "not a readable image: unsupported format", "heic: the video-brand message stands (%s)", err.c_str());
+  // The grid refusal with a fake ffprobe reporting two video streams and no primary: the refusal fires after the
+  // probe and before any ffmpeg runs, so a missing ffmpeg binary cannot mask it.
+  const std::string tdir = (std::filesystem::temp_directory_path() / ("xen-heic-" + std::to_string(::getpid()))).string();
+  std::filesystem::create_directories(tdir);
+  const std::string fake = tdir + "/ffprobe-grid";
+  {
+    std::ofstream f(fake);
+    f << "#!/bin/sh\n"
+      << "echo '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":32,\"height\":24,\"disposition\":{\"default\":0}},"
+      << "{\"index\":1,\"codec_type\":\"video\",\"width\":32,\"height\":24,\"disposition\":{\"default\":0}}]}'\n";
+  }
+  std::filesystem::permissions(fake, std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                                        std::filesystem::perms::others_exec,
+                               std::filesystem::perm_options::add);
+  u::VideoTools notools;
+  notools.ffmpeg = "/nonexistent/xen-fake-ffmpeg";
+  notools.ffprobe = fake;
+  CHECK(!u::decode_image_ffmpeg(grid, notools, 5, im, err), "grid: the tiled image is refused");
+  CHECK(err == "tiled (grid) images are not supported", "grid: the refusal message (%s)", err.c_str());
+  std::filesystem::remove_all(tdir);
+  // ---- with a real ffmpeg ----
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  heic: %s (decode cases skipped)\n", why.c_str());
+    return;
+  }
+  // The fixture's source image is four flat quadrants (red, green, blue, yellow); the decoded pixels carry the
+  // encoder's lossy noise, so each sample allows a wide margin. quads guards the dimensions itself.
+  const auto quads = [&](const char *what) {
+    if (im.w != 64 || im.h != 48) {
+      CHECK(false, "%s: expected 64x48, got %dx%d", what, im.w, im.h);
+      return;
+    }
+    const auto at = [&](int x, int y) { return &im.rgb[3 * (static_cast<size_t>(y) * static_cast<size_t>(im.w) + x)]; };
+    const uint8_t *tl = at(8, 8), *tr = at(48, 8), *bl = at(8, 36), *br = at(48, 36);
+    CHECK(tl[0] > 140 && tl[1] < 90 && tl[2] < 90, "%s: top-left is red (%d %d %d)", what, tl[0], tl[1], tl[2]);
+    CHECK(tr[1] > 80 && tr[0] < 70 && tr[2] < 70, "%s: top-right is green (%d %d %d)", what, tr[0], tr[1], tr[2]);
+    CHECK(bl[2] > 140 && bl[0] < 90 && bl[1] < 90, "%s: bottom-left is blue (%d %d %d)", what, bl[0], bl[1], bl[2]);
+    CHECK(br[0] > 180 && br[1] > 180 && br[2] < 90, "%s: bottom-right is yellow (%d %d %d)", what, br[0], br[1], br[2]);
+  };
+  const bool ok1 = u::decode_image_ffmpeg(single, tools, 10, im, err);
+  CHECK(ok1, "heic: a single-item HEIC decodes (%s)", err.c_str());
+  CHECK(im.w == 64 && im.h == 48, "heic: decoded %dx%d", im.w, im.h);
+  quads("heic single");
+  // A two-item HEIC with a primary decodes the primary's pixels (the fixture's second item is flat magenta): the
+  // default disposition picks the stream, not the file order's accident.
+  const bool ok2 = u::decode_image_ffmpeg(burst, tools, 10, im, err);
+  CHECK(ok2, "heic: a multi-item HEIC decodes (%s)", err.c_str());
+  quads("heic burst");
+  // A two-item HEIC with no primary (a tiled / grid image) is refused, not returned as one tile.
+  CHECK(!u::decode_image_ffmpeg(grid, tools, 10, im, err), "heic: the grid fixture is refused");
+  CHECK(err == "tiled (grid) images are not supported", "heic: the grid message (%s)", err.c_str());
+  // A truncated HEIC fails at the probe, not as a format the server does not know.
+  CHECK(!u::decode_image_ffmpeg(truncated, tools, 10, im, err), "heic: the truncated file is refused");
+  CHECK(err.rfind("the image could not be probed", 0) == 0, "heic: the truncated file fails at the probe (%s)", err.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -371,6 +461,7 @@ int main(int argc, char **argv) {
   long_video_cases();
   security_cases();
   probe_failure_cases();
+  heic_cases();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -115,6 +115,15 @@ std::string forced_image_demuxer(std::string_view b) {
   // string_view of length 4 — the const char* overload of compare stops at the embedded NUL ("II*") and never matches.
   if (b.compare(0, 4, std::string_view("II*\0", 4)) == 0 || b.compare(0, 4, std::string_view("MM\0*", 4)) == 0)
     return "tiff_pipe";
+  // ISO-BMFF image containers: an ftyp whose major brand is an HEIF / HEIC or AVIF one. The mov demuxer reads
+  // them and maps the item's HEVC or AV1 track; a video-brand ftyp (iso2, isom, mp41, avc1 ...) is not an image
+  // and stays refused — the video path's forced_demuxer above takes those.
+  if (b.size() >= 12 && b.compare(4, 4, "ftyp") == 0) {
+    static const std::string_view kImageBrands[] = {"heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1", "avis", "avif"};
+    const std::string_view brand = b.substr(8, 4);
+    for (const std::string_view &ib : kImageBrands)
+      if (brand == ib) return "mov";
+  }
   return {};
 }
 
@@ -410,8 +419,9 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
     std::string text, ptail, perr;
     bool pok = false;
     const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-protocol_whitelist", kProtocolWhitelist,
-                                            "-f", demuxer, "-select_streams", "v:0",
-                                            "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
+                                            "-f", demuxer,
+                                            "-show_entries", "stream=codec_type,width,height:stream_disposition=default",
+                                            "-of", "json", "/proc/self/fd/3"};
     if (!run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
       if (perr.find("deadline") != std::string::npos)
         return err = "probing the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s", false;
@@ -424,8 +434,25 @@ bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, doub
     if (!pok || !json::parse(text, v)) return err = "the image could not be probed: the stream is unreadable", false;
     const json::Value *streams = v.get_array("streams");
     if (!streams || streams->arr.empty()) return err = "the image could not be probed: no video stream", false;
-    const int w = static_cast<int>(number_of(streams->arr[0].get("width")));
-    const int h = static_cast<int>(number_of(streams->arr[0].get("height")));
+    // The stream to decode: the one flagged default, else the only video stream. A file with several video
+    // streams and no default is a grid (a tiled image): ffmpeg would silently return one tile, so refuse it.
+    int video_streams = 0;
+    const json::Value *primary = nullptr, *only_video = nullptr;
+    for (const json::Value &s : streams->arr) {
+      const std::string *ct = s.get_string("codec_type");
+      if (!ct || *ct != "video") continue;
+      ++video_streams;
+      only_video = &s;
+      const json::Value *disp = s.get_object("disposition");
+      const json::Value *dflt = disp ? disp->get("default") : nullptr;
+      if (dflt && number_of(dflt) > 0 && !primary) primary = &s;
+    }
+    if (!primary) {
+      if (video_streams > 1) return err = "tiled (grid) images are not supported", false;
+      primary = only_video ? only_video : &streams->arr[0];  // one stream, or none typed: the first, as before
+    }
+    const int w = static_cast<int>(number_of(primary->get("width")));
+    const int h = static_cast<int>(number_of(primary->get("height")));
     if (w <= 0 || h <= 0) return err = "the image could not be probed: its dimensions are unknown", false;
     if (static_cast<int64_t>(w) * h > kImageMaxPixels)
       return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;

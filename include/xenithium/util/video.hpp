@@ -44,7 +44,7 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
 bool decode_video_frames(const std::string &bytes, const VideoTools &tools, const std::vector<int64_t> &indices, double timeout_s,
                          const std::function<bool(size_t, Image &&)> &on_frame, size_t &delivered, std::string &err);
 
-// Decodes one still image of a format the native decoders do not read (WebP, GIF, BMP, TIFF, ...): ffprobe reads
+// Decodes one still image of a format the native decoders do not read (WebP, GIF, BMP, TIFF, HEIC, ...): ffprobe reads
 // the dimensions first — an image past the pixel cap is refused before ffmpeg allocates for it — ffmpeg writes the
 // first frame as PNG and the native PNG decoder finishes it, so the pixels rules (alpha over white, the cap) are
 // the ones every PNG upload follows. false + err when the image cannot be read.
