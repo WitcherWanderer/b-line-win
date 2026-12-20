@@ -1,5 +1,11 @@
 # B-Line: High-Throughput Local LLM Inference for Intel Arc Pro
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg?style=for-the-badge&logo=c%2B%2B)](https://en.wikipedia.org/wiki/C%2B%2B20)
+[![Intel SYCL / ESIMD](https://img.shields.io/badge/Compute-SYCL%20%2F%20ESIMD-0071C5.svg?style=for-the-badge&logo=intel)](https://www.intel.com/content/www/us/en/developer/tools/oneapi/overview.html)
+[![Arc Pro B-Series](https://img.shields.io/badge/Hardware-Arc%20Pro%20B--Series-0071C5.svg?style=for-the-badge)](https://www.intel.com/content/www/us/en/products/details/discrete-gpus/arc.html)
+[![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white)](compose.yaml)
+
 > Native C++20 / SYCL / ESIMD / XMX inference engine and OpenAI-compatible server for **Intel Arc Pro B70 / B65 / B60**, supporting **Muse-Glimmer 1.5**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **DeepSeek-V4.1**, and **Mistral NemoChonk**.
 > Docs: [Muse-Glimmer 1.5 (`v1.4.1`)](docs/muse-gpu-preview.md) · [Qwen4](docs/qwen4-35b-a3b.md) · [Qwen3.8](docs/qwen38.md) · [Release Conditions](docs/RELEASE-CONDITIONS.md) · [Changelog](CHANGES.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE).
 
@@ -248,43 +254,9 @@ cards span multiple root complexes (or topology cannot be read), it **automatica
 
 ---
 
-<div align="center">
+## ⚡ Engine Highlights & Upstream Reference Benchmarks
 
-
-<h1>
-    <img src="media/logo.svg" alt="Xenithium" width="420" />
-</h1>
-
-<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
-Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
-
-<p align="center">
-  <a href="#-support--donations">
-    <img src="https://img.shields.io/badge/💖_Support_Development-Donate_Crypto-ff3366?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support & Donate" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge" alt="License"></a>
-  <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg?style=for-the-badge&logo=c%2B%2B" alt="C++20"></a>
-  <a href="https://www.intel.com/content/www/us/en/developer/tools/oneapi/overview.html"><img src="https://img.shields.io/badge/Compute-SYCL%20%2F%20ESIMD-0071C5.svg?style=for-the-badge&logo=intel" alt="Intel SYCL"></a>
-  <a href="https://www.intel.com/content/www/us/en/products/details/discrete-gpus/arc.html"><img src="https://img.shields.io/badge/Hardware-Arc%20Pro%20B--Series-0071C5.svg?style=for-the-badge" alt="Hardware"></a>
-  <a href="compose.yaml"><img src="https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
-</p>
-
-<p align="center">
-  <a href="#-quick-start"><b>Quick Start</b></a> •
-  <a href="#-performance-benchmarks"><b>Performance</b></a> •
-  <a href="#-supported-models"><b>Supported Models</b></a> •
-  <a href="#-documentation-index"><b>Docs</b></a> •
-  <a href="#-support--donations"><b>Donate</b></a>
-</p>
-
-</div>
-
----
-
-## ⚡ Key Highlights
+B-Line's native C++20 / SYCL / ESIMD / XMX core supports 1-, 2-, and 4-GPU execution on Intel Arc Pro B70, B65, and B60 GPUs with zero Python runtime dependency.
 
 - **⚡ Native GPU performance:** SYCL + ESIMD kernels compiled ahead of time for `bmg`, direct Level Zero queues, and low-overhead multi-GPU tensor parallelism.
 - **🐍 Fully native runtime:** C++20 inference, tokenizer, Jinja template interpreter, reasoning and tool-call parsers, and GPU samplers — no Python runtime dependency.
