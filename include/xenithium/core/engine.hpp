@@ -103,7 +103,7 @@ bool load_generation_defaults(const std::string& model_dir, SamplingParams& sp, 
 // One request's output for one step. MTP depth 3 accepts at most 4 tokens per step;
 // the inline array keeps the per-step path free of allocations.
 struct Event {
-  static constexpr int kMaxTokens = 16;  // a step's tokens for one request (a 16-row verify keeps up to 16)
+  static constexpr int kMaxTokens = 128;  // a step's tokens for one request (up to 128-row copy-lookup verify)
   uint64_t id = 0;
   uint8_t n = 0;
   int32_t tokens[kMaxTokens] = {};
@@ -211,6 +211,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  // No pool: the context the slots hold now and what they can (StepModel::kv_fill_tokens; -1 = the model does not say).
+  int64_t kv_fill_tokens = -1, kv_slot_tokens = 0;
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they

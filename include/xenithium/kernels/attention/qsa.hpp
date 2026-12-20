@@ -88,7 +88,7 @@ namespace xenithium::kernels {
 
 using qsa_bf16 = sycl::ext::oneapi::bfloat16;
 
-enum class QsaKv : uint8_t { bf16, i8, i8v4 };  // i8v4: K int8, V int4
+enum class QsaKv : uint8_t { bf16, i8, i8v4, i4 };  // i8v4: K int8, V int4; i4: K & V int4 g64 asym (bf16 s,z)
 // How the cards that hold the same kv head store its KV (above): `heads` = each holds all of its tokens, `tokens` = they
 // split the tokens (two cards per kv head only).
 enum class QsaKvSplit : uint8_t { heads, tokens };

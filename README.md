@@ -6,7 +6,7 @@
 > [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md) · Qwen3.8: [docs/qwen38.md](docs/qwen38.md) · Muse-Glimmer 1.5 (GPU preview): [docs/muse-gpu-preview.md](docs/muse-gpu-preview.md) · CPU preview: [docs/muse-glimmer.md](docs/muse-glimmer.md) · Licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE).
 > The title, Quick Start, and the B-Line sections below are ours; the rest of this README (from the Xenithium logo on) is upstream's (originally titled "Xenithium"), with minor B-Line additions noted inline.
 
-[Quick Start](#-quick-start) · [Connect your tools](docs/connect.md) · [Qwen4 results](#qwen4-35b-a3b-on-intel-arc-pro-b70-b-line) · [Qwen3.8 results](#qwen38-flash-next-on-intel-arc-pro-b70-b-line) · [Supported Models](#-supported-models) · [Docs](#-documentation-index)
+[Quick Start](#-quick-start) · [Connect your tools](docs/connect.md) · [Release Conditions](docs/RELEASE-CONDITIONS.md) · [Qwen4 results](#qwen4-35b-a3b-on-intel-arc-pro-b70-b-line) · [Qwen3.8 results](#qwen38-flash-next-on-intel-arc-pro-b70-b-line) · [Supported Models](#-supported-models) · [Docs](#-documentation-index)
 
 ## 🚀 Quick Start
 

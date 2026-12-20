@@ -13,6 +13,8 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -483,6 +485,220 @@ size_t onednn_words_differ(sycl::queue &q, const void *x, const void *y, int par
   uint32_t h = 0;
   q.memcpy(&h, cnt, 4).wait();
   return h;
+}
+
+namespace {
+class OneDnnQatCorrPrep;
+class OneDnnQatQuantRs;
+
+inline int qat_ng_pad(int k) {
+  const int ng = k / 256;
+  return (ng + 15) & ~15;
+}
+
+struct QatPfProf {
+  bool on = false;
+  double qrs_ms = 0.0;
+  double main_ms = 0.0;
+  double corr_ms = 0.0;
+  uint64_t qrs_calls = 0;
+  uint64_t gemm_calls = 0;
+};
+
+QatPfProf &qat_prof() {
+  static QatPfProf p = [] {
+    QatPfProf x;
+    const char *v = std::getenv("XEN_MUSE_PF_PROF");
+    x.on = v && std::string(v) != "0";
+    if (x.on) std::atexit(onednn_qat_g256_prof_dump);
+    return x;
+  }();
+  return p;
+}
+
+dnnl::matmul &prim_qat_main(Dev &d, int m, int n, int k, int ldc) {
+  const std::string kk = key("qat_main", {m, n, k, ldc});
+  auto it = d.prims.find(kk);
+  if (it != d.prims.end()) return it->second;
+  dnnl::primitive_attr attr;
+  attr.set_scales(DNNL_ARG_SRC, 3, {1, 256}, dt::f32);
+  attr.set_scales(DNNL_ARG_WEIGHTS, 3, {256, 1}, dt::f16);
+  const dnnl::memory::desc smd({m, k}, dt::s8, tag::ab);
+  const dnnl::memory::desc wmd({k, n}, dt::s4, tag::ba);
+  const dnnl::memory::desc dmd({m, n}, dt::f32, dnnl::memory::dims{ldc, 1});
+  dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd, attr);
+  return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
+}
+
+dnnl::matmul &prim_bf16_nk(Dev &d, int m, int n, int k, int ldc) {
+  const std::string kk = key("bf16_nk", {m, n, k, ldc});
+  auto it = d.prims.find(kk);
+  if (it != d.prims.end()) return it->second;
+  const dnnl::memory::desc smd({m, k}, dt::bf16, tag::ab);
+  const dnnl::memory::desc wmd({k, n}, dt::bf16, tag::ba);
+  const dnnl::memory::desc dmd({m, n}, dt::f32, dnnl::memory::dims{ldc, 1});
+  dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd);
+  return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
+}
+
+dnnl::matmul &prim_qat_corr(Dev &d, int m, int n, int ng, int ldc) {
+  const std::string kk = key("qat_corr", {m, n, ng, ldc});
+  auto it = d.prims.find(kk);
+  if (it != d.prims.end()) return it->second;
+  dnnl::primitive_attr attr;
+  dnnl::post_ops po;
+  po.append_sum(1.0f);
+  attr.set_post_ops(po);
+  const dnnl::memory::desc smd({m, ng}, dt::bf16, tag::ab);
+  const dnnl::memory::desc wmd({ng, n}, dt::bf16, tag::ab);
+  const dnnl::memory::desc dmd({m, n}, dt::f32, dnnl::memory::dims{ldc, 1});
+  dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd, attr);
+  return d.prims.emplace(kk, dnnl::matmul(pd)).first->second;
+}
+}  // namespace
+
+void onednn_qat_g256_prof_dump() {
+  QatPfProf &p = qat_prof();
+  if (!p.on || (p.qrs_calls == 0 && p.gemm_calls == 0)) return;
+  const double tot = p.qrs_ms + p.main_ms + p.corr_ms;
+  std::fprintf(stderr,
+               "onednn_pf_prof: qrs=%.2f ms (%llu calls) main=%.2f ms corr=%.2f ms (%llu gemms) total=%.2f ms\n",
+               p.qrs_ms, static_cast<unsigned long long>(p.qrs_calls),
+               p.main_ms, p.corr_ms, static_cast<unsigned long long>(p.gemm_calls), tot);
+  std::fflush(stderr);
+}
+
+sycl::event onednn_qat_g256_repack(sycl::queue &q, const uint8_t *w_blocks, const sycl::half *s, const sycl::half *o,
+                                   int n, int k, uint8_t *w_ba_s4, bf16 *corr_bf16) {
+  if (n % 16 || k % 256) throw std::invalid_argument("onednn_qat_g256_repack: n % 16, k % 256");
+  repack(q, w_blocks, n, k, w_ba_s4);
+  const int ng = k / 256;
+  const int ng_pad = qat_ng_pad(k);
+  const size_t cnt = static_cast<size_t>(ng_pad) * n;
+  return q.parallel_for<OneDnnQatCorrPrep>(sycl::range<1>(cnt), [=](sycl::id<1> id) {
+    const size_t idx = id[0];
+    const int g = static_cast<int>(idx / static_cast<size_t>(n));
+    if (g < ng) {
+      corr_bf16[idx] = static_cast<bf16>((static_cast<float>(o[idx]) + 8.0f) * static_cast<float>(s[idx]));
+    } else {
+      corr_bf16[idx] = static_cast<bf16>(0.0f);
+    }
+  });
+}
+
+sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, int k, int8_t *aq, float *sa, bf16 *rs_bf16) {
+  if (k % 256) throw std::invalid_argument("onednn_qat_g256_quant_rowsum: k % 256");
+  const int ng = k / 256;
+  const int ng_pad = qat_ng_pad(k);
+  QatPfProf &p = qat_prof();
+  std::chrono::steady_clock::time_point t0;
+  if (p.on) {
+    q.wait();
+    t0 = std::chrono::steady_clock::now();
+  }
+  constexpr int kWg = 64;
+  auto ev = q.parallel_for<OneDnnQatQuantRs>(sycl::nd_range<1>(static_cast<size_t>(m) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
+    const size_t grp = it.get_group(0);
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const int r = static_cast<int>(grp / ng);
+    const int g = static_cast<int>(grp % ng);
+    const bf16 *src = a + static_cast<size_t>(r) * k + static_cast<size_t>(g) * 256;
+    float v[4];
+    float lamax = 0.0f, lsum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float x = static_cast<float>(src[lid * 4 + i]);
+      v[i] = x;
+      const float ax = sycl::fabs(x);
+      if (ax > lamax) lamax = ax;
+      lsum += x;
+    }
+    const float amax = sycl::reduce_over_group(it.get_group(), lamax, sycl::maximum<float>());
+    const float rsum = sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+    const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    if (lid == 0) {
+      sa[grp] = s;
+      const size_t row_off = static_cast<size_t>(r) * ng_pad;
+      rs_bf16[row_off + g] = static_cast<bf16>(rsum);
+      if (g == 0) {
+        for (int gp = ng; gp < ng_pad; ++gp) rs_bf16[row_off + gp] = static_cast<bf16>(0.0f);
+      }
+    }
+    int8_t *dst = aq + static_cast<size_t>(r) * k + static_cast<size_t>(g) * 256 + lid * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float qv = sycl::rint(v[i] * inv);
+      if (qv > 127.0f) qv = 127.0f;
+      if (qv < -127.0f) qv = -127.0f;
+      dst[i] = static_cast<int8_t>(static_cast<int>(qv));
+    }
+  });
+  if (p.on) {
+    ev.wait();
+    std::lock_guard<std::mutex> lk(g_mu);
+    p.qrs_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    p.qrs_calls += 1;
+  }
+  return ev;
+}
+
+sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs_bf16,
+                                 const uint8_t *w_ba_s4, const sycl::half *s256, const bf16 *corr_bf16, float *out, int ldc) {
+  if (n % 16 || k % 256) throw std::invalid_argument("onednn_qat_g256_gemm: n % 16, k % 256");
+  const int ng = k / 256;
+  const int ng_pad = qat_ng_pad(k);
+  QatPfProf &p = qat_prof();
+  std::lock_guard<std::mutex> lk(g_mu);
+  Dev &d = dev_of(q);
+  auto mk = [&](const dnnl::memory::desc &md, const void *ptr) {
+    return dnnl::sycl_interop::make_memory(md, d.eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(ptr));
+  };
+  auto &mm_main = prim_qat_main(d, m, n, k, ldc);
+  std::unordered_map<int, dnnl::memory> args_main{
+      {DNNL_ARG_SRC, mk(dnnl::memory::desc({m, k}, dt::s8, tag::ab), aq)},
+      {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({k, n}, dt::s4, tag::ba), w_ba_s4)},
+      {DNNL_ARG_DST, mk(dnnl::memory::desc({m, n}, dt::f32, dnnl::memory::dims{ldc, 1}), out)},
+      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, mk(dnnl::memory::desc({m, ng}, dt::f32, tag::ab), sa)},
+      {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({ng, n}, dt::f16, tag::ab), s256)}};
+  std::chrono::steady_clock::time_point t0, t1;
+  if (p.on) {
+    q.wait();
+    t0 = std::chrono::steady_clock::now();
+  }
+  dnnl::sycl_interop::execute(mm_main, d.st, args_main);
+  if (p.on) {
+    q.wait();
+    t1 = std::chrono::steady_clock::now();
+    p.main_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+  auto &mm_corr = prim_qat_corr(d, m, n, ng_pad, ldc);
+  std::unordered_map<int, dnnl::memory> args_corr{
+      {DNNL_ARG_SRC, mk(dnnl::memory::desc({m, ng_pad}, dt::bf16, tag::ab), rs_bf16)},
+      {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({ng_pad, n}, dt::bf16, tag::ab), corr_bf16)},
+      {DNNL_ARG_DST, mk(dnnl::memory::desc({m, n}, dt::f32, dnnl::memory::dims{ldc, 1}), out)}};
+  auto ev = dnnl::sycl_interop::execute(mm_corr, d.st, args_corr);
+  if (p.on) {
+    q.wait();
+    p.corr_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    p.gemm_calls += 1;
+  }
+  return ev;
+}
+
+sycl::event onednn_bf16_gemm(sycl::queue &q, int m, int n, int k, const bf16 *a, const bf16 *b_nk, float *out, int ldc) {
+  if (m < 1 || n < 1 || k < 1 || ldc < n) throw std::invalid_argument("onednn_bf16_gemm: invalid dims");
+  std::lock_guard<std::mutex> lk(g_mu);
+  Dev &d = dev_of(q);
+  auto mk = [&](const dnnl::memory::desc &md, const void *ptr) {
+    return dnnl::sycl_interop::make_memory(md, d.eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(ptr));
+  };
+  auto &mm = prim_bf16_nk(d, m, n, k, ldc);
+  std::unordered_map<int, dnnl::memory> args{
+      {DNNL_ARG_SRC, mk(dnnl::memory::desc({m, k}, dt::bf16, tag::ab), a)},
+      {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({k, n}, dt::bf16, tag::ba), b_nk)},
+      {DNNL_ARG_DST, mk(dnnl::memory::desc({m, n}, dt::f32, dnnl::memory::dims{ldc, 1}), out)}};
+  return dnnl::sycl_interop::execute(mm, d.st, args);
 }
 
 }  // namespace xenithium:kernels

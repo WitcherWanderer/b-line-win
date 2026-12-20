@@ -165,4 +165,46 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }
 
+void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w, const float *bias, VitAct act,
+                    const float *res, float *out, int ldo) {
+  static std::mutex cpu_mu;
+  struct CpuCtx {
+    dnnl::engine eng;
+    dnnl::stream st;
+    std::map<std::tuple<int, int, int, int, int, int, int>, dnnl::matmul> mm;
+    CpuCtx() : eng(dnnl::engine::kind::cpu, 0), st(eng) {}
+  };
+  std::lock_guard<std::mutex> lk(cpu_mu);
+  static CpuCtx ctx;
+  const md amd({m, k}, dt::f32, dnnl::memory::dims{lda, 1});
+  const md wmd({k, n}, dt::f32, tag::ba);
+  const md bmd({1, n}, dt::f32, tag::ab);
+  const md omd({m, n}, dt::f32, dnnl::memory::dims{ldo, 1});
+  const auto key = std::make_tuple(m, n, k, lda, ldo, static_cast<int>(act) | (bias ? 8 : 0), res ? 1 : 0);
+  auto it = ctx.mm.find(key);
+  if (it == ctx.mm.end()) {
+    if (ctx.mm.size() >= 128) ctx.mm.clear();
+    dnnl::primitive_attr attr;
+    dnnl::post_ops po;
+    if (act == VitAct::gelu_tanh) po.append_eltwise(dnnl::algorithm::eltwise_gelu_tanh, 0.f, 0.f);
+    if (act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
+    if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
+    attr.set_post_ops(po);
+    const dnnl::matmul::primitive_desc pd =
+        bias ? dnnl::matmul::primitive_desc(ctx.eng, amd, wmd, bmd, omd, attr)
+             : dnnl::matmul::primitive_desc(ctx.eng, amd, wmd, omd, attr);
+    it = ctx.mm.emplace(key, dnnl::matmul(pd)).first;
+  }
+  std::unordered_map<int, dnnl::memory> args = {
+      {DNNL_ARG_SRC, dnnl::memory(amd, ctx.eng, const_cast<float *>(a))},
+      {DNNL_ARG_WEIGHTS, dnnl::memory(wmd, ctx.eng, const_cast<float *>(w))},
+      {DNNL_ARG_DST, dnnl::memory(omd, ctx.eng, out)},
+  };
+  if (bias) args[DNNL_ARG_BIAS] = dnnl::memory(bmd, ctx.eng, const_cast<float *>(bias));
+  if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] =
+      dnnl::memory(omd, ctx.eng, const_cast<float *>(res));
+  it->second.execute(ctx.st, args);
+  ctx.st.wait();
+}
+
 }  // namespace xenithium::kernels

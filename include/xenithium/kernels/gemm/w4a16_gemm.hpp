@@ -179,6 +179,20 @@ bool w4a16_pf_dequant();
 // R 16 HALF. The body is pipelined (next stage's weights in registers during the DPAS, 2 groups per barrier, 4 for
 // gate|up; A one call ahead); every shape gives the same bits. The served default for qwen35 (server
 // XEN_PREFILL_W4=a8).
+// QAT g256 W4A8 prefill (the official Meta INT4 checkpoint: w = (q + offset) * scale per (row, 256-k group); codes in
+// the W4 blocks, fp16 scales and offsets [k/256][n]). A is quantised per (row, 128-k group) to int8 (row_quant.hpp's
+// rule) with its row sums per 128-k group; the s8 x s4 DPAS give sum a (q - 8) per 128-k group and the fold is ONCE per
+// 128-k group: acc += ( float(sum) + (8 + offset) * asum ) * (scale * a_scale), groups in order. Plain GEMM only (the
+// fused GLU [gate|up] is one n = 2 I matrix whose tiles order gate then up, as the QAT pack stores it). Needs the A8
+// scratch (w4a16_pf_a8_reserve; independent of w4a16_pf_set_a8). shape -1 = by m (8 x 4 R 16 up to 96 rows, else 32 x 2 R 8).
+// QAT g256 W4A8 prefill (the official Meta INT4 checkpoint: w = (q + offset) * scale per (row, 256-k group); codes in
+// the W4 blocks, fp16 scales and offsets [k/256][n]). A is quantised per (row, 128-k group) to int8 (row_quant.hpp's
+// rule) with its row sums per 128-k group; the s8 x s4 DPAS give sum a (q - 8) per 128-k group and the fold is ONCE per
+// 128-k group: acc += ( float(sum) + (8 + offset) * asum ) * (scale * a_scale), groups in order. Plain GEMM only (the
+// fused GLU [gate|up] is one n = 2 I matrix whose tiles order gate then up, as the QAT pack stores it). Needs the A8
+// scratch (w4a16_pf_a8_reserve; independent of w4a16_pf_set_a8). shape -1 = by m (8 x 4 R 16 up to 96 rows, else 32 x 2 R 8).
+sycl::event w4a8_qat_pf(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, const uint8_t *w_packed, const sycl::half *scales,
+                        const sycl::half *offsets, float *c, int n, int k, int shape = -1);
 void w4a16_pf_set_a8(bool on);
 bool w4a16_pf_a8();
 void w4a16_pf_set_a8_shape(int shape);

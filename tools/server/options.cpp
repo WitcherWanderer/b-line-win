@@ -22,7 +22,7 @@
 //   slots x context. qwen38: N = a pool of N tokens for the slots and the drafter, allocated before the hot-expert
 //   placement (VRAM not held for idle contexts goes to hot experts); auto = min(slots, 4) contexts of at most the
 //   trained positions each, at least one --context. A full pool preempts the youngest request.
-// --kv int8|bf16|int8-v4|fp16 [int8] (fp16 only for NemoChonk Preview) the KV cache's precision. int8-v4 (qwen38 and the dense 27B): K int8, V int4 with a
+// --kv int8|bf16|int8-v4|fp16|int4 [int8] (fp16 only for NemoChonk Preview; int4 for Muse) the KV cache's precision. int8-v4 (qwen38 and the dense 27B): K int8, V int4 with a
 //   bf16 scale per 32 dims; on qwen38 it frees VRAM per card for hot experts at a 524,288-token pool. A numerics
 //   change; llama / flint refuse it.
 // --kv-split heads|tokens [heads] qwen38 on four cards: how the two cards of a kv head store its KV. heads = both hold
@@ -329,7 +329,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--context", "N", i64(o.context)},
       {"--max-output-tokens", "N", [&o](const std::string &v) { o.max_output_tokens = parse_nonnegative_int(v.c_str()); }},
       {"--kv-pool-tokens", "auto|N", str(kv_pool)},
-      {"--kv", "int8|bf16|int8-v4|int8-v4h|fp16", str(o.kv)},
+      {"--kv", "int8|bf16|int8-v4|int8-v4h|fp16|int4", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
       {"--reserve", "GIB", f64(o.reserve_gib)},
       {"--tp", "1|2|4", i32(o.tp)},
@@ -427,6 +427,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
+      {"--copy-lookup", "0|1", i32(o.copy_lookup)},
       {"--conf-rows", "0|1", i32(o.conf_rows)},
       // adapters
       {"--lora", "DIR", str(o.lora)},
@@ -448,6 +449,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--thinking-end-str", "STR", str(o.thinking_end_str)},
       // image input
       {"--vision", "0|1", i32(o.vision)},
+      {"--vision-model", "DIR", str(o.vision_model)},
+      {"--vision-cpu", "0|1", i32(o.vision_cpu)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
       {"--vision-images", "N", i32(o.vision_images)},
       {"--media-urls", "0|1", i32(o.media_urls)},
@@ -558,7 +561,7 @@ int validate(const serve::Options &o) {
   if (o.max_output_tokens < 0)
     return bad("--max-output-tokens / XEN_MAX_OUTPUT_TOKENS takes a nonnegative integer (0 = off)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "fp16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "fp16", "int8-v4", "int8-v4h", "int4"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast", "w8a16"}) ||
@@ -569,8 +572,8 @@ int validate(const serve::Options &o) {
     return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, on one or two cards up to 32 with XEN_SLOTS_WIDE=1 and --step-rows 32; llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --decode-moe-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast|w8a16, --decode-moe auto|w4a8|w4a16|w8a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
   if (o.drafter_defer < 0 || (o.drafter_defer > 0 && o.drafter_defer < 8) || o.drafter_defer > 512 || !(o.drafter_cut >= 0 && o.drafter_cut < 1) ||
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
-      o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
-    return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
+      o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 31)
+    return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..31 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
@@ -626,6 +629,7 @@ int validate(const serve::Options &o) {
   if (o.adaptive_depth != 0 && o.adaptive_depth != 1) return bad("--adaptive-depth takes 0 or 1");
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
+  if (o.copy_lookup != 0 && o.copy_lookup != 1) return bad("--copy-lookup takes 0 or 1");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
@@ -659,8 +663,8 @@ int validate(const serve::Options &o) {
   if (o.markup_guard != 0 && o.markup_guard != 1) return bad("--markup-guard takes 0 or 1 (XEN_MARKUP_GUARD the same)");  // q38-sec
   if (o.max_body_bytes == 0 || o.max_body_bytes < -1)
     return bad("--max-body-bytes takes -1 (no limit) or a positive byte count (XEN_MAX_BODY_BYTES the same)");
-  if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
-    return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
+  if ((o.vision != 0 && o.vision != 1) || (o.vision_cpu != 0 && o.vision_cpu != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
+    return bad("--vision / --vision-cpu take 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
     return bad("--media-urls takes 0 or 1, --media-timeout 0 < S <= 600 seconds");
   if (o.video_max_pixels < 65536 || o.video_max_pixels > 268435456 || !(o.video_fps > 0 && o.video_fps <= 30))
@@ -802,6 +806,14 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_DECODE_MOE_WIRE"); v && v[0] != '\0') o.decode_moe_wire = v;
     if (!given("--q38-drafter-int4"))
       if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
+    if (!given("--copy-lookup"))
+      if (const char *v = std::getenv("XEN_MUSE_COPY_LOOKUP"); v && v[0] != '\0') o.copy_lookup = bit(v);
+    if (!given("--vision"))
+      if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') o.vision = bit(v);
+    if (!given("--vision-cpu"))
+      if (const char *v = std::getenv("XEN_MUSE_VISION_CPU"); v && v[0] != '\0') o.vision_cpu = bit(v);
+    if (!given("--vision-model") && o.vision_model.empty())
+      if (const char *v = std::getenv("XEN_MUSE_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
     if (!given("--prefix-live"))
       if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
     if (!given("--prefill-graphs"))

@@ -191,6 +191,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.adaptive_depth = o.adaptive_depth != 0;
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
+  bc.copy_lookup = o.copy_lookup != 0;
   bc.conf_rows = o.conf_rows != 0;
   bc.conf_logit_bins = bc.conf_rows && xenithium::util::env_flag("XEN_CONF_LOGIT_BINS");  // env only, off by default
   if (bc.conf_logit_bins) std::fprintf(stderr, "server: rows by the drafts' confidence: draft probabilities in 16 logit bins (XEN_CONF_LOGIT_BINS)\n");
@@ -441,9 +442,9 @@ int server_main(int argc, char **argv) {
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
-  if (backend) {  // What the model runs on (GET /v1/models): its cards and TP width
+  if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width
     scfg.devices = backend->devices();
-    scfg.tensor_parallel = backend->layer_split() ? 1 : static_cast<int>(scfg.devices.size());
+    scfg.tensor_parallel = static_cast<int>(scfg.devices.size());
   }
   scfg.build = xenithium::build_rev();  // what it runs
   scfg.oneapi = oneapi_version();

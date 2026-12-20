@@ -37,6 +37,8 @@ int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
 // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off.
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint";
+  if (o.kv == "int4")
+    throw serve::OptionError("--kv int4 is built for arch muse; arch " + std::string(arch_id) + " takes int8|bf16|int8-v4|int8-v4h");
   if (o.kv == "int8-v4h" && (llama || flint))
     throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B's attention; arch " + std::string(arch_id) + " takes int8|bf16");
   const bool v4h = o.kv == "int8-v4h";
