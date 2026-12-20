@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 // xenithium-server's options: the flag table, the shared validation and the help text. Model-specific resolution (an
 // arch's `auto` values, the options it ignores) is in its serving backend (src/arch/<id>/serve.cpp).
@@ -112,7 +113,8 @@
 //   call in parts)
 // --vision 0|1 [0] image input: the checkpoint's vision tower loaded, image_url parts (data: URLs, PNG / JPEG) accepted
 //   by /v1/chat/completions --vision-max-pixels N [1048576] an image is scaled down to at most N pixels (1M ~ 1,024
-//   tokens) --vision-images N [16] largest images the image rows hold at once
+//   tokens) --vision-min-pixels N [0 = the checkpoint's] a smaller image is scaled up to at least N pixels
+//   --vision-images N [16] largest images the image rows hold at once
 // --media-urls 0|1 [1] media parts may name http:// / https:// URLs, fetched by the server (https through the
 //   system's libssl.so.3 when present); 0 = data: URLs only --media-domains LIST [any] comma-separated host names a URL
 //   may name (every redirect hop too) --media-timeout S [30] one fetch
@@ -449,6 +451,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
+      {"--vision-min-pixels", "N", i64(o.vision_min_pixels)},
       {"--vision-images", "N", i32(o.vision_images)},
       {"--media-urls", "0|1", i32(o.media_urls)},
       {"--media-domains", "LIST", str(o.media_domains)},
@@ -661,6 +664,9 @@ int validate(const serve::Options &o) {
     return bad("--max-body-bytes takes -1 (no limit) or a positive byte count (XEN_MAX_BODY_BYTES the same)");
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
+  // half the cap at most: scaling up rounds both sides up to whole tokens, which must not pass the cap
+  if (o.vision_min_pixels != 0 && (o.vision_min_pixels < 1024 || o.vision_min_pixels > o.vision_max_pixels / 2))
+    return bad("--vision-min-pixels takes 0 (the checkpoint's) or 1,024 .. half of --vision-max-pixels");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
     return bad("--media-urls takes 0 or 1, --media-timeout 0 < S <= 600 seconds");
   if (o.video_max_pixels < 65536 || o.video_max_pixels > 268435456 || !(o.video_fps > 0 && o.video_fps <= 30))

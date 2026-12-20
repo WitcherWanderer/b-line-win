@@ -15,3 +15,5 @@ api-key
 __pycache__/
 *.pyc
 /dist/
+/build-win/
+/win/sdk/

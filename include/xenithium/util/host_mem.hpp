@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · host RAM: what /proc/meminfo says is there, and the share a load may pin.
 // The MoE archs keep their cold experts in pinned host memory,
 // and the prefix cache adds its snapshots on first use. Pinned pages cannot be swapped: a plan past the host's RAM
@@ -22,6 +23,12 @@ struct HostMem {
 
 inline HostMem host_mem() {
   HostMem m;
+#ifdef _WIN32
+  uint64_t rss;
+  xen_host_mem(&m.total, &m.available, &rss);
+  m.ok = true;
+  return m;
+#endif
   std::FILE *f = std::fopen("/proc/meminfo", "r");
   if (!f) return m;
   char line[256];
@@ -39,6 +46,11 @@ inline HostMem host_mem() {
 // Resident set of this process (/proc/self/statm), bytes; 0 when unreadable. Host buffers the GPU driver pins (the
 // prefix-cache snapshots, cold experts) are mapped through the driver and do not show in it: MemAvailable does.
 inline uint64_t self_rss() {
+#ifdef _WIN32
+  uint64_t t, a, r;
+  xen_host_mem(&t, &a, &r);
+  return r;
+#endif
   std::FILE *f = std::fopen("/proc/self/statm", "r");
   if (!f) return 0;
   unsigned long long size = 0, res = 0;

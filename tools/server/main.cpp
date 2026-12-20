@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // xenithium-server: the OpenAI-compatible HTTP server over the serving engine.
 // xenithium-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
 // xenithium-server --stub --model DIR... GPU-less: a scripted engine behind the real server
@@ -48,7 +49,13 @@ namespace serve = xenithium::serve;
 namespace text = xenithium::text;
 namespace json = xenithium::json;
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned __stdcall timeBeginPeriod(unsigned);  // winmm
+#define XEN_ENVIRON _environ
+#else
 extern char **environ;
+#define XEN_ENVIRON environ
+#endif
 
 namespace xenithium {
 const char *build_rev();  // `git describe --always --dirty` at build time (cmake/BuildRev.cmake)
@@ -466,6 +473,10 @@ int server_main(int argc, char **argv) {
   MemWatch mem_watch;
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+#ifdef _WIN32
+  std::signal(SIGBREAK, on_signal);  // the console window closing
+  timeBeginPeriod(1);  // the engine's millisecond waits
+#endif
   std::signal(SIGPIPE, SIG_IGN);
   engine->start(server.sink());
   std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
@@ -481,7 +492,7 @@ int server_main(int argc, char **argv) {
 // on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
 // unwinding: catching it in main hung in the destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
-  for (char **e = environ; e && *e; ++e)
+  for (char **e = XEN_ENVIRON; e && *e; ++e)
     if (std::string_view(*e).starts_with("XEN_")) g_start_env.emplace_back(*e);
   install_crash_handlers();
   std::set_terminate([] {

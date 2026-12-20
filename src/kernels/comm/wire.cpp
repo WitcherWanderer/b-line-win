@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · two-card sum of fp32 partials (see wire.hpp).
 #include "xenithium/kernels/comm/wire.hpp"
 
@@ -1251,10 +1252,20 @@ sycl::event owner_send_bf16_host(sycl::queue &q, int card, int rows, int n, cons
                                             });
 }
 
+// Windows: Intel's GPU compiler crashes on the bf16 128-column multi-card sums, so that build leaves them out.
+#ifdef _WIN32
+constexpr bool kNoWideB16 = true;
+#else
+constexpr bool kNoWideB16 = false;
+#endif
+
 template <int COLS, bool WAIT, bool B16 = false>
 sycl::event owner_sum_copy_host(sycl::queue &q, int card, int own_rows, int n, int chunks, const float *mine, const float *s0, const float *s1,
                                 const float *s2, const float *s3, const uint32_t *lines, const uint32_t *sent, unsigned others, uint64_t wait_cycles,
                                 uint32_t *error, uint32_t backoff, uint32_t zero, bf16 *o) {
+  if constexpr (kNoWideB16 && COLS == 128 && B16) {  // one card never calls these
+    throw std::runtime_error("wire: the bf16 128-column multi-card sum is not in the Windows build");
+  } else {
   if constexpr (!WAIT) {
     return q.parallel_for<OwnerSumCopyK<COLS, true, false, B16>>(
         sycl::nd_range<2>({static_cast<size_t>(own_rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -1320,9 +1331,13 @@ sycl::event owner_sum_copy_host(sycl::queue &q, int card, int own_rows, int n, i
           }
         });
   }
+  }
 }
 template <int COLS, bool HOST_STAGED, bool B16 = false>
 sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+  if constexpr (kNoWideB16 && COLS == 128 && B16) {  // one card never calls these
+    throw std::runtime_error("wire: the bf16 128-column multi-card sum is not in the Windows build");
+  } else {
   static_assert(COLS % kCols == 0, "the received partials are read in 64-column messages");
   const OwnerSumCopy &cp = wire.copy;
   const int card = wire.owner.card, chunks = n / COLS;
@@ -1440,6 +1455,7 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
             v.copy_to(o + at + c * kCols);
           }
         });
+  }
   }
 }
 }  // namespace

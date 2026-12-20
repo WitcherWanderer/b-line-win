@@ -1,9 +1,12 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · the serving backend registry: one line per runtime (serve/backend.hpp).
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 
+#ifndef _WIN32  // the Windows build has the Qwen4 runtime only
 #include "xenithium/arch/qwen35/serve.hpp"
+#endif
 #include "xenithium/arch/qwen38/serve.hpp"
 #include "xenithium/serve/backend.hpp"
 
@@ -12,7 +15,9 @@ namespace xenithium::serve {
 const std::vector<BackendEntry> &backend_registry() {
   static const std::vector<BackendEntry> entries = {
       arch::qwen38::serve_entry(),
+#ifndef _WIN32
       arch::qwen35::serve_entry(),  // also the llama and flint archs
+#endif
   };
   return entries;
 }

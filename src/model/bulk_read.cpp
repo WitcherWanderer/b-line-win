@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 #include "xenithium/model/bulk_read.hpp"
 
 #include <algorithm>
@@ -14,6 +15,11 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef _WIN32  // the Windows versions are in win/posix_win.cpp (its free() cannot release aligned blocks)
+static inline void *xen_aligned_alloc(std::size_t align, std::size_t n) { return std::aligned_alloc(align, n); }
+static inline void xen_aligned_free(void *p) { std::free(p); }
+#endif
 
 namespace xenithium::model {
 
@@ -39,7 +45,7 @@ BulkBuffer::~BulkBuffer() { free_all(); }
 
 void BulkBuffer::free_all() {
   for (auto &r : ranges_)
-    if (r.buf) release_ ? release_(r.buf) : std::free(r.buf);
+    if (r.buf) release_ ? release_(r.buf) : xen_aligned_free(r.buf);
   ranges_.clear();
 }
 
@@ -57,7 +63,7 @@ const uint8_t *BulkBuffer::data(const TensorInfo &t) const {
 }
 
 BufferPool::~BufferPool() {
-  for (auto &b : blocks_) std::free(b.p);
+  for (auto &b : blocks_) xen_aligned_free(b.p);
 }
 
 void *BufferPool::take(size_t bytes) {
@@ -70,7 +76,7 @@ void *BufferPool::take(size_t bytes) {
     return best->p;
   }
   const size_t cap = (bytes + kAlign - 1) / kAlign * kAlign;
-  void *p = std::aligned_alloc(kAlign, cap);
+  void *p = xen_aligned_alloc(kAlign, cap);
   if (!p) return nullptr;
   blocks_.push_back({p, cap, true});
   return p;
@@ -83,7 +89,7 @@ void BufferPool::give(void *p) {
       b.used = false;
       return;
     }
-  std::free(p);  // not ours
+  xen_aligned_free(p);  // not ours
 }
 
 BulkOptions BufferPool::options(BulkOptions base) {
@@ -104,7 +110,7 @@ BulkBuffer bulk_read(const Checkpoint &ck, const std::vector<const TensorInfo *>
   BulkBuffer out;
   out.release_ = opt.release;
   auto alloc = [&](size_t n) -> uint8_t * {
-    void *p = opt.alloc ? opt.alloc(n) : std::aligned_alloc(kAlign, n);
+    void *p = opt.alloc ? opt.alloc(n) : xen_aligned_alloc(kAlign, n);
     if (!p) throw std::runtime_error("bulk read: cannot allocate " + std::to_string(n) + " bytes");
     if (reinterpret_cast<uintptr_t>(p) % kAlign) throw std::runtime_error("bulk read: allocator returned an unaligned buffer");
     return static_cast<uint8_t *>(p);

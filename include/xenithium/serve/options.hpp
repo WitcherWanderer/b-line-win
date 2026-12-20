@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · every setting of xenithium-server, parsed once (tools/server/options.cpp: the flag table, defaults and
 // validation; docs/server-env.md: the meaning of each) and handed to the serving backend of the
 // checkpoint's arch (serve/backend.hpp). A backend reads the fields that apply to it; arch-specific resolution of
@@ -208,6 +209,7 @@ struct Options {
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
+  long long vision_min_pixels = 0;  // a smaller image is scaled up to at least this many pixels (0 = the checkpoint's own minimum)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always
   int media_urls = 1;  // 0 = data: URLs only

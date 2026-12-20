@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // xenithium-probe dflash: the DFlash 2 drafter on qwen38, one load for every run. Written for this engine.
 // [--depth D] [--context N] [--graphs 0|1] [--hot-rank F] [--reserve G] [--mtp-vocab K]
 // [--dflash-shift 0|1] [--dflash-cut X] [--dflash-defer N] [--dflash-bytes 1|2]
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -277,6 +279,11 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
     const double spec_ms = ms_since(t0);
     out.resize(static_cast<size_t>(generate));
     const bool same = out == ref && first == first2;
+    if (std::getenv("XEN_DUMP_TOKENS")) {
+      std::printf("tokens %d:", pi);
+      for (int32_t x : ref) std::printf(" %d", x);
+      std::printf("\n");
+    }
     same_all &= same;
     const int64_t gen = generate - 1;
     std::printf("  prompt %d (%d tokens): %lld verify steps for %lld tokens = %.2f per step; plain %.2f ms per token, spec %.2f (verify %.2f + drafts %.2f ms per "

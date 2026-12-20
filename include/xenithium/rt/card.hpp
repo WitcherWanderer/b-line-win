@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · which card a device is, the card it runs as (XEN_EMU_CARD emulation), and the launch profile its kernels
 // read (rt/launch_profile.hpp).
 // Every Fabric names its cards at start ("card 0..." on stderr, once per device and process) and installs its launch
@@ -103,10 +104,18 @@ struct InstalledProfiles {
   std::mutex mu;
   std::vector<std::pair<sycl::device, LaunchProfile>> by_device;
 };
+#ifdef _WIN32  // one table, owned by the kernel DLL (win/xl_shared.cpp)
+#ifdef XEN_BUILD_XL
+__declspec(dllexport) InstalledProfiles &installed_profiles();
+#else
+__declspec(dllimport) InstalledProfiles &installed_profiles();
+#endif
+#else
 inline InstalledProfiles &installed_profiles() {
   static InstalledProfiles table;
   return table;
 }
+#endif
 
 // Installs (or replaces) device d's profile: the Fabric at open, the arch's options after (the W4 k-split target).
 inline void install_launch_profile(const sycl::device &d, const LaunchProfile &p) {

@@ -1,5 +1,10 @@
 # B-Line: Qwen4 and Qwen3.8 on Intel Arc Pro, built on Xenithium
 
+> **b-line-win: native Windows build.** This is a fork of [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) v1.0.0 that also
+> builds and runs as a normal Windows program, without WSL or Docker: Qwen4-35B-A3B on one Arc Pro B70, text and images.
+> Start at **[win/README.md](win/README.md)**. It is not made or endorsed by nxtlvltech, Niluthon or Intel. Everything below is the
+> original README.
+
 > **Unofficial modified fork.** B-Line is [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`) with changes for
 > Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Intel Arc Pro GPUs, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
 > the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md) · Qwen4 port:

@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/model/row_reader.hpp"
 
@@ -186,6 +187,11 @@ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
 }
 
 uint64_t RowReader::mem_available() {
+#ifdef _WIN32
+  uint64_t t, a, r;
+  xen_host_mem(&t, &a, &r);
+  return a;
+#endif
   std::ifstream f("/proc/meminfo");
   std::string line;
   while (std::getline(f, line))

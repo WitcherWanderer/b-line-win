@@ -18,6 +18,16 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Native Windows build (b-line-win, 20 Dec 2026)
+
+Not part of nxtlvltech's B-Line. Based on B-Line v1.0.0.
+
+- New `win/` folder: Windows stand-ins for the POSIX calls, a Schannel TLS client, a Windows image decoder, build and start
+  scripts, tests. See [win/README.md](win/README.md).
+- New server option `--vision-min-pixels` (default 0 = the checkpoint's own minimum): smaller images are scaled up to it.
+- Small `_WIN32` branches in the engine files that carry a "Changed in 2026 for the native Windows build" line. Linux
+  behaviour is meant to be unchanged, but this fork has not been compiled on Linux.
+
 ## 1.0.0 (13 Dec 2026, Eastern)
 
 B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). B-Line 1.0.0 folds in the unreleased rc11

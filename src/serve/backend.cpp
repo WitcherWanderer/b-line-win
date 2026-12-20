@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · the helpers every serving backend shares (serve/backend.hpp).
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/serve/backend.hpp"
@@ -325,7 +326,9 @@ class VisionHook final : public server::MediaHook {
 
   // An image in a format the native decoders do not read: through the same ffmpeg the video path uses.
   bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+#ifndef _WIN32  // the Windows build decodes these with Windows' own imaging component
     if (tools_.ffmpeg.empty()) return false;  // no ffmpeg resolved: the caller keeps the native decoder's message
+#endif
     return util::decode_image_ffmpeg(bytes, tools_, kImageAuxTimeoutS, out, err);
   }
 
@@ -347,6 +350,7 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   if (!o.vision) return v;
   v.vc = model::VisionConfig::parse(cfg);
   if (!v.vc.present) throw OptionError("--vision 1: " + o.model_dir + " has no vision tower (config.json vision_config)");
+  if (o.vision_min_pixels > 0) v.vc.min_pixels = o.vision_min_pixels;
   v.on = true;
   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);

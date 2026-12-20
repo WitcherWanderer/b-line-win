@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 #include "xenithium/model/checkpoint.hpp"
 
 #include <algorithm>
@@ -198,7 +199,7 @@ Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index) {
 
   const fs::path index = fs::path(ck.dir_) / "model.safetensors.index.json";
   if (cross_check_index && fs::exists(index)) {
-    std::FILE *fp = std::fopen(index.c_str(), "rb");
+    std::FILE *fp = std::fopen(index.string().c_str(), "rb");
     if (!fp) throw std::runtime_error(index.string() + ": cannot open");
     std::string text;
     char buf[1 << 16];
