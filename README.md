@@ -23,6 +23,10 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 
 **Open source, local, and built for real-world throughput.** Run frontier open-weight models on 1×, 2×, or 4× Intel Arc Pro B70 / B65 / B60 cards — with an OpenAI-compatible API, built-in Web UI, and strict, reproducible **[Release & Benchmark Conditions](docs/RELEASE-CONDITIONS.md)** (`temp=1.0` model-card headlines, full vocab, copy lookup OFF, `FAULT_DELTA = 0`).
 
+<p align="center">
+  <a href="docs/muse-gpu-preview.md"><img src="docs/images/muse-b70-hero.png" alt="Muse-Glimmer-1.5-30B on Intel Arc Pro B70 — 165 / 244 / 318 tok/s model-card temp=1.0, up to 399 tok/s greedy" width="100%"></a>
+</p>
+
 ---
 
 ## Models
@@ -120,6 +124,10 @@ See **[docs/muse-gpu-preview.md](docs/muse-gpu-preview.md)** for ready-to-paste 
 ---
 
 ## DBlaze Drafters (Cross-Platform)
+
+<p align="center">
+  <a href="https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8"><img src="docs/images/muse-dblaze-p8-h2h.png" alt="DBlaze-P8 2.77B Full-Weight vs Meta Stock head-to-head on Intel Arc Pro B70" width="100%"></a>
+</p>
 
 Our zero-contamination **DBlaze** speculative drafters are trained purely inside Intel Arc Pro B70 VRAM (including the **2.77B full-weight unfrozen** `Muse DBlaze-P8` on 8× B70) and published for the **entire local AI community**:
 
