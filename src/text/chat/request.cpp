@@ -357,8 +357,8 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
       if (!r || r->is_null()) r = m.get("reasoning_content");
       if (r && !r->is_null()) msg.reasoning = r;
     } else if (*role == "tool") {
-      // Tool results sent as text parts are joined with '\n' into one string.
-      msg.parts.assign(1, msg.joined("\n"));
+      // Join text-only tool results, keeping media parts aligned with their image and video flags.
+      if (msg.image.empty()) msg.parts.assign(1, msg.joined("\n"));
       if (const Value *id = m.get("tool_call_id"); id && !id->is_null()) msg.tool_call_id = id;
     }
     developer |= *role == "developer";

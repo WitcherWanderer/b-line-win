@@ -447,6 +447,34 @@ int main(int argc, char **argv) {
         parser_case(*nat, c);
         ++q4_parser;
       }
+      {  // Tool results arrive in reverse call order. Media keeps the run in input order.
+        json::Value msgs;
+        json::parse(R"([
+          {"role":"user","content":"Look"},
+          {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"before"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"after"}]},
+          {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}
+        ])", msgs);
+        for (const text::ChatFormat *f : {nat.get(), jin.get()}) {
+          text::ChatOptions opt;
+          std::vector<text::TextSpan> spans;
+          opt.images = true;
+          opt.spans = &spans;
+          std::string out, err;
+          const bool ok = f->render(msgs, nullptr, opt, out, err);
+          const std::string image = "<|vision_start|><|image_pad|><|vision_end|>";
+          const std::string turns = "<|im_start|>tool\nbefore" + image + "after\n<|im_end|>\n<|im_start|>tool\none\ntwo\n<|im_end|>\n";
+          int images = 0;
+          for (const auto &span : spans)
+            if (span.special && out.compare(span.begin, image.size(), image) == 0) ++images;
+          check(ok && images == 1 && out.find(turns) != std::string::npos,
+                std::string("qwen4: tool image stays a placeholder between text parts, text-only result joins with newlines (") +
+                    (f == nat.get() ? "built-in" : "Jinja") + ")");
+        }
+      }
       json::Value store;
       const json::Value none = json::Value::string("none"), med = json::Value::string("Medium"), bogus = json::Value::string("bogus"), n = json::Value::integer(1);
       // the JSON false / 0 as well (the server's thinking switch reads them as off): off, not a 400
