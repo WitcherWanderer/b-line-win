@@ -1887,9 +1887,12 @@ struct Server::Impl final : core::EventSink {
                              "BadRequestError", "messages"});
         std::vector<int32_t> expanded;
         size_t k = 0, j = 0;
+        const int32_t istart = cfg.media->image_start(), iend = cfg.media->image_end();
         for (int32_t t : prompt) {
           if (t == pad) {
+            if (istart >= 0) expanded.push_back(istart);
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            if (iend >= 0) expanded.push_back(iend);
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {

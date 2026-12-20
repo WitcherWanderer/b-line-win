@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -142,6 +143,8 @@ class Muse final : public model::Arch {
   // (whole on 1 card); norms replicated. The four names per W4 module are the pack's.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
+    const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
+    const bool row_split = (p.cards == 2) && (!tp2_row_env || std::string(tp2_row_env) != "0");
     std::vector<S> out;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::string key) {
       if (!ck.find(name)) throw std::runtime_error("muse dense plan: missing " + name);
@@ -149,6 +152,7 @@ class Muse final : public model::Arch {
       sp.name = std::move(name);
       sp.key = std::move(key);
       sp.split = split;
+      if (row_split && split != S::Split::host) sp.split = S::Split::replicate;  // TP2 row split: full weights on each card
       sp.store = store;
       if (store == S::Store::w4) {
         sp.w4_layout = S::W4Layout::ct_zp;
@@ -164,9 +168,16 @@ class Muse final : public model::Arch {
       out.back().append = std::move(names);
     };
     auto packed = [](const std::string &module) { return module + ".weight_packed"; };
-    const auto W = S::Store::w4, R = S::Store::raw;
-    add(packed(T("embed_tokens")), S::Split::replicate, W, Component::embedding, -1, "embed");
-    add(packed("lm_head"), S::Split::rows, W, Component::lm_head, -1, "lm_head");
+    auto qblks = [](const std::string &module) { return module + ".qblocks"; };
+    const bool is_mix = ck.find(qblks(T("embed_tokens"))) != nullptr || ck.find(qblks("lm_head")) != nullptr ||
+                        (c_.layers > 0 && ck.find(qblks(L(0, "self_attn.q_proj"))) != nullptr);
+    auto add_w4_opt = [&](const std::string &mod, S::Split split, Component comp, int layer, std::string key) {
+      if (is_mix && !ck.find(packed(mod))) return;
+      add(packed(mod), split, S::Store::w4, comp, layer, std::move(key));
+    };
+    const auto R = S::Store::raw;
+    add_w4_opt(T("embed_tokens"), S::Split::replicate, Component::embedding, -1, "embed");
+    add_w4_opt("lm_head", row_split ? S::Split::replicate : S::Split::rows, Component::lm_head, -1, "lm_head");
     add(T("norm.weight"), S::Split::replicate, R, Component::norm, -1, "final_norm");
     for (int l = 0; l < c_.layers; ++l) {
       const std::string P = "l" + std::to_string(l) + ".";
@@ -174,16 +185,17 @@ class Muse final : public model::Arch {
       add(L(l, "post_attention_layernorm.weight"), S::Split::replicate, R, Component::norm, l, P + "post_attn");
       add(L(l, "pre_feedforward_layernorm.weight"), S::Split::replicate, R, Component::norm, l, P + "pre_ffn");
       add(L(l, "post_feedforward_layernorm.weight"), S::Split::replicate, R, Component::norm, l, P + "post_ffn");
-      add(packed(L(l, "self_attn.q_proj")), S::Split::rows, W, Component::attention, l, P + "q");
-      add(packed(L(l, "self_attn.k_proj")), S::Split::rows, W, Component::attention, l, P + "k");
-      add(packed(L(l, "self_attn.v_proj")), S::Split::rows, W, Component::attention, l, P + "v");
-      add(packed(L(l, "self_attn.gate_proj")), S::Split::rows, W, Component::attention, l, P + "gate");
-      add(packed(L(l, "self_attn.o_proj")), S::Split::cols, W, Component::attention, l, P + "o");
-      add(packed(L(l, "mlp.gate_proj")), S::Split::rows, W, Component::dense_mlp, l, P + "mlp_gu");  // [gate | up]
-      append({packed(L(l, "mlp.up_proj"))});
-      add(packed(L(l, "mlp.down_proj")), S::Split::cols, W, Component::dense_mlp, l, P + "mlp_down");
+      add_w4_opt(L(l, "self_attn.q_proj"), S::Split::rows, Component::attention, l, P + "q");
+      add_w4_opt(L(l, "self_attn.k_proj"), S::Split::rows, Component::attention, l, P + "k");
+      add_w4_opt(L(l, "self_attn.v_proj"), S::Split::rows, Component::attention, l, P + "v");
+      add_w4_opt(L(l, "self_attn.gate_proj"), S::Split::rows, Component::attention, l, P + "gate");
+      add_w4_opt(L(l, "self_attn.o_proj"), S::Split::cols, Component::attention, l, P + "o");
+      if (!is_mix || ck.find(packed(L(l, "mlp.gate_proj")))) {
+        add(packed(L(l, "mlp.gate_proj")), S::Split::rows, S::Store::w4, Component::dense_mlp, l, P + "mlp_gu");  // [gate | up]
+        append({packed(L(l, "mlp.up_proj"))});
+      }
+      add_w4_opt(L(l, "mlp.down_proj"), S::Split::cols, Component::dense_mlp, l, P + "mlp_down");
     }
-    (void)p;
     return out;
   }
 
@@ -192,40 +204,49 @@ class Muse final : public model::Arch {
 };
 
 model::Budget Muse::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
-  if (p.cards != 1) throw std::runtime_error("muse budget: the engine runtime currently serves one card (--tp 1)");
+  if (p.cards != 1 && p.cards != 2 && p.cards != 4)
+    throw std::runtime_error("muse budget: the engine runtime serves 1, 2, or 4 cards (TP1/TP2/TP4)");
+  if (p.cards > 1 && (c_.heads % p.cards || (c_.kv_heads % p.cards && p.cards % c_.kv_heads)))
+    throw std::runtime_error("muse budget: head counts do not split over " + std::to_string(p.cards) + " cards");
   if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("muse budget: kv_bytes must be 1 or 2");
-  const double C = p.cards;
+  const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
+  const bool row_split = (p.cards == 2) && (!tp2_row_env || std::string(tp2_row_env) != "0");
+  const double C = row_split ? 1.0 : static_cast<double>(p.cards);
+  const double hkv_card = row_split ? static_cast<double>(c_.kv_heads) : static_cast<double>(std::max(1, c_.kv_heads / p.cards));
   const double per_w = 4.0 / 8.0 + 2.0 / 32.0 + 0.5 / 32.0;  // codes + fp16 scale + 4-bit zero point per g32 group
   auto w4 = [&](double rows, double cols, double split) { return rows * cols / split * per_w; };
   auto bf16 = [&](double rows, double cols, double split) { return rows * cols * 2 / split; };
   model::Budget b;
-  const double H = c_.hidden, I = c_.intermediate, QD = static_cast<double>(c_.heads) * c_.head_dim, KD = static_cast<double>(c_.kv_heads) * c_.head_dim;
+  const double H = c_.hidden, I = c_.intermediate, QD = static_cast<double>(c_.heads) * c_.head_dim;
+  const double KDc = hkv_card * c_.head_dim;
   auto row = [&](std::string name, double resident, double step, std::string note) { b.rows.push_back({std::move(name), resident, step, std::move(note)}); };
   const double emb = w4(c_.vocab, H, 1);
   row("embedding", emb, 0, "W4 g32 replicated table; a step gathers + dequantises its rows + the weight-less RMSNorm");
   {
     const double lm = w4(c_.vocab, H, C);
-    row("lm_head", lm, lm, "W4 g32, vocab-parallel by row (1 card: whole); fp32 logits + tanh softcap");
+    row("lm_head", lm, lm, row_split ? "W4 g32 replicated; fp32 logits + tanh softcap (card 0)" : "W4 vocab-sharded; fp32 logits + tanh softcap");
   }
   {
-    const double per = w4(QD, H, C) * 4 + w4(H, QD, C);
-    row("attention x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, "W4 g32 + zero points: q, k, v, gate, o");
+    const double per = w4(QD, H, C) * 2 + w4(KDc, H, 1) * 2 + w4(H, QD, C);
+    row("attention x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, "W4: q, k, v, gate, o (KV pair-replicated at TP4)");
   }
   {
     const double per = w4(2 * I, H, C) + w4(H, I, C);
-    row("dense MLP x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, "W4 g32 + zero points: gate | up, down; SwiGLU");
+    row("dense MLP x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, "W4: gate | up, down; SwiGLU");
   }
   {
     const double norms = bf16(4.0 * c_.layers + 1, H, 1);
     row("norms x" + std::to_string(4 * c_.layers + 1), norms, norms, "replicated bf16 vectors (layer norms centered 1 + w; final plain)");
   }
-  const double kv_layer = 2.0 * c_.kv_heads * c_.head_dim * p.kv_bytes;
+  const bool kv4 = p.kv_bytes == 1 && p.kv_v4;
+  const double kv_layer = kv4 ? (2.0 * hkv_card * (c_.head_dim * 0.5 + 8.0))
+                              : (2.0 * hkv_card * c_.head_dim * p.kv_bytes + (p.kv_bytes == 1 ? 2.0 * hkv_card * 4.0 : 0.0));
   b.kv_bytes_per_token = c_.n_global * kv_layer;
   {
-    const double ring = c_.n_local * static_cast<double>(c_.sliding_window) * kv_layer;
+    const double ring = c_.n_local * static_cast<double>(c_.sliding_window) * kv_layer * p.seqs;
     const double glob = c_.n_global * static_cast<double>(p.context) * kv_layer * p.seqs;
     row("KV cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot, SWA ring " + std::to_string(c_.sliding_window) + ")",
-        ring + glob, glob, std::string(p.kv_bytes == 1 ? "8-bit" : "bf16") + " KV: " + std::to_string(c_.n_global) + " global layers at context + " +
+        ring + glob, glob, std::string(kv4 ? "4-bit" : p.kv_bytes == 1 ? "8-bit" : "bf16") + " KV per card: " + std::to_string(c_.n_global) + " global layers at context + " +
                                      std::to_string(c_.n_local) + " sliding rings");
   }
   (void)ck;

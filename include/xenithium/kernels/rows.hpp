@@ -88,6 +88,7 @@ inline constexpr int kSegPos = 0, kSegAccept = 1, kSegParity = 2, kSegRope = 3, 
 inline constexpr int kSegTree = 5, kSegPath = 6, kSegTreeAux = 7, kSegTreeHi = 8, kSegPathHi = 9, kSegTreeAux2 = 10;
 inline constexpr uint64_t kTreeFlag = 1;
 inline constexpr int kTreeRows = 16;  // rows a tree segment holds at most (4-bit parents)
+inline constexpr int kWideTreeRows = 32;  // rows a wide tree segment holds at most (32-bit ancestor bitmask, Muse)
 // a 64-bit record word from its low / high ints
 constexpr uint64_t rec_word(const int32_t *w, int lo, int hi) {
   return static_cast<uint64_t>(static_cast<uint32_t>(w[lo])) | (static_cast<uint64_t>(static_cast<uint32_t>(w[hi])) << 32);
@@ -141,10 +142,16 @@ inline uint64_t tree_word(const int *par, int n) {
 // A tree's rows from its nodes in any order with parents before children (jpar[i] = node i's parent, jpar[0] = -1,
 // n <= kTreeRows nodes): depth-first preorder, each node's leaf children before its other children (join order within
 // each): the order the GDN core walks with the fewest saves. node[r] = row r's node, par[r] = row r's parent row.
-inline void tree_preorder(const int *jpar, int n, int *node, int *par) {
-  bool kid[kTreeRows] = {};
-  for (int i = 1; i < n; ++i) kid[jpar[i]] = true;
-  int st[kTreeRows], sp = 0, r = 0, row_of[kTreeRows] = {};
+template <int kMaxN>
+inline void tree_preorder_n(const int *jpar, int n, int *node, int *par) {
+  if (n < 1 || n > kMaxN) {
+    if (node && par && kMaxN >= 1) node[0] = 0, par[0] = -1;
+    return;
+  }
+  bool kid[kMaxN] = {};
+  for (int i = 1; i < n; ++i)
+    if (jpar[i] >= 0 && jpar[i] < n) kid[jpar[i]] = true;
+  int st[kMaxN], sp = 0, r = 0, row_of[kMaxN] = {};
   st[sp++] = 0;
   while (sp > 0) {
     const int x = st[--sp];
@@ -158,6 +165,9 @@ inline void tree_preorder(const int *jpar, int n, int *node, int *par) {
     for (int i = n - 1; i >= 1; --i)
       if (jpar[i] == x && !kid[i]) st[sp++] = i;
   }
+}
+inline void tree_preorder(const int *jpar, int n, int *node, int *par) {
+  tree_preorder_n<kTreeRows>(jpar, n, node, par);
 }
 // The path of row j from the root (its ancestors, then j) packed 4 bits per depth, and its depth
 // (no array: walked up from j with its depth known, so a kernel keeps it in registers)

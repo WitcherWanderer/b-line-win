@@ -98,7 +98,7 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
 // A row past 8,192 tiles (TP1: the whole 248,320-column vocabulary on one card) runs as P = head_select_parts(n) equal
 // parts, each its own top T (the same argument per part, as per card under TP2): tiles holds P x T per row,
 // tiles[r * P T + p T + i], part p's tiles ascending (absolute tile ids). P = 1 up to 8,192 tiles (TP2's 7,760).
-inline constexpr int kHeadTilesMax = 32;
+inline constexpr int kHeadTilesMax = 64;
 int head_select_parts(int n);
 size_t head_select_scratch_bytes(int n);
 // Returns the second launch; max_event (optional) receives the first's.

@@ -26,6 +26,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <algorithm>
+#include <cstdio>
+#include <vector>
 #include <vector>
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -66,6 +68,7 @@ struct Args {
   bf16 *h = nullptr;  // GLU: [m][ldh] bf16
   int ldh = 0;
   const uint8_t *z = nullptr;  // zero points [k/64][n] (two 32-k groups per byte); s is then fp16 [k/32][n]
+  const sycl::half *off = nullptr;  // QAT g256 offsets [k/256][n] (w = (q + off) * s); s is then fp16 [k/256][n]
   // Affine (g64): biases bf16 [k/64][n] (s is then bf16 bits [k/64][n]); the exact mode also reads A's row sums per
   // 64-k group, asum[g][lds] (aff_rowsum)
   const uint16_t *b = nullptr;
@@ -390,6 +393,7 @@ sycl::event launch_aff(sycl::queue &q, Args A, int shape) {
 struct A8Scr {
   int8_t *q = nullptr;
   float *s = nullptr;
+  int32_t *asum = nullptr;  // zero-point W4A8 only: [k/32][lds] int32, the row's int8 code sum per 32-k group
   int max_m = 0, max_k = 0;
 };
 struct A8State {
@@ -427,6 +431,8 @@ thread_local bool t_h_codes_only = false;  // w4a16_pf_set_h_codes_only (the cal
 inline int a8_ld(int m) { return (m + 31) / 32 * 32; }
 
 class W4A8Quant;
+class W4A8QuantZp;  // the zero-point W4A8's A quantiser (same body as W4A8Quant, another kernel name)
+class W4A8QuantQat;  // the QAT g256 W4A8's A quantiser (same body, another kernel name)
 template <int MB, int NT, int R, bool GLU, int KB, int HALF>
 class W4A8Pf;
 
@@ -926,6 +932,350 @@ sycl::event a8_shape(sycl::queue &q, const Args &A, const int8_t *dq, const floa
   }
 }
 
+
+// ---- W4A8 prefill for the ct_zp g32 layout: one fp16 scale and one 4-bit zero point per (row, 32-k group) ----
+// The same nibble blocks, s4 staging (q - 8), int32 DPAS sums and A quantisation as W4A8Pf; the fold is per 32-k call:
+//   w = (q - z) * s;  sum_k a (q - z) = sum_k a (q - 8) + (8 - z) * sum_k a  (both int32, exact)
+// where asum = the row's int8 code sum over the 32-k group (a8_asum). The pipelined SLM body only (HALF 0): the SLM-free
+// body, the fused oneDNN GLU and oneDNN keep the symmetric g128 path.
+template <int MB, int NT, int R, bool GLU, int KB>
+class W4A8ZpPf;
+
+template <int MB, int NT, int R, bool GLU, int KB>
+sycl::event launch_a8_zp(sycl::queue &q, const Args &A, const int8_t *aq, const float *as, const int32_t *asum, int lds) {
+  static_assert(MB % 8 == 0 && MB <= 32 && kWg % R == 0, "w4a8 zp tile shape");
+  static_assert(!GLU || NT % 2 == 0, "GLU: gate and up tiles in pairs");
+  constexpr int CG = kWg / R;
+  constexpr int NH = GLU ? NT / 2 : NT;
+  constexpr int kOp8 = 256, kCalls8 = 4;  // s4 B operand bytes; 32-k calls per 128-k group
+  constexpr int UPG = CG * NT * kCalls8;
+  static_assert(UPG <= kWg, "w4a8 zp: at most one staged unit per item and group");
+  const int tiles = A.n / kW, otiles = GLU ? tiles / 2 : tiles;
+  const int cbs = (otiles + CG * NH - 1) / (CG * NH), rgs = (A.m + R * MB - 1) / (R * MB);
+  const size_t wgs = static_cast<size_t>(cbs) * rgs;
+  const Args a = A;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<W4A8ZpPf<MB, NT, R, GLU, KB>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * KB * CG * NT * kW4BlockBytes>();
+      const int gid = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+      const int rb = gid % rgs, cb = gid / rgs;
+      const int rl = lid % R, cl = lid / R;
+      const int m0 = (rb * R + rl) * MB, G = a.k / kG, S = (G + KB - 1) / KB;
+      const int tiles_all = a.n / kW, otiles_all = GLU ? tiles_all / 2 : tiles_all;
+      auto tile_of = [&](int g, int t) SYCL_ESIMD_FUNCTION {
+        const int o = (cb * CG + g) * NH;
+        if constexpr (GLU) return t < NH ? o + t : otiles_all + o + (t - NH);
+        else return o + t;
+      };
+      auto tile_ok = [&](int g, int t) SYCL_ESIMD_FUNCTION { return (cb * CG + g) * NH + (GLU && t >= NH ? t - NH : t) < otiles_all; };
+      auto slot = [&](int buf, int j, int g, int t, int c) SYCL_ESIMD_FUNCTION {
+        return static_cast<uint32_t>(((((buf * KB + j) * CG + g) * NT + t) * kCalls8 + c) * kOp8);
+      };
+      const uint32_t *a32 = reinterpret_cast<const uint32_t *>(aq);
+      const unsigned sw = static_cast<unsigned>(a.k - 1), sh = static_cast<unsigned>(a.m - 1);
+      const int ug = lid / (NT * kCalls8), ut = (lid / kCalls8) % NT, uc = lid % kCalls8;
+      const bool uok = lid < UPG && tile_ok(ug, ut);
+      const size_t wcol = static_cast<size_t>(tile_of(ug, ut)) * kW4BlockBytes + uc * kOp8;
+      auto wload = [&](int g) SYCL_ESIMD_FUNCTION {
+        return esimd::block_load<uint32_t, kOp8 / 4>(reinterpret_cast<const uint32_t *>(a.w + static_cast<size_t>(g) * tiles_all * kW4BlockBytes + wcol));
+      };
+      auto wstore = [&](esimd::simd<uint32_t, kOp8 / 4> v, int buf, int j) SYCL_ESIMD_FUNCTION {
+        esimd::simd<uint8_t, kOp8> nb = v.template bit_cast_view<uint8_t>();
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+          esimd::simd<uint32_t, 16> w = esimd::simd<uint32_t, 16>(nb.template select<16, 1>(q4 * 64));
+#pragma unroll
+          for (int b = 1; b < 4; ++b) w |= esimd::simd<uint32_t, 16>(nb.template select<16, 1>(q4 * 64 + b * 16)) << (8 * b);
+          v.template select<16, 1>(q4 * 16) = w ^ 0x88888888u;
+        }
+        esimd::slm_block_store<uint32_t, kOp8 / 4>(slot(buf, j, ug, ut, uc), v);
+      };
+      auto aload = [&](int g, int c) SYCL_ESIMD_FUNCTION { return esimd::load_2d<uint32_t, 8, MB>(a32, sw, sh, sw, (g * kG + c * 32) / 4, m0); };
+      esimd::simd<float, NT * MB * kW> acc(0.f);
+      esimd::simd<uint32_t, 8 * MB> anext = aload(0, 0);
+      if (uok) {
+#pragma unroll
+        for (int j = 0; j < KB; ++j)
+          if (j < G) wstore(wload(j), 0, j);
+      }
+      esimd::barrier();
+      for (int s = 0; s < S; ++s) {
+        const int buf = s & 1;
+        esimd::simd<uint32_t, kOp8 / 4> wn[KB];
+        if (uok) {
+#pragma unroll
+          for (int j = 0; j < KB; ++j)
+            if ((s + 1) * KB + j < G) wn[j] = wload((s + 1) * KB + j);
+        }
+#pragma unroll
+        for (int j = 0; j < KB; ++j) {
+          const int g = s * KB + j;
+          if (g >= G || m0 >= a.m) break;
+          const esimd::simd<float, MB> sa = esimd::block_load<float, MB>(as + static_cast<size_t>(g) * lds + m0);
+#pragma unroll
+          for (int c = 0; c < kCalls8; ++c) {
+            esimd::simd<uint32_t, 8 * MB> av32 = anext;
+            if (c + 1 < kCalls8) anext = aload(g, c + 1);
+            else if (g + 1 < G) anext = aload(g + 1, 0);
+            esimd::simd<uint8_t, 32 * MB> av = av32.template bit_cast_view<uint8_t>();
+            esimd::simd<int32_t, NT * MB * kW> gc(0);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+              const esimd::simd<uint8_t, kOp8> b = esimd::slm_block_load<uint8_t, kOp8>(slot(buf, j, cl, t, c));
+#pragma unroll
+              for (int r = 0; r < MB / 8; ++r) {
+                auto gv = gc.template select<128, 1>((t * MB + r * 8) * kW);
+                esimd::simd<int32_t, 128> cc = gv;
+                gv = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 128, kOp8, 256>(
+                    cc, b, av.template select<256, 1>(r * 256));
+              }
+            }
+            const int gg = g * 4 + c;
+            const esimd::simd<int32_t, MB> asv = esimd::block_load<int32_t, MB>(asum + static_cast<size_t>(gg) * lds + m0);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+              const int tt = tile_ok(cl, t) ? tile_of(cl, t) : tiles_all - 1;
+              const esimd::simd<float, kW> swv = esimd::block_load<sycl::half, kW>(a.s + static_cast<size_t>(gg) * a.n + tt * kW);
+              const esimd::simd<uint8_t, kW> zb = esimd::block_load<uint8_t, kW>(a.z + static_cast<size_t>(gg >> 1) * a.n + tt * kW);
+              const esimd::simd<int32_t, kW> zv = (gg & 1) ? esimd::simd<int32_t, kW>(zb >> 4) : esimd::simd<int32_t, kW>(zb & 15);
+              const esimd::simd<int32_t, kW> cz = esimd::simd<int32_t, kW>(8) - zv;
+              esimd::simd<int32_t, 128> zz;
+#pragma unroll
+              for (int x = 0; x < 8; ++x) zz.template select<16, 1>(x * 16) = cz;
+#pragma unroll
+              for (int r = 0; r < MB / 8; ++r) {
+                esimd::simd<int32_t, 128> f = gc.template select<128, 1>((t * MB + r * 8) * kW);
+                esimd::simd<int32_t, 128> ar;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ar.template select<16, 1>(i * 16) = esimd::simd<int32_t, 16>(asv[r * 8 + i]);
+                f = f + zz * ar;
+                esimd::simd<float, 128> ff = esimd::simd<float, 128>(f);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                  const int row = m0 + r * 8 + i;
+                  if (row >= a.m) continue;
+                  esimd::simd<float, kW> frow = ff.template select<16, 1>(i * 16);
+                  acc.template select<kW, 1>((t * MB + r * 8 + i) * kW) += frow * (swv * esimd::simd<float, kW>(sa[r * 8 + i]));
+                }
+              }
+            }
+          }
+        }
+        if (uok) {
+#pragma unroll
+          for (int j = 0; j < KB; ++j)
+            if ((s + 1) * KB + j < G) wstore(wn[j], buf ^ 1, j);
+        }
+        esimd::barrier();
+      }
+      if (m0 >= a.m) return;
+      auto store16 = [&]<int E>(bf16 *row, esimd::simd<bf16, E> h) SYCL_ESIMD_FUNCTION {
+        const esimd::simd<uint32_t, E / 2> d = h.template bit_cast_view<uint32_t>();
+        d.copy_to(reinterpret_cast<uint32_t *>(row));
+      };
+      if constexpr (GLU) {
+#pragma unroll
+        for (int t = 0; t < NH; ++t) {
+          if (!tile_ok(cl, t)) continue;
+          const int ot = (cb * CG + cl) * NH + t;
+#pragma unroll
+          for (int r = 0; r < MB; ++r) {
+            if (m0 + r >= a.m) break;
+            const esimd::simd<float, kW> gv = esimd::simd<bf16, kW>(acc.template select<kW, 1>((t * MB + r) * kW));
+            const esimd::simd<float, kW> uv = esimd::simd<bf16, kW>(acc.template select<kW, 1>(((t + NH) * MB + r) * kW));
+            const esimd::simd<float, kW> sg = gv * (esimd::simd<float, kW>(1.f) / (esimd::simd<float, kW>(1.f) + exp_cw(-gv)));
+            const esimd::simd<bf16, kW> hv = sg * uv;
+            store16(a.h + static_cast<size_t>(m0 + r) * a.ldh + static_cast<size_t>(ot) * kW, hv);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          if (!tile_ok(cl, t)) continue;
+          const int tt = tile_of(cl, t);
+#pragma unroll
+          for (int r = 0; r < MB; ++r) {
+            if (m0 + r >= a.m) break;
+            const esimd::simd<float, kW> v = acc.template select<kW, 1>((t * MB + r) * kW);
+            v.copy_to(a.c + static_cast<size_t>(m0 + r) * a.ldc + static_cast<size_t>(tt) * kW);
+          }
+        }
+      }
+    });
+  });
+}
+
+// The ct_zp shapes: 0 = 32 x 2 R 8, 1 = 8 x 4 R 16 (up to 96 rows), 2 = 16 x 4 R 16, 3 = 32 x 2 R 16. 24 x 4 HALF and the
+// SLM-free body are not built for zero points.
+sycl::event a8_shape_zp(sycl::queue &q, const Args &A, const int8_t *dq, const float *ds, const int32_t *asum, int lds, bool glu, int shape) {
+  if (glu) {
+    switch (shape) {
+      case 1: return launch_a8_zp<8, 4, 16, true, 4>(q, A, dq, ds, asum, lds);
+      case 2: return launch_a8_zp<16, 4, 16, true, 4>(q, A, dq, ds, asum, lds);
+      case 3: return launch_a8_zp<32, 2, 16, true, 4>(q, A, dq, ds, asum, lds);
+      default: return launch_a8_zp<32, 2, 8, true, 4>(q, A, dq, ds, asum, lds);
+    }
+  }
+  switch (shape) {
+    case 1: return launch_a8_zp<8, 4, 16, false, 2>(q, A, dq, ds, asum, lds);
+    case 2: return launch_a8_zp<16, 4, 16, false, 2>(q, A, dq, ds, asum, lds);
+    case 3: return launch_a8_zp<32, 2, 16, false, 2>(q, A, dq, ds, asum, lds);
+    default: return launch_a8_zp<32, 2, 8, false, 2>(q, A, dq, ds, asum, lds);
+  }
+}
+
+
+// ---- QAT g256 W4A8 prefill: the official INT4 checkpoint layout (w = (q + off) * s per (row, 256-k group)) ----
+// One fp16 scale and one fp16 offset per (column, 256-k group), so the fold runs ONCE per 128-k group (two groups per
+// scale/offset): sum_k a (q + off) s = s * ( sum_k a (q - 8) + (8 + off) * sum_k a ) over the 128-k group, the int32 DPAS
+// sums plus the (int32 asum x (8+off)) term in fp32, once per group: 4x fewer folds than the g32 zero-point body, whose
+// per-32-k scale/zero forces one fold per 32-k call. Plain GEMM only (gate|up is one matrix; no GLU epilogue needed).
+template <int MB, int NT, int R, int KB>
+class W4A8QatPf;
+
+template <int MB, int NT, int R, int KB>
+sycl::event launch_a8_qat(sycl::queue &q, const Args &A, const int8_t *aq, const float *as, const int32_t *asum, int lds) {
+  static_assert(MB % 8 == 0 && MB <= 32 && kWg % R == 0, "w4a8 qat tile shape");
+  constexpr int CG = kWg / R;
+  constexpr int kOp8 = 256, kCalls8 = 4;
+  constexpr int UPG = CG * NT * kCalls8;
+  static_assert(UPG <= kWg, "w4a8 qat: at most one staged unit per item and group");
+  const int tiles = A.n / kW;
+  const int cbs = (tiles + CG * NT - 1) / (CG * NT), rgs = (A.m + R * MB - 1) / (R * MB);
+  const size_t wgs = static_cast<size_t>(cbs) * rgs;
+  const Args a = A;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<W4A8QatPf<MB, NT, R, KB>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * KB * CG * NT * kW4BlockBytes>();
+      const int gid = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+      const int rb = gid % rgs, cb = gid / rgs;
+      const int rl = lid % R, cl = lid / R;
+      const int m0 = (rb * R + rl) * MB, G = a.k / kG, S = (G + KB - 1) / KB;
+      auto tile_of = [&](int g, int t) SYCL_ESIMD_FUNCTION { return (cb * CG + g) * NT + t; };
+      auto tile_ok = [&](int g, int t) SYCL_ESIMD_FUNCTION { return (cb * CG + g) * NT + t < tiles; };
+      auto slot = [&](int buf, int j, int g, int t, int c) SYCL_ESIMD_FUNCTION {
+        return static_cast<uint32_t>(((((buf * KB + j) * CG + g) * NT + t) * kCalls8 + c) * kOp8);
+      };
+      const uint32_t *a32 = reinterpret_cast<const uint32_t *>(aq);
+      const unsigned sw = static_cast<unsigned>(a.k - 1), sh = static_cast<unsigned>(a.m - 1);
+      const int ug = lid / (NT * kCalls8), ut = (lid / kCalls8) % NT, uc = lid % kCalls8;
+      const bool uok = lid < UPG && tile_ok(ug, ut);
+      const size_t wcol = static_cast<size_t>(tile_of(ug, ut)) * kW4BlockBytes + uc * kOp8;
+      auto wload = [&](int g) SYCL_ESIMD_FUNCTION {
+        return esimd::block_load<uint32_t, kOp8 / 4>(reinterpret_cast<const uint32_t *>(a.w + static_cast<size_t>(g) * tiles * kW4BlockBytes + wcol));
+      };
+      auto wstore = [&](esimd::simd<uint32_t, kOp8 / 4> v, int buf, int j) SYCL_ESIMD_FUNCTION {
+        esimd::simd<uint8_t, kOp8> nb = v.template bit_cast_view<uint8_t>();
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+          esimd::simd<uint32_t, 16> w = esimd::simd<uint32_t, 16>(nb.template select<16, 1>(q4 * 64));
+#pragma unroll
+          for (int b = 1; b < 4; ++b) w |= esimd::simd<uint32_t, 16>(nb.template select<16, 1>(q4 * 64 + b * 16)) << (8 * b);
+          v.template select<16, 1>(q4 * 16) = w ^ 0x88888888u;
+        }
+        esimd::slm_block_store<uint32_t, kOp8 / 4>(slot(buf, j, ug, ut, uc), v);
+      };
+      auto aload = [&](int g, int c) SYCL_ESIMD_FUNCTION { return esimd::load_2d<uint32_t, 8, MB>(a32, sw, sh, sw, (g * kG + c * 32) / 4, m0); };
+      esimd::simd<float, NT * MB * kW> acc(0.f);
+      esimd::simd<uint32_t, 8 * MB> anext = aload(0, 0);
+      if (uok) {
+#pragma unroll
+        for (int j = 0; j < KB; ++j)
+          if (j < G) wstore(wload(j), 0, j);
+      }
+      esimd::barrier();
+      for (int s = 0; s < S; ++s) {
+        const int buf = s & 1;
+        esimd::simd<uint32_t, kOp8 / 4> wn[KB];
+        if (uok) {
+#pragma unroll
+          for (int j = 0; j < KB; ++j)
+            if ((s + 1) * KB + j < G) wn[j] = wload((s + 1) * KB + j);
+        }
+#pragma unroll
+        for (int j = 0; j < KB; ++j) {
+          const int g = s * KB + j;
+          if (g >= G || m0 >= a.m) break;
+          esimd::simd<int32_t, NT * MB * kW> gs(0);
+#pragma unroll
+          for (int c = 0; c < kCalls8; ++c) {
+            esimd::simd<uint32_t, 8 * MB> av32 = anext;
+            if (c + 1 < kCalls8) anext = aload(g, c + 1);
+            else if (g + 1 < G) anext = aload(g + 1, 0);
+            esimd::simd<uint8_t, 32 * MB> av = av32.template bit_cast_view<uint8_t>();
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+              const esimd::simd<uint8_t, kOp8> b = esimd::slm_block_load<uint8_t, kOp8>(slot(buf, j, cl, t, c));
+#pragma unroll
+              for (int r = 0; r < MB / 8; ++r) {
+                auto gv = gs.template select<128, 1>((t * MB + r * 8) * kW);
+                esimd::simd<int32_t, 128> cc = gv;
+                gv = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 128, kOp8, 256>(
+                    cc, b, av.template select<256, 1>(r * 256));
+              }
+            }
+          }
+          // one fold per 128-k group: total = gs + (8 + off) * asum, acc += float(total) * (s * sa)
+          const int h = g >> 1;  // the 256-k group
+          const esimd::simd<int32_t, MB> asv = esimd::block_load<int32_t, MB>(asum + static_cast<size_t>(g) * lds + m0);
+          const esimd::simd<float, MB> sa = esimd::block_load<float, MB>(as + static_cast<size_t>(g) * lds + m0);
+#pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            const int tt = tile_ok(cl, t) ? tile_of(cl, t) : tiles - 1;
+            const esimd::simd<float, kW> swv = esimd::simd<float, kW>(esimd::block_load<sycl::half, kW>(a.s + static_cast<size_t>(h) * a.n + tt * kW));
+            const esimd::simd<float, kW> ofv = esimd::simd<float, kW>(esimd::block_load<sycl::half, kW>(a.off + static_cast<size_t>(h) * a.n + tt * kW));
+            const esimd::simd<float, kW> cf = ofv + esimd::simd<float, kW>(8.f);
+            esimd::simd<float, 128> offw;  // row-independent: (8 + offset) per column, 8 rows
+#pragma unroll
+            for (int x = 0; x < 8; ++x) offw.template select<16, 1>(x * 16) = cf;
+#pragma unroll
+            for (int r = 0; r < MB / 8; ++r) {
+              esimd::simd<int32_t, 128> f = gs.template select<128, 1>((t * MB + r * 8) * kW);
+              esimd::simd<int32_t, 128> ar;
+#pragma unroll
+              for (int i = 0; i < 8; ++i) ar.template select<16, 1>(i * 16) = esimd::simd<int32_t, 16>(asv[r * 8 + i]);
+              esimd::simd<float, 128> ff = esimd::simd<float, 128>(f);
+              ff = ff + offw * esimd::simd<float, 128>(ar);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) {
+                const int row = m0 + r * 8 + i;
+                if (row >= a.m) break;
+                esimd::simd<float, kW> frow = ff.template select<16, 1>(i * 16);
+                acc.template select<kW, 1>((t * MB + r * 8 + i) * kW) += frow * (swv * esimd::simd<float, kW>(sa[r * 8 + i]));
+              }
+            }
+          }
+        }
+        if (uok) {
+#pragma unroll
+          for (int j = 0; j < KB; ++j)
+            if ((s + 1) * KB + j < G) wstore(wn[j], buf ^ 1, j);
+        }
+        esimd::barrier();
+      }
+      if (m0 >= a.m) return;
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        if (!tile_ok(cl, t)) continue;
+        const int tt = tile_of(cl, t);
+#pragma unroll
+        for (int r = 0; r < MB; ++r) {
+          if (m0 + r >= a.m) break;
+          esimd::simd<float, kW> v = acc.template select<kW, 1>((t * MB + r) * kW);
+          v.copy_to(a.c + static_cast<size_t>(m0 + r) * a.ldc + static_cast<size_t>(tt) * kW);
+        }
+      }
+    });
+  });
+}
+
+sycl::event a8_shape_qat(sycl::queue &q, const Args &A, const int8_t *dq, const float *ds, const int32_t *asum, int lds, int shape) {
+  (void)shape;
+  // 32 x 2 R 8, KB 2 (the symmetric plain body's shape): 16 active items per work-group for small m too (shape 1 left
+  // only one item computing when m <= 8).
+  return launch_a8_qat<32, 2, 8, 2>(q, A, dq, ds, asum, lds);
+}
+
 // The oneDNN GLU with down's quantiser fused into its swiglu (glu_q8); the codes are registered for h's rows.
 sycl::event onednn_glu_q8(sycl::queue &q, const Args &A, const int8_t *aq, const float *as, int lds, const float *as_rows = nullptr) {
   bf16 *gu = nullptr;
@@ -1069,7 +1419,108 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
   return a8_shape(q, A, dq, ds, lds, glu, shape);
 }
 
+// The activation row sums for the folds: asum[g][row] = sum of the int8 codes over the group (32 for ct_zp, 128 for QAT g256).
+class A8AsumK;
+sycl::event a8_asum(sycl::queue &q, const int8_t *codes, int m, int k, int lds, int32_t *asum, int group) {
+  const int gpr = k / group;
+  const size_t n = static_cast<size_t>(m) * gpr;
+  return q.parallel_for<A8AsumK>(sycl::nd_range<1>((n + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
+    const size_t id = it.get_global_id(0);
+    if (id >= n) return;
+    const int r = static_cast<int>(id / gpr), gg = static_cast<int>(id % gpr);
+    const int8_t *p = codes + static_cast<size_t>(r) * k + gg * group;
+    int32_t s = 0;
+    for (int j = 0; j < group; ++j) s += p[j];
+    asum[static_cast<size_t>(gg) * lds + r] = s;
+  });
+}
+
+// The zero-point W4A8 prefill: quantise A (per row, 128-k group), the per-32-k row sums, then the ZP body.
+sycl::event w4a8_pf_zp(sycl::queue &q, const Args &A, bool glu) {
+  A8Scr sc;
+  {
+    std::lock_guard<std::mutex> lk(g_a8.mu);
+    const auto it = g_a8.scr.find(q.get_device());
+    if (it == g_a8.scr.end()) throw std::logic_error("w4a16_gemm_pf: W4A8 zero-point without a scratch on this device (w4a16_pf_a8_reserve)");
+    sc = it->second;
+  }
+  if (!sc.asum) throw std::logic_error("w4a16_gemm_pf: W4A8 zero-point scratch without asum (w4a16_pf_a8_reserve)");
+  if (A.m > sc.max_m || A.k > sc.max_k) throw std::invalid_argument("w4a16_gemm_pf: W4A8 zero-point call larger than the reserved scratch");
+  const int lds = a8_ld(A.m), gpr = A.k / kG;
+  const size_t items = static_cast<size_t>((A.m + 15) / 16) * gpr;
+  const bf16 *src = A.a;
+  const int lda = A.lda, m = A.m, k = A.k;
+  int8_t *dq = sc.q;
+  float *ds = sc.s;
+  int32_t *asum = sc.asum;
+  q.parallel_for<W4A8QuantZp>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0));
+  });
+  a8_asum(q, dq, m, k, lds, asum, 32);
+  int shape = g_a8_shape;
+  if (shape < 0 || shape == 5) shape = A.m <= 96 ? 1 : 0;
+  return a8_shape_zp(q, A, dq, ds, asum, lds, glu, shape);
+}
+
+
+// The QAT g256 W4A8 prefill: A quantised per (row, 128-k group), its 128-k row sums, then the QAT body.
+sycl::event qat_pf_impl(sycl::queue &q, int m, const bf16 *a, int lda, const uint8_t *w, const sycl::half *s, const sycl::half *off, float *c, int n, int k,
+                        int shape) {
+  A8Scr sc;
+  {
+    std::lock_guard<std::mutex> lk(g_a8.mu);
+    const auto it = g_a8.scr.find(q.get_device());
+    if (it == g_a8.scr.end()) throw std::logic_error("w4a8_qat_pf: no A8 scratch on this device (w4a16_pf_a8_reserve)");
+    sc = it->second;
+  }
+  if (!sc.asum) throw std::logic_error("w4a8_qat_pf: the A8 scratch has no asum (w4a16_pf_a8_reserve)");
+  if (m > sc.max_m || k > sc.max_k) throw std::invalid_argument("w4a8_qat_pf: call larger than the reserved scratch");
+  const int lds = a8_ld(m), gpr = k / kG;
+  const size_t items = static_cast<size_t>((m + 15) / 16) * gpr;
+  int8_t *dq = sc.q;
+  float *ds = sc.s;
+  int32_t *asum = sc.asum;
+  q.parallel_for<W4A8QuantQat>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    quant_2d16(a, lda, m, k, dq, ds, lds, it.get_global_id(0));
+  });
+  q.wait();  // the ESimd quantiser and the SYCL a8_asum kernel: one queue, in order; the wait is for the benchmark only
+  a8_asum(q, dq, m, k, lds, asum, kG);
+  if (std::getenv("XEN_MUSE_QAT_DUMP")) {  // debug: the first QAT GEMM's quantised A, its scales and row sums
+    static int dumped = 0;
+    if (!dumped++) {
+      std::vector<int8_t> hq(static_cast<size_t>(m) * k);
+      std::vector<float> hs(static_cast<size_t>(k / kG) * lds);
+      std::vector<int32_t> ha(static_cast<size_t>(k / kG) * lds);
+      q.memcpy(hq.data(), dq, hq.size()).wait();
+      q.memcpy(hs.data(), ds, hs.size() * 4).wait();
+      q.memcpy(ha.data(), asum, ha.size() * 4).wait();
+      std::FILE *f = std::fopen("/tmp/qatdump.bin", "wb");
+      if (f) {
+        std::fwrite(hq.data(), 1, hq.size(), f);
+        std::fwrite(hs.data(), 4, hs.size(), f);
+        std::fwrite(ha.data(), 4, ha.size(), f);
+        std::fclose(f);
+      }
+      std::fprintf(stderr, "qat dump: m=%d k=%d lds=%d codes=%zu scales=%zu asum=%zu\n", m, k, lds, hq.size(), hs.size(), ha.size());
+    }
+  }
+  Args A;
+  A.a = a; A.lda = lda; A.m = m; A.n = n; A.k = k;
+  A.w = w; A.s = s; A.off = off; A.c = c; A.ldc = n;
+  return a8_shape_qat(q, A, dq, ds, asum, lds, shape);
+}
+
+
 }  // namespace
+
+// The QAT g256 W4A8 prefill (see w4a16_gemm.hpp): the official INT4 checkpoint's `weight_packed` in the engine W4 blocks,
+// fp16 scales and offsets [k/256][n]; shape -1 = by m, else 0..3 (a8_shape_qat).
+sycl::event w4a8_qat_pf(sycl::queue &q, int m, const bf16 *a, int lda, const uint8_t *w, const sycl::half *scales, const sycl::half *offsets, float *c,
+                        int n, int k, int shape) {
+  if (m < 1 || n % kW || k % kG || lda < k || (lda * 2) % 16 || lda * 2 < 64)
+    throw std::invalid_argument("w4a8_qat_pf: shape (m >= 1, n % 16, k % 128, lda >= k with a 16-byte pitch of >= 64 bytes)");
+  return qat_pf_impl(q, m, a, lda, w, scales, offsets, c, n, k, shape);
+}
 
 void w4a16_pf_set_dequant(bool on) { g_dequant = on; }
 bool w4a16_pf_dequant() { return g_dequant; }
@@ -1112,17 +1563,25 @@ void w4a16_pf_a8_reserve(sycl::queue &q, int max_m, int max_k) {
     sycl::free(sc.s, q);
     sc.s = nullptr;
   }
+  if (sc.asum) {
+    sycl::free(sc.asum, q);
+    sc.asum = nullptr;
+  }
   max_m = std::max(max_m, sc.max_m), max_k = std::max(max_k, sc.max_k);
   sc.max_m = 0, sc.max_k = 0;
   sc.q = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, static_cast<size_t>(max_m) * max_k), q));
   const size_t ns = static_cast<size_t>(max_k / kG + 1) * a8_ld(max_m);
   sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, ns * 4), q));
-  if (!sc.q || !sc.s) {
+  const size_t na = static_cast<size_t>(max_k / 32 + 1) * a8_ld(max_m);
+  sc.asum = static_cast<int32_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, na * 4), q));
+  if (!sc.q || !sc.s || !sc.asum) {
     if (sc.q) sycl::free(sc.q, q), sc.q = nullptr;
     if (sc.s) sycl::free(sc.s, q), sc.s = nullptr;
+    if (sc.asum) sycl::free(sc.asum, q), sc.asum = nullptr;
     throw std::runtime_error("w4a16_pf_a8_reserve: device allocation failed");
   }
-  q.memset(sc.s, 0, ns * 4).wait();  // the pad rows' scales read by the last row block stay finite
+  q.memset(sc.s, 0, ns * 4).wait();     // the pad rows' scales read by the last row block stay finite
+  q.memset(sc.asum, 0, na * 4).wait();  // ... and their asums
   sc.max_m = max_m, sc.max_k = max_k;
 }
 
@@ -1412,8 +1871,9 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const bf16 *a, int lda, const u
     A.a = ar;
     A.lda = k;
   }
-  if (const uint8_t *z = w4_zero_points(w_packed)) {  // int4 g32 + zero points: the dequantised mode always
+  if (const uint8_t *z = w4_zero_points(w_packed)) {  // int4 g32 + zero points: the W4A8 ZP body when on, else the dequantised W4A16
     A.z = z;
+    if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf_zp(q, A, false);
     return launch_dq<false, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, false);
@@ -1451,8 +1911,9 @@ sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, 
   Args A{a, lda, m, 2 * n_half, k, w_packed, scales, nullptr, 0};
   A.h = h;
   A.ldh = ldh;
-  if (const uint8_t *z = w4_zero_points(w_packed)) {  // int4 g32 + zero points: the dequantised mode always
+  if (const uint8_t *z = w4_zero_points(w_packed)) {  // int4 g32 + zero points: the W4A8 ZP body when on, else the dequantised W4A16
     A.z = z;
+    if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf_zp(q, A, true);
     return launch_dq<true, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, true);

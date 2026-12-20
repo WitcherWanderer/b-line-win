@@ -78,6 +78,8 @@ class StepModel {
   // Rows one sequence's verify segment may carry (the fed token + its drafts), <= max_rows(): a model whose kernels
   // hold fewer rows per sequence than per step refuses a longer segment, so every draft source stops one row short.
   virtual int seg_rows_max() const { return max_rows(); }
+  // Maximum linear-chain verify rows for a single-sequence (N == 1) copy-lookup step (0 = use seg_rows_max()).
+  virtual int lookup_seg_rows_max() const { return 0; }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
   // Optional model metadata; does not influence admission, matching or batching.
@@ -524,6 +526,10 @@ struct BatchConfig {
   // model's drafter pass of that step is skipped (its context deferred). Lossless: drafts only decide how many tokens a
   // verify keeps. 0 = off; else the match length (2..8).
   int lookup = 0;
+  // Lossless suffix/n-gram context copy lookup (--copy-lookup / XEN_MUSE_COPY_LOOKUP): flat multi-occurrence 4-gram
+  // index with backward suffix extension, cursor continuation, instant cold-hit gate, and adaptive long-span verify
+  // (up to StepModel::lookup_seg_rows_max() rows when N == 1). Lossless: every proposed token is verified identically.
+  bool copy_lookup = false;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
@@ -667,6 +673,20 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
+    // Lossless context copy lookup (BatchConfig::copy_lookup): flat direct-mapped 4-gram table storing up to 4
+    // recent positions per bucket (zero per-insert heap allocs), plus cursor continuation and streak/cooldown state.
+    struct CopySlot {
+      uint32_t tag = 0;
+      int32_t pos[4] = {};
+      uint8_t n = 0;
+      uint8_t next = 0;
+    };
+    std::vector<CopySlot> cp_tab;
+    size_t cp_indexed = 0;
+    int32_t cp_src = -1;
+    int cp_streak = 0;
+    int cp_last_acc = 0;
+    int cp_cool = 0;
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -793,6 +813,9 @@ class BatchEngine final : public Engine {
   void lk_index(Req &r);
   void lk_score(Req &r);
   std::vector<int32_t> lk_propose(Req &r, int k);
+  // context copy lookup (BatchConfig::copy_lookup): flat 4-gram multi-occurrence index + longest backward suffix match
+  void cp_index(Req &r);
+  std::vector<int32_t> cp_propose(Req &r, int max_k, int &match_len, int32_t &src_pos);
   double spec_ms_[kSeqMax + 1][kDepthMax + 2] = {};  // EMA of a spec step's ms per (sequences, rows per sequence)
   static constexpr int kWarmSteps = 2;
   int step_n_[kSeqMax + 1][kDepthMax + 2];  // timed steps per shape; < 0: warm-up steps still to skip (constructor)

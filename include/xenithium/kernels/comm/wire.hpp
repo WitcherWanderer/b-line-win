@@ -208,6 +208,8 @@ struct PairRowsWire {
   // the bf16 wire (bf16(own) sent packed, bf16(own) + bf16(peer) summed in fp32), as
   // PairWire::bf16; both cards alike
   bool bf16 = false;
+  // per-32-group symmetric int8 wire (codes + packed bf16 scales; ~47% less PCIe traffic than bf16)
+  bool i8 = false;
   WireQuad quad{};  // four cards, as PairWire::quad (split stays two-card)
   uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };

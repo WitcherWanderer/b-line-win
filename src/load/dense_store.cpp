@@ -598,14 +598,19 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               // words as ct; scales to fp16 (bf16 sources must convert exactly); zero points from the [n/8][k/32] words
               const int64_t words = it2.cols / 8, gs = it2.cols / it2.G, src_gs = src_cols / it2.G, g0 = it2.col0 / it2.G;
               int64_t inexact = 0;
+              size_t i = 0;
+              int64_t rbase = 0;
+              while (i < it2.src_rows.size() && r0 >= rbase + (it2.src_rows[i].second - it2.src_rows[i].first)) {
+                rbase += it2.src_rows[i].second - it2.src_rows[i].first;
+                ++i;
+              }
               for (int64_t r = r0; r < r1; ++r) {
-                int64_t rr = r;
-                size_t i = 0;
-                while (rr >= it2.src_rows[i].second - it2.src_rows[i].first) {
-                  rr -= it2.src_rows[i].second - it2.src_rows[i].first;
+                while (i < it2.src_rows.size() && r >= rbase + (it2.src_rows[i].second - it2.src_rows[i].first)) {
+                  rbase += it2.src_rows[i].second - it2.src_rows[i].first;
                   ++i;
                 }
-                const size_t sr = static_cast<size_t>(it2.src_rows[i].first + rr);
+                if (i >= it2.src_rows.size()) throw std::logic_error("dense store: ct_zp slice row out of range");
+                const size_t sr = static_cast<size_t>(it2.src_rows[i].first + (r - rbase));
                 std::memcpy(&ctw[ii][static_cast<size_t>(r * words)], buf.data(*it2.src_t[i]) + (sr * (src_cols / 8) + it2.col0 / 8) * 4,
                             static_cast<size_t>(words) * 4);
                 const auto *ps = reinterpret_cast<const uint16_t *>(buf.data(*it2.src_s[i])) + sr * src_gs + g0;

@@ -264,6 +264,7 @@ class DFlash {
   // graphs (they hold the old wire). Other sums keep their wires: prefill_ctx's the lent one (the target's prefill
   // wire), the deferred context's flush fp32.
   void set_wire_bf16(bool on);
+  void set_wire_i8(bool on);
   int draft_vocab() const { return head_w_.empty() ? 0 : sub_k_ + 128; }
   int draft_vocab_s0() const { return sub_s0_; }  // the specials' first token id (index sub_k -> this)
   // checks (probe): card 0's last pass outputs (waits)
@@ -349,9 +350,12 @@ class DFlash {
   void load_dspine(const std::string &dir, const std::string &target_dir);
   int rows_ = kRows;  // DFlashOptions::rows
   bool wire_bf16_ = false;  // set_wire_bf16
+  bool wire_i8_ = false;    // set_wire_i8 (TP2 only)
   int32_t *host_ = nullptr;  // pinned: block ids [kRows], records [kMaxSegs][kSegRec], anchors [kMaxSegs], drafts [kMaxSegs][kRows]
   std::vector<LmMat> head_w_;  // the draft vocabulary's lm_head rows per card (empty: the target's lm_head)
   int head_n_ = 0, sub_k_ = 0, sub_s0_ = 0;
+  std::vector<int32_t> vocab_map_h_;  // optional frequency-ranked draft vocab table (XEN_DRAFT_VOCAB_MAP)
+  int32_t *vocab_map_d_ = nullptr;    // card 0 device copy of vocab_map_h_
   std::vector<kernels::DraftNoiseRec> noise_;  // per slot (set_noise)
   double ms_ = 0;
   double wait_ms_ = 0;

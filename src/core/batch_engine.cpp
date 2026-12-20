@@ -410,7 +410,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
   ev.tokens[ev.n++] = tok;
   r.think_forced_tail = forced;
-  if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
+  if (cfg_.lookup > 0 || cfg_.copy_lookup) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
   if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
@@ -543,13 +543,17 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
-    sr = 1 + (N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N));  // a held wide block
+    const bool copy_long = cfg_.copy_lookup && N == 1 && active_[dec[0]]->lk_used && m_.lookup_seg_rows_max() > 1;
+    int max_d = N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N);  // a held wide block
+    if (copy_long) max_d = std::max(max_d, m_.lookup_seg_rows_max() - 1);
+    sr = 1 + max_d;
     for (size_t i : dec) {
       const Req &r = *active_[i];
       sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
       sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
     }
-    sr = std::max(1, std::min(sr, m_.step_rows_at(N) / N));
+    const int step_cap = copy_long ? std::max(m_.step_rows_at(N), m_.lookup_seg_rows_max()) : m_.step_rows_at(N);
+    sr = std::max(1, std::min(sr, step_cap / N));
     std::fill(rr.begin(), rr.end(), sr);
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
@@ -916,7 +920,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) continue;  // the lookup's drafts: the drafter's acceptance is not observed
     depth_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.conf_rows) conf_observe(r, rk - 1, std::min(accepted, rk - 1));
-    if (cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
+    if (!cfg_.copy_lookup && cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
   }
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
@@ -946,25 +950,101 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // lookup drafting (BatchConfig::lookup): this step's proposals scored, the next ones made; the lookup drafts the next
   // step when it leads for every going request (one drafter per step: a verify's segments have the same rows; with
   // unequal segments at the largest picked depth, for all)
-  int lk_depth = depth;
-  for (int d : req_depth) lk_depth = std::max(lk_depth, d);
+  int lk_depth = std::min(depth, kDepthMax);
+  for (int d : req_depth) lk_depth = std::max(lk_depth, std::min(d, kDepthMax));
   // Deep lookup (XEN_LOOKUP_DEEP=1; B-Line: default OFF, upstream's is on): a copying request's lookup proposes as many tokens as
   // one sequence's segment can carry (up to kDepthMax and the model's segment rows), not only the drafter's depth for this many
   // sequences: a copy is right far more often than a draft, so at 2-4 streams it can fill segments the drafter's depth table
   // keeps short. The proposals are still scored against the tokens that came (lk_yield) and the step's layout still fits the rows.
   static const bool lk_deep = [] { const char *e = std::getenv("XEN_LOOKUP_DEEP"); return e && e[0] == '1'; }();
-  if (lk_deep && cfg_.lookup > 0 && going > 0)
-    lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
-  bool lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
+  bool lk_step = false;
   std::vector<std::vector<int32_t>> lk_props(static_cast<size_t>(N));
-  if (cfg_.lookup > 0)
+  std::vector<int32_t> cp_srcs(static_cast<size_t>(N), -1);
+  if (cfg_.copy_lookup) {
+    static const int cp_min_cold = [] {
+      const char *e = std::getenv("XEN_MUSE_COPY_MIN_MATCH");
+      if (!e || !*e) return 8;
+      return std::clamp(std::atoi(e), 4, 16);
+    }();
+    for (int k = 0; k < N; ++k) {
+      Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (fin[static_cast<size_t>(k)] != Finish::none || cut[static_cast<size_t>(k)]) continue;
+      const int rk = rv[static_cast<size_t>(k)];
+      if (r.lk_used && rk >= 2) {
+        const int acc_got = std::min(confirmed(k), rk - 1);
+        r.cp_last_acc = acc_got;
+        if (acc_got >= 5) {
+          r.cp_streak = std::min(r.cp_streak + 1, 16);
+          r.cp_cool = 0;
+          // acc[k].n is the exact count of newly emitted tokens pushed to r.lk_hist this step (each emit() increments keep)
+          const int64_t nxt_src = static_cast<int64_t>(r.cp_src) + acc[static_cast<size_t>(k)].n;
+          if (r.cp_src >= 4 && nxt_src < static_cast<int64_t>(r.lk_hist.size())) r.cp_src = static_cast<int32_t>(nxt_src);
+          else r.cp_src = -1;
+        } else {
+          r.cp_streak = 0;
+          r.cp_src = -1;
+          r.cp_cool = 2;
+        }
+      } else {
+        if (r.cp_cool > 0) --r.cp_cool;
+        r.cp_streak = 0;
+        r.cp_src = -1;
+      }
+    }
+    lk_step = (going > 0);
     for (int k = 0; k < N; ++k) {
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       if (fin[static_cast<size_t>(k)] != Finish::none) continue;
-      lk_score(r);
-      if (lk_depth > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
-      lk_step = lk_step && !lk_props[static_cast<size_t>(k)].empty() && r.lk_yield > r.df_yield;
+      if (think_pending(r) || r.think_forced_tail) {
+        lk_step = false;
+        continue;
+      }
+      int target_k = 0;
+      if (going == 1) {
+        const int lmax = m_.lookup_seg_rows_max();
+        const int model_cap = lmax > 1 ? lmax - 1 : std::max({lk_depth, m_.seg_rows_max() - 1});
+        // Smooth 4-tier ramp: cold hit stays on recorded 16-row SYCL graph (zero GSM8K/chat penalty),
+        // then ramps 15 -> 31 -> 63 -> model_cap (95) only as sustained copy acceptance proves the span length.
+        if (r.cp_streak >= 3 && r.cp_last_acc >= 54) target_k = model_cap;
+        else if (r.cp_streak >= 2 && r.cp_last_acc >= 26) target_k = std::min(model_cap, 63);
+        else if (r.cp_streak >= 1 && r.cp_last_acc >= 12) target_k = std::min(model_cap, 31);
+        else target_k = std::min(model_cap, 15);
+      } else {
+        target_k = std::max(0, std::min({lk_depth, m_.step_rows_at(going) / going - 1, m_.seg_rows_max() - 1}));
+      }
+      const int64_t rem_cap = std::max<int64_t>(0, m_.capacity() - r.pos - 1);
+      const int64_t rem_tok = r.params.max_tokens > 0
+                                  ? std::max<int64_t>(0, static_cast<int64_t>(r.params.max_tokens) - r.generated - 1)
+                                  : rem_cap;
+      const int64_t rem = std::min(rem_cap, rem_tok);
+      target_k = static_cast<int>(std::min<int64_t>(target_k, rem));
+      if (target_k < 1) {
+        lk_step = false;
+        continue;
+      }
+      int ml = 0;
+      int32_t src_pos = -1;
+      lk_props[static_cast<size_t>(k)] = cp_propose(r, target_k, ml, src_pos);
+      const int min_span = static_cast<int>(std::min<int64_t>(6, rem));
+      const int need_ml = r.cp_streak > 0 ? 4 : (r.cp_cool > 0 ? 10 : cp_min_cold);
+      const bool ok = !lk_props[static_cast<size_t>(k)].empty() &&
+                      static_cast<int>(lk_props[static_cast<size_t>(k)].size()) >= min_span && ml >= need_ml;
+      if (ok) cp_srcs[static_cast<size_t>(k)] = src_pos;
+      lk_step = lk_step && ok;
     }
+  } else {
+    if (lk_deep && cfg_.lookup > 0 && going > 0)
+      lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
+    lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
+    if (cfg_.lookup > 0)
+      for (int k = 0; k < N; ++k) {
+        Req &r = *active_[dec[static_cast<size_t>(k)]];
+        if (fin[static_cast<size_t>(k)] != Finish::none) continue;
+        lk_score(r);
+        if (lk_depth > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
+        lk_step = lk_step && !lk_props[static_cast<size_t>(k)].empty() && r.lk_yield > r.df_yield;
+      }
+  }
   size_t gi = 0;  // the going requests in order (req_depth)
   for (int k = 0; k < N; ++k) {
     auto &a = acc[static_cast<size_t>(k)];
@@ -1014,12 +1094,19 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
     r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
-    if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
-    else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
+    if (r.lk_used) {
+      r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
+      if (cfg_.copy_lookup) r.cp_src = cp_srcs[static_cast<size_t>(k)];
+    } else {
+      r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
+      if (cfg_.copy_lookup) r.cp_src = -1;
+    }
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
     if (think_pending(r)) {  // the close is queued: nothing drafts until it is out (think_cut already dropped them)
       r.drafts.clear();
       r.tree.clear();
+      r.lk_used = false;
+      r.cp_src = -1;
     }
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
@@ -1179,8 +1266,98 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
   if (j < n || !std::equal(r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j - n), r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j),
                            r.lk_hist.begin() + static_cast<std::ptrdiff_t>(L - n)))
     return prop;  // a hash collision
-  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) prop.push_back(r.lk_hist[q]);
+  const int64_t V = m_.vocab();
+  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) {
+    if (r.lk_hist[q] < 0 || r.lk_hist[q] >= V) break;
+    prop.push_back(r.lk_hist[q]);
+  }
   if (r.lk_pend.size() < 64) r.lk_pend.emplace_back(L, prop);
+  return prop;
+}
+
+namespace {
+uint64_t cp_hash4(const int32_t *t) {
+  uint64_t h = 0x9e3779b97f4a7c15ull;
+  for (int i = 0; i < 4; ++i) h = (h ^ static_cast<uint32_t>(t[i])) * 0x100000001b3ull + (h >> 29);
+  h ^= h >> 33;
+  return h;
+}
+}  // namespace
+
+void BatchEngine::cp_index(Req &r) {
+  const size_t L = r.lk_hist.size();
+  if (L <= 4) return;
+  if (r.cp_tab.empty()) {
+    size_t sz = 4096;
+    while (sz < 65536 && sz < L * 2) sz <<= 1;
+    r.cp_tab.assign(sz, Req::CopySlot{});
+    r.cp_indexed = 4;
+  }
+  const size_t mask = r.cp_tab.size() - 1;
+  const int32_t *h = r.lk_hist.data();
+  for (; r.cp_indexed < L; ++r.cp_indexed) {
+    const uint64_t hv = cp_hash4(h + r.cp_indexed - 4);
+    const uint32_t tag = static_cast<uint32_t>(hv >> 32) | 1u;
+    auto &b = r.cp_tab[static_cast<size_t>(hv) & mask];
+    if (b.tag != tag) {
+      b.tag = tag;
+      b.pos[0] = static_cast<int32_t>(r.cp_indexed);
+      b.n = 1;
+      b.next = 1;
+    } else {
+      b.pos[b.next & 3u] = static_cast<int32_t>(r.cp_indexed);
+      b.next = static_cast<uint8_t>((b.next + 1u) & 3u);
+      if (b.n < 4) ++b.n;
+    }
+  }
+}
+
+std::vector<int32_t> BatchEngine::cp_propose(Req &r, int max_k, int &match_len, int32_t &src_pos) {
+  match_len = 0;
+  src_pos = -1;
+  std::vector<int32_t> prop;
+  const size_t L = r.lk_hist.size();
+  if (L <= 4 || max_k <= 0) return prop;
+  cp_index(r);
+  if (r.cp_tab.empty()) return prop;
+  const int32_t *h = r.lk_hist.data();
+  const size_t mask = r.cp_tab.size() - 1;
+  const uint64_t hv = cp_hash4(h + L - 4);
+  const uint32_t tag = static_cast<uint32_t>(hv >> 32) | 1u;
+  int32_t cands[5];
+  int nc = 0;
+  if (r.cp_src >= 4 && static_cast<size_t>(r.cp_src) < L) cands[nc++] = r.cp_src;
+  const auto &b = r.cp_tab[static_cast<size_t>(hv) & mask];
+  if (b.tag == tag) {
+    for (uint8_t i = 0; i < b.n; ++i) cands[nc++] = b.pos[i];
+  }
+  int32_t best_j = -1;
+  int best_ml = 0;
+  bool best_cur = false;
+  for (int ci = 0; ci < nc; ++ci) {
+    const int32_t j = cands[ci];
+    if (j < 4 || static_cast<size_t>(j) >= L) continue;
+    if (h[j - 1] != h[L - 1] || h[j - 2] != h[L - 2] || h[j - 3] != h[L - 3] || h[j - 4] != h[L - 4]) continue;
+    int ml = 4;
+    const int ml_cap = static_cast<int>(std::min<size_t>(32, std::min<size_t>(static_cast<size_t>(j), L)));
+    while (ml < ml_cap && h[j - 1 - ml] == h[L - 1 - ml]) ++ml;
+    const bool is_cur = (r.cp_src >= 4 && j == r.cp_src);
+    if (ml > best_ml || (ml == best_ml && is_cur && !best_cur) || (ml == best_ml && is_cur == best_cur && j > best_j)) {
+      best_j = j;
+      best_ml = ml;
+      best_cur = is_cur;
+    }
+  }
+  if (best_j < 0) return prop;
+  match_len = best_ml;
+  src_pos = best_j;
+  const size_t lim = std::min(L, static_cast<size_t>(best_j) + static_cast<size_t>(max_k));
+  prop.reserve(lim - static_cast<size_t>(best_j));
+  const int64_t V = m_.vocab();
+  for (size_t q = static_cast<size_t>(best_j); q < lim; ++q) {
+    if (h[q] < 0 || h[q] >= V) break;
+    prop.push_back(h[q]);
+  }
   return prop;
 }
 
@@ -1191,7 +1368,7 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
 // drafts depth_max.
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
-  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax) return depth_max;
+  if (!cfg_.adaptive_depth || depth_max <= 0 || depth_max > kDepthMax || N > kSeqMax) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
   if (cur < 0 || cur > depth_max) cur = depth_max;
@@ -2636,12 +2813,18 @@ void BatchEngine::loop() {
       r->cached = static_cast<size_t>(start);
       r->pos = start;
       r->prompt_len = r->prompt.size();
-      if (cfg_.lookup > 0) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
+      if (cfg_.lookup > 0 || cfg_.copy_lookup) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
         r->lk_hist = r->prompt;
         r->lk_idx.clear();
         r->lk_indexed = 0;
         r->lk_pend.clear();
         r->lk_used = false;
+        r->cp_tab.clear();
+        r->cp_indexed = 0;
+        r->cp_src = -1;
+        r->cp_streak = 0;
+        r->cp_last_acc = 0;
+        r->cp_cool = 0;
       }
       r->t_submit = s.t_submit;
       r->t_admit = now;

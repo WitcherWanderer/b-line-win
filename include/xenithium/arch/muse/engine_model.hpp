@@ -19,16 +19,30 @@ class Fabric;
 
 namespace xenithium::arch::muse {
 
+class MuseVisionStore;
+
 struct EngineOptions {
-  int64_t context = 8192;    // KV rows: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
-  int prefill_chunk = 256;   // prompt rows per prefill call
+  int slots = 1;             // concurrent sequences (1..8; >1 requires TP1 or TP2 weight split XEN_MUSE_TP2_ROW=0)
+  int64_t context = 8192;    // KV rows per slot: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
+  int prefill_chunk = 1024;  // prompt rows per prefill call
   int threads = 16;          // loader threads
   bool quiet = false;
+  std::string kv = "bf16";   // "bf16" or "int8": all 52 layers int8 K/V + one fp32 scale per token-head (TP1)
+  // DFlash-2 drafter (Meta's `-assistant` checkpoint, a DFlash2DraftModel: 5 layers, block 16, taps [1,13,25,37,49]).
+  std::string drafter_dir;   // checkpoint dir; empty = no drafter
+  int drafter_depth = 15;    // most drafts per pass (1..15 for block 16)
+  int drafter_tree = 0;      // > 0: a best-first tree of up to this many nodes instead of the chain (1..15)
+  int drafter_tree_wide = 15;  // tree node budget for wide (16-row) blocks (1..31; >15 = wide 17..32 row verify)
+  int draft_vocab = 0;       // trimmed drafter lm_head vocab K (0 = full target vocab; e.g. 32768 / 65536)
+  double drafter_cut = 0.0;  // chain confidence cut (DFlashOptions::conf_cut; 0 = every draft)
+  int drafter_dense_bytes = 1;  // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 RTN at load
+  bool copy_lookup = false;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
 };
 
 struct EngineStats {
   double load_seconds = 0.0;
-  int64_t kv_bytes = 0;
+  int64_t kv_bytes = 0;       // the target's KV (global layers + the sliding ring), excludes the drafter
+  int64_t drafter_bytes = 0;  // the DFlash-2 drafter's weights + rings + scratch on the card (0 = none)
   int64_t parameters = 0;
   int rows_max = 1;
   int layers = 0, local_layers = 0, global_layers = 0;
@@ -43,10 +57,13 @@ class EngineModel final : public core::StepModel {
   const EngineStats &stats() const;
 
   // core::StepModel
-  int slots() const override { return 1; }
+  int slots() const override;
   int64_t capacity() const override;
   int64_t vocab() const override;
-  int max_rows() const override { return 1; }
+  int max_rows() const override;       // 16..32 with the DFlash drafter, else slots()
+  int step_rows_at(int sequences) const override;
+  int seg_rows_max() const override;
+  int lookup_seg_rows_max() const override;
   int prefill_chunk() const override;
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
@@ -55,8 +72,33 @@ class EngineModel final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  int cand_tiles() const override;
+  void fetch_after_verify(int T) override;
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override;
+  // DFlash-2 speculative decoding (single sequence): the engine verifies 1..16 rows through verify(), reads their
+  // picks/logits, then accept() commits the kept rows and drafts the next block.
+  bool has_drafter() const;
+  int draft_depth(int sequences) const override;
+  int64_t kv_ahead(int depth) const override;
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override;
+  void verify(const std::vector<SpecSeg> &segs) override;
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
+  std::vector<int> draft_parents(int slot) const override;
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
 
   int64_t position() const;
+
+  // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
+  void set_vision_store(MuseVisionStore *store);
+
+  // Capture (`tools/muse-engine --capture-dir`): after prefill() / step() / verify() the last run's per-row
+  // 5-tap features [rows][5*hidden] (the exact bf16 buffer the drafter reads) and the target's head input
+  // (the post-final-norm xn the frozen lm_head consumes) [rows][hidden] can be read back to the host. The
+  // drafter must be loaded (its feature buffers hold the taps); capture_enable(false) turns it off.
+  void capture_enable(bool on);
+  bool capture_enabled() const;
+  void capture_take(int rows, std::vector<uint16_t> &taps, std::vector<uint16_t> &head_input);
 
  private:
   struct Impl;

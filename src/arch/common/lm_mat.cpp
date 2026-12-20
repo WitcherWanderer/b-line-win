@@ -16,6 +16,7 @@ LmMat lm_mat(const load::DeviceTensor &t) {
 }
 
 sycl::event lm_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const LmMat &w, float *logits) {
+  if (w.custom) return w.custom(q, rows, x, logits);
   if (w.is_w4()) return kernels::w4a16_gemm_rows(q, rows, x, w.w4.w, w.w4.scales, logits, w.w4.n, w.w4.k);
   return kernels::dense_gemm(q, rows, x, w.d, logits);
 }

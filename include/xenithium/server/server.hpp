@@ -58,6 +58,10 @@ class MediaHook {
   // request so the vision store can avoid waiting on rows the request holds for its own earlier images.
   virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) = 0;
   virtual int32_t image_token() const = 0;
+  // Optional boundary tokens emitted around an image's virtual token span when the chat template only prints
+  // image_token() (Muse expands <|patch|> -> <|image_start|> + N * <|patch|> + <|image_end|>); -1 = none (Qwen).
+  virtual int32_t image_start() const { return -1; }
+  virtual int32_t image_end() const { return -1; }
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // An image in a format the native decoders do not read (WebP, GIF, BMP, ...): the server tries the hook after
   // util:decode_image refuses the bytes; a hook with ffmpeg decodes it there. The default answers false and the

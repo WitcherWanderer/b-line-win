@@ -103,7 +103,7 @@ bool load_generation_defaults(const std::string& model_dir, SamplingParams& sp, 
 // One request's output for one step. MTP depth 3 accepts at most 4 tokens per step;
 // the inline array keeps the per-step path free of allocations.
 struct Event {
-  static constexpr int kMaxTokens = 16;  // a step's tokens for one request (a 16-row verify keeps up to 16)
+  static constexpr int kMaxTokens = 128;  // a step's tokens for one request (up to 128-row copy-lookup verify)
   uint64_t id = 0;
   uint8_t n = 0;
   int32_t tokens[kMaxTokens] = {};

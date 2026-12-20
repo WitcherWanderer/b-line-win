@@ -97,6 +97,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.step_rows_cap = sr > kernels::kStepRows64 ? kernels::kMaxRows : sr > kernels::kStepRows32 ? kernels::kStepRows64 : 0;  // 64 / 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
+  if (o.kv == "int4") throw serve::OptionError("--kv int4 is built for arch muse; arch qwen38 takes int8|bf16|int8-v4");
   if (o.kv == "int8-v4h") throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B (qwen35); arch qwen38 takes int8|bf16|int8-v4");
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   if (o.kv_split == "tokens" && o.tp != 4)  // two cards per kv head: four cards (2 kv heads)
