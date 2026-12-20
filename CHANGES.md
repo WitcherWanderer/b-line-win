@@ -20,13 +20,15 @@ variables.
 
 ## Native Windows build (b-line-win, 20 Dec 2026)
 
-Not part of nxtlvltech's B-Line. Based on B-Line v1.0.0.
+Not part of nxtlvltech's B-Line. Based on B-Line v1.0.0 plus one later upstream commit.
 
 - New `win/` folder: Windows stand-ins for the POSIX calls, a Schannel TLS client, a Windows image decoder, build and start
   scripts, tests. See [win/README.md](win/README.md).
 - New server option `--vision-min-pixels` (default 0 = the checkpoint's own minimum): smaller images are scaled up to it.
 - Small `_WIN32` branches in the engine files that carry a "Changed in 2026 for the native Windows build" line. Linux
   behaviour is meant to be unchanged, but this fork has not been compiled on Linux.
+- Upstream commit bd82075 (contributed by deriknel): faster prompt reading for Qwen4-35B-A3B on one card. Measured here at
+  +12 to +14 % from 2K to 111K tokens, with identical greedy text and logprobs.
 
 ## 1.0.0 (13 Dec 2026, Eastern)
 

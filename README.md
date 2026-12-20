@@ -100,6 +100,17 @@ Measured on 20 December 2026. Same arguments, 512-token answers, thinking off, 1
 The Windows figures are from the text-only build; with images on, the median was again 284 tok/s. Prompts up to 516K tokens
 were checked at the default 512K context, and 1,039K with `-Context 1048576`.
 
+This table was measured before upstream's faster prompt reading (bd82075) was added. Old and new Windows builds compared,
+with identical greedy answers and unchanged writing speed:
+
+| Prompt tokens | Before | Now |
+|---|---|---|
+| 1,734 | 5,835 tok/s | 6,648 tok/s |
+| 6,837 | 5,960 tok/s | 6,660 tok/s |
+| 23,267 | 5,798 tok/s | 6,534 tok/s |
+| 38,998 | 5,710 tok/s | 6,421 tok/s |
+| 111,450 | 5,472 tok/s | 6,125 tok/s |
+
 Not tested: sessions lasting hours, `-Resident 0`, several long prompts at once.
 
 ## More
