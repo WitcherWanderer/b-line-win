@@ -284,6 +284,8 @@ class StepModel {
   // them (begin() does too). 0 (the default): every slot owns capacity() tokens and kv_reserve always succeeds.
   virtual int64_t kv_pool_tokens() const { return 0; }
   virtual int64_t kv_free_tokens() const { return 0; }
+  // Without a pool: the tokens of context the slots hold now, for /metrics (-1 = not reported: no KV series).
+  virtual int64_t kv_fill_tokens() const { return -1; }
   virtual bool kv_reserve(int slot, int64_t tokens) { (void)slot, (void)tokens; return true; }
   virtual void kv_release(int slot) { (void)slot; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
@@ -368,6 +370,9 @@ class StepModel {
   //   snap_restore_disk(slot, key): the snapshot's bytes come back from the store and the slot stands at its position,
   //     as after snap_restore. false = gone; the caller takes the cold path.
   virtual bool spill_on() const { return false; }
+  // Ephemeral Tier-2 store (e.g. in-process Host-RAM swap, --kv-spill-dir ram): no index.bin on disk and no
+  // shutdown flush (contents vanish on process exit).
+  virtual bool spill_ephemeral() const { return false; }
   virtual uint64_t spill_model_tag() const { return static_cast<uint64_t>(vocab()); }
   virtual void spill_clear() {}
   virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }

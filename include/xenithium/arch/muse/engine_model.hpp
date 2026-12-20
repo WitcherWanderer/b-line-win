@@ -26,6 +26,7 @@ struct EngineOptions {
   int64_t context = 8192;    // KV rows per slot: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
   int prefill_chunk = 1024;  // prompt rows per prefill call
   int threads = 16;          // loader threads
+  int snapshots = 0;         // prefix-cache snapshots (sliding-layer + drafter KV rings in host RAM, 0 GPU VRAM)
   bool quiet = false;
   std::string kv = "bf16";   // "bf16" or "int8": all 52 layers int8 K/V + one fp32 scale per token-head (TP1)
   // DFlash-2 drafter (Meta's `-assistant` checkpoint, a DFlash2DraftModel: 5 layers, block 16, taps [1,13,25,37,49]).
@@ -87,7 +88,38 @@ class EngineModel final : public core::StepModel {
   std::vector<int> draft_parents(int slot) const override;
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
 
+  // Prefix cache (PR #62, extended to TP1/TP2/TP4, bf16/int8/int4 KV, multi-slot snap_fork, and DFlash-2 rings).
+  // Global layers stay in place below pos; each snapshot holds the 39 sliding layers' KV rings (+ DFlash rings) in host RAM.
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  int64_t snapshot_bytes_actual() const;
+  static int64_t snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv = "int8", int tp = 1, bool with_drafter = false);
+
+  // Tier-2 KV spill/restore: pass "ram" (or "memory"/"host") for in-process Host-RAM swap, or a filesystem path
+  // for persistent CRC32-checked NVMe spillover (model::KvSpill). Works across TP1/TP2/TP4, bf16/int8/int4, slots 1..8.
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
+  bool spill_on() const override;
+  bool spill_ephemeral() const override;
+  uint64_t spill_model_tag() const override;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
+  uint64_t spill_cap_bytes() const;
+  size_t spill_record_bytes(int64_t tokens) const;
+
   int64_t position() const;
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
+  void kv_release(int slot) override;
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);

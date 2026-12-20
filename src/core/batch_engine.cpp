@@ -148,29 +148,32 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
   spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
   if (spill_on_) {
-    std::fprintf(stderr, "engine: Tier-2 KV spill on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
-                 cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
+    const char *tier = m_.spill_ephemeral() ? "RAM" : "NVMe";
+    std::fprintf(stderr, "engine: Tier-2 KV spill on (%s): %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
+                 tier, cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
-    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
-    idx_flush_.start(idx_path);
-    const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
-    if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
-      std::fprintf(stderr,
-                   "engine: Tier-2 KV spill index %s belongs to another model or configuration; dropping index and sweeping old records\n",
-                   idx_path.c_str());
-      ::unlink(idx_path.c_str());
-      m_.spill_clear();
-      stats_.spill_bytes = m_.spill_disk_bytes();
-    } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
-      spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
-        return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
-      });
-      spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
-      for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
-      if (spill_idx_.size() > 0) {
-        std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+    if (!m_.spill_ephemeral()) {
+      const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+      idx_flush_.start(idx_path);
+      const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
+      if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
+        std::fprintf(stderr,
+                     "engine: Tier-2 KV spill index %s belongs to another model or configuration; dropping index and sweeping old records\n",
                      idx_path.c_str());
+        ::unlink(idx_path.c_str());
+        m_.spill_clear();
         stats_.spill_bytes = m_.spill_disk_bytes();
+      } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
+        spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+          return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+        });
+        spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+        for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
+        if (spill_idx_.size() > 0) {
+          std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+                       idx_path.c_str());
+          stats_.spill_bytes = m_.spill_disk_bytes();
+        }
       }
     }
   }
@@ -181,7 +184,7 @@ BatchEngine::~BatchEngine() {
   stop();
   // Flush parked slots to Tier-2 NVMe before freeing their snapshots so active sessions survive restarts.
   // Runs before Model's destructor closes the spill writer, bounded by a 20 s cap so service shutdown stays within SIGKILL timeouts.
-  if (spill_on_) {
+  if (spill_on_ && !m_.spill_ephemeral()) {
     constexpr double kFlushLimitS = 20.0;
     const auto t0 = clock::now();
     int flushed = 0;
@@ -1715,6 +1718,8 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  stats_.kv_fill_tokens = pool > 0 ? -1 : m_.kv_fill_tokens();
+  stats_.kv_slot_tokens = static_cast<int64_t>(m_.slots()) * m_.capacity();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -1871,11 +1876,13 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
 
 namespace {
 // the length of the common prefix of a and the concatenation b1 ++ b2
-int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2) {
+int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t vocab) {
   const size_t n = std::min(a.size(), n1 + b2.size());
   size_t i = 0;
-  for (; i < n; ++i)
-    if (a[i] != (i < n1 ? b1[i] : b2[i - n1])) break;
+  for (; i < n; ++i) {
+    const int32_t t = a[i];
+    if (t >= vocab || t != (i < n1 ? b1[i] : b2[i - n1])) break;
+  }
   return static_cast<int64_t>(i);
 }
 }  // namespace
@@ -2008,13 +2015,13 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  if (save_idx) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
+  if (save_idx && !m_.spill_ephemeral()) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
     if (sp_log || ms > 1000.0)
-      std::fprintf(stderr, "engine: Tier-2 save of slot %d (%lld tokens) held the scheduler %.0f ms (%zu requests running)\n", slot,
-                   static_cast<long long>(pos), ms, active_.size());
+      std::fprintf(stderr, "engine: Tier-2 %s save of slot %d (%lld tokens) held the scheduler %.1f ms (%zu requests running)\n",
+                   m_.spill_ephemeral() ? "RAM" : "NVMe", slot, static_cast<long long>(pos), ms, active_.size());
   }
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.spill_saves++;
@@ -2091,7 +2098,8 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
   static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
   const double ms = dsec(clock::now() - t_in).count() * 1e3;
   if (sp_log || ms > 1000.0)
-    std::fprintf(stderr, "spill: %lld prompt tokens from NVMe onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
+    std::fprintf(stderr, "spill: %lld prompt tokens from %s onto slot %d (the scheduler held %.1f ms)\n",
+                 static_cast<long long>(r), m_.spill_ephemeral() ? "RAM" : "NVMe", dst, ms);
   return true;
 }
 
@@ -2320,7 +2328,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
-    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
+    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
     // the cold run's last call does not start at R
     auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
@@ -2374,7 +2382,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
     if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
-    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out);
+    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, m_.vocab());
     const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
@@ -2409,7 +2417,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       const SlotCache &c = pc_[static_cast<size_t>(s)];
       const Req *b = busy(s);
       if (b ? c.snaps.empty() : c.hist.empty()) continue;
-      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
+      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
       line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
               std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
       for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";
@@ -2495,6 +2503,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
   SlotCache &dc = pc_[static_cast<size_t>(dst)];
   if (in_place) {
+    // Non-pooled models overwrite dst's global pages from best.R onward: spill its deeper prefix first if worth saving.
+    if (spill_on_ && !kv_shared_ && !dc.snaps.empty() &&
+        dc.snaps.back().pos - best.R >= std::max<int64_t>(1, cfg_.kv_spill_min_tokens))
+      pc_tier2_write(dst, dc.hist);
     if (kv_shared_) m_.kv_trim(dst, best.R);
     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
   } else {
@@ -3506,7 +3518,7 @@ void BatchEngine::loop() {
         stats_.running = static_cast<uint32_t>(active_.size());
       }
     }
-    if (kv_shared_) kv_stats();
+    if (kv_shared_ || m_.kv_fill_tokens() >= 0) kv_stats();
     if (pc_on_) pc_stats();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);

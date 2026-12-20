@@ -14,9 +14,15 @@
 #include "xenithium/arch/muse/engine_model.hpp"
 #include "xenithium/arch/muse/vision.hpp"
 
+#include <sys/mman.h>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <deque>
+#include <fstream>
+#include <limits>
+#include <unordered_map>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -46,6 +52,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 
@@ -147,6 +154,8 @@ struct EngineModel::Impl {
     int8_t *qat_aq = nullptr;
     float *qat_sa = nullptr;
     bf16 *qat_rs = nullptr;
+    char *spill_bounce = nullptr;
+    size_t spill_bounce_bytes = 0;
   };
   std::vector<CardState> cs;
   std::vector<float> row_host;
@@ -189,6 +198,480 @@ struct EngineModel::Impl {
   bool graphs_on = true;
   bool graphs_logged = false;
   MuseVisionStore *vision_store = nullptr;
+  std::string model_dir;
+
+  // Tier-2 KV spill/restore (Host-RAM swap via --kv-spill-dir ram, or persistent CRC32-checked NVMe KvSpill).
+  struct RawBuf {
+    char *ptr = nullptr;
+    size_t len = 0;
+    RawBuf() = default;
+    ~RawBuf() { reset(); }
+    RawBuf(const RawBuf &) = delete;
+    RawBuf &operator=(const RawBuf &) = delete;
+    RawBuf(RawBuf &&o) noexcept : ptr(o.ptr), len(o.len) {
+      o.ptr = nullptr;
+      o.len = 0;
+    }
+    RawBuf &operator=(RawBuf &&o) noexcept {
+      if (this != &o) {
+        reset();
+        ptr = o.ptr;
+        len = o.len;
+        o.ptr = nullptr;
+        o.len = 0;
+      }
+      return *this;
+    }
+    bool alloc(size_t n) {
+      reset();
+      if (n == 0) return true;
+      void *p = std::malloc(n);
+      if (!p) return false;
+#ifdef MADV_HUGEPAGE
+      if (n >= (2ULL << 20)) (void)::madvise(p, n, MADV_HUGEPAGE);
+#endif
+      ptr = static_cast<char *>(p);
+      len = n;
+      return true;
+    }
+    void reset() noexcept {
+      if (ptr) std::free(ptr);
+      ptr = nullptr;
+      len = 0;
+    }
+    char *data() noexcept { return ptr; }
+    const char *data() const noexcept { return ptr; }
+    size_t size() const noexcept { return len; }
+  };
+  struct RamRec {
+    model::KvSpill::Meta meta;
+    RawBuf data;
+  };
+  struct DevSpan {
+    char *dev = nullptr;
+    char *host = nullptr;
+    size_t len = 0;
+  };
+  std::vector<int> kv_reps;            // unique KV-shard representative card indices (TP1:{0}, TP2:{0,1}, TP4:{0,2})
+  std::vector<int> kv_shard_idx;       // card c -> index into kv_reps
+  size_t loc_shard_bytes = 0;          // bytes of all 39 sliding layers for one slot on one unique KV shard
+  size_t glob_page_shard_bytes = 0;    // bytes of 1 global KV page across all 13 global layers on one unique KV shard
+  std::vector<size_t> df_card_bytes;   // [C] bytes of one slot's DFlash-2 rings on card c
+  bool spill_enabled = false;
+  bool spill_ram_mode = false;
+  uint64_t spill_tag = 0;
+  model::KvSpill disk_spill;
+  uint64_t ram_cap = 0;
+  uint64_t ram_bytes = 0;
+  uint64_t ram_evictions = 0;
+  uint64_t ram_next_key = 0;
+  std::unordered_map<uint64_t, RamRec> ram_recs;
+  std::deque<uint64_t> ram_order;
+
+  static bool is_ram_spill_dir(const std::string &dir) {
+    std::string lo;
+    lo.reserve(dir.size());
+    for (unsigned char ch : dir) lo.push_back(static_cast<char>(std::tolower(ch)));
+    return lo == "ram" || lo == "memory" || lo == "host" || lo == ":ram:";
+  }
+
+  static uint64_t auto_ram_cap_bytes() {
+    constexpr uint64_t kMaxDefault = 64ULL << 30;
+    constexpr uint64_t kFallback = 16ULL << 30;
+    std::ifstream f("/proc/meminfo");
+    std::string key, unit;
+    uint64_t kib = 0;
+    while (f >> key >> kib >> unit) {
+      if (key == "MemAvailable:") {
+        const uint64_t quarter = (kib * 1024ULL) / 4ULL;
+        return std::max<uint64_t>(2ULL << 30, std::min<uint64_t>(kMaxDefault, quarter));
+      }
+    }
+    return kFallback;
+  }
+
+  size_t kv_bytes_per_page_layer() const {
+    const size_t toks = 64ULL * static_cast<size_t>(kv_heads_local());
+    const size_t hd = static_cast<size_t>(cfg.head_dim);
+    if (kv_i4) return toks * (hd + 16);
+    if (kv_i8) return toks * (2 * hd + 8);
+    return toks * (4 * hd);
+  }
+
+  int active_glob_pages(int64_t p) const {
+    if (p <= 0) return 0;
+    const int64_t need = (p + 63) / 64;
+    int max_spg = 0;
+    for (int l = 0; l < cfg.layers; ++l) {
+      if (cfg.local[static_cast<size_t>(l)] == 0) {
+        max_spg = cs[0].slot_pages[static_cast<size_t>(l)];
+        break;
+      }
+    }
+    return static_cast<int>(std::min<int64_t>(need, max_spg));
+  }
+
+  template <class Fn>
+  void for_each_kv_piece(int c, int l, int slot, int n_pages, Fn &&fn) const {
+    if (n_pages <= 0) return;
+    const CardState &S = cs[static_cast<size_t>(c)];
+    const size_t hkv_l = static_cast<size_t>(kv_heads_local());
+    const size_t hd = static_cast<size_t>(cfg.head_dim);
+    const size_t spg = static_cast<size_t>(S.slot_pages[static_cast<size_t>(l)]);
+    const size_t tok_off = static_cast<size_t>(slot) * spg * 64ULL * hkv_l;
+    const size_t tok_cnt = static_cast<size_t>(n_pages) * 64ULL * hkv_l;
+    if (kv_i4) {
+      const size_t q_bytes = tok_cnt * (hd / 2);
+      const size_t s_bytes = tok_cnt * 2 * sizeof(uint32_t);
+      fn(reinterpret_cast<char *>(S.kv_k4[static_cast<size_t>(l)] + tok_off * (hd / 2)), q_bytes);
+      fn(reinterpret_cast<char *>(S.kv_v4[static_cast<size_t>(l)] + tok_off * (hd / 2)), q_bytes);
+      fn(reinterpret_cast<char *>(S.kv_ks4[static_cast<size_t>(l)] + tok_off * 2), s_bytes);
+      fn(reinterpret_cast<char *>(S.kv_vs4[static_cast<size_t>(l)] + tok_off * 2), s_bytes);
+    } else if (kv_i8) {
+      const size_t q_bytes = tok_cnt * hd;
+      const size_t s_bytes = tok_cnt * sizeof(float);
+      fn(reinterpret_cast<char *>(S.kv_k8[static_cast<size_t>(l)] + tok_off * hd), q_bytes);
+      fn(reinterpret_cast<char *>(S.kv_v8[static_cast<size_t>(l)] + tok_off * hd), q_bytes);
+      fn(reinterpret_cast<char *>(S.kv_ks[static_cast<size_t>(l)] + tok_off), s_bytes);
+      fn(reinterpret_cast<char *>(S.kv_vs[static_cast<size_t>(l)] + tok_off), s_bytes);
+    } else {
+      const size_t b_bytes = tok_cnt * hd * sizeof(bf16);
+      fn(reinterpret_cast<char *>(S.kv_k[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
+      fn(reinterpret_cast<char *>(S.kv_v[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
+    }
+  }
+
+  bool ensure_bounce(int c) {
+    CardState &S = cs[static_cast<size_t>(c)];
+    if (S.spill_bounce) return true;
+    sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+    for (size_t sz : {size_t{32ULL << 20}, size_t{8ULL << 20}}) {
+      try {
+        S.spill_bounce = sycl::malloc_host<char>(sz, qc);
+      } catch (...) {
+        S.spill_bounce = nullptr;
+      }
+      if (S.spill_bounce) {
+        S.spill_bounce_bytes = sz;
+        return true;
+      }
+    }
+    std::fprintf(stderr, "muse: spill failed to allocate pinned host bounce buffer on card %d\n", c);
+    return false;
+  }
+
+  // Batched parallel DMA using each card's own SYCL-context pinned bounce buffer (zero cross-context aliasing).
+  bool dma_spans_parallel(const std::vector<int> &cards_list, const std::vector<std::vector<DevSpan>> &spans_by_idx, bool d2h) {
+    const size_t M = cards_list.size();
+    if (M == 0) return true;
+    for (size_t i = 0; i < M; ++i)
+      if (!ensure_bounce(cards_list[i])) return false;
+    std::vector<size_t> si(M, 0), off(M, 0);
+    struct Pending {
+      char *host;
+      size_t bounce_off;
+      size_t len;
+    };
+    std::vector<std::vector<Pending>> pend(M);
+    std::vector<bool> active(M, false);
+    for (;;) {
+      bool any = false;
+      for (size_t i = 0; i < M; ++i) {
+        pend[i].clear();
+        active[i] = false;
+        const int c = cards_list[i];
+        CardState &S = cs[static_cast<size_t>(c)];
+        sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+        const auto &spv = spans_by_idx[i];
+        size_t used = 0;
+        while (si[i] < spv.size() && used < S.spill_bounce_bytes) {
+          const DevSpan &sp = spv[si[i]];
+          if (sp.len == 0) {
+            ++si[i];
+            off[i] = 0;
+            continue;
+          }
+          const size_t take = std::min(sp.len - off[i], S.spill_bounce_bytes - used);
+          if (d2h) {
+            qc.memcpy(S.spill_bounce + used, sp.dev + off[i], take);
+            pend[i].push_back({sp.host + off[i], used, take});
+          } else {
+            std::memcpy(S.spill_bounce + used, sp.host + off[i], take);
+            qc.memcpy(sp.dev + off[i], S.spill_bounce + used, take);
+          }
+          used += take;
+          off[i] += take;
+          active[i] = true;
+          any = true;
+          if (off[i] == sp.len) {
+            ++si[i];
+            off[i] = 0;
+          }
+        }
+      }
+      if (!any) break;
+      for (size_t i = 0; i < M; ++i)
+        if (active[i]) fab.compute(static_cast<size_t>(cards_list[i])).wait();
+      if (d2h) {
+        for (size_t i = 0; i < M; ++i) {
+          const char *b = cs[static_cast<size_t>(cards_list[i])].spill_bounce;
+          for (const Pending &p : pend[i]) std::memcpy(p.host, b + p.bounce_off, p.len);
+        }
+      }
+    }
+    return true;
+  }
+
+  size_t spill_snap_bytes_total() const {
+    size_t tot = loc_shard_bytes * kv_reps.size();
+    for (size_t b : df_card_bytes) tot += b;
+    return tot;
+  }
+
+  size_t spill_payload_bytes_for_pages(int n_glob_pages) const {
+    return spill_snap_bytes_total() + static_cast<size_t>(n_glob_pages) * glob_page_shard_bytes * kv_reps.size();
+  }
+
+  void collect_loc_spans(int c, int slot, char *host_base, std::vector<DevSpan> &out) const {
+    size_t off = 0;
+    for (int l = 0; l < cfg.layers; ++l) {
+      if (cfg.local[static_cast<size_t>(l)] == 0) continue;
+      const int rp = cs[static_cast<size_t>(c)].ring_pages[static_cast<size_t>(l)];
+      for_each_kv_piece(c, l, slot, rp, [&](char *dev, size_t len) {
+        out.push_back(DevSpan{dev, host_base + off, len});
+        off += len;
+      });
+    }
+  }
+
+  void collect_glob_spans(int c, int slot, int n_pages, char *host_base, std::vector<DevSpan> &out) const {
+    size_t off = 0;
+    for (int l = 0; l < cfg.layers; ++l) {
+      if (cfg.local[static_cast<size_t>(l)] != 0) continue;
+      for_each_kv_piece(c, l, slot, n_pages, [&](char *dev, size_t len) {
+        out.push_back(DevSpan{dev, host_base + off, len});
+        off += len;
+      });
+    }
+  }
+
+  void collect_df_spans(int c, int slot, char *host_base, std::vector<DevSpan> &out) const {
+    if (!dflash) return;
+    size_t off = 0;
+    for (const auto &[ptr, len] : dflash->ring_pieces(c, slot)) {
+      out.push_back(DevSpan{static_cast<char *>(ptr), host_base + off, len});
+      off += len;
+    }
+    if (off != df_card_bytes[static_cast<size_t>(c)]) fail("collect_df_spans: ring_pieces byte total mismatch");
+  }
+
+  void init_spill_layout() {
+    kv_reps.clear();
+    kv_shard_idx.assign(static_cast<size_t>(C), 0);
+    std::map<int, int> shard_to_rep;
+    for (int c = 0; c < C; ++c) {
+      const int sh = kv_shard_of(c);
+      auto it = shard_to_rep.find(sh);
+      if (it == shard_to_rep.end()) {
+        const int idx = static_cast<int>(kv_reps.size());
+        kv_reps.push_back(c);
+        shard_to_rep[sh] = idx;
+        kv_shard_idx[static_cast<size_t>(c)] = idx;
+      } else {
+        kv_shard_idx[static_cast<size_t>(c)] = it->second;
+      }
+    }
+    const size_t bpp = kv_bytes_per_page_layer();
+    loc_shard_bytes = 0;
+    glob_page_shard_bytes = 0;
+    int loc_rp = 0;
+    for (int l = 0; l < cfg.layers; ++l) {
+      if (cfg.local[static_cast<size_t>(l)] != 0) {
+        loc_rp = cs[0].ring_pages[static_cast<size_t>(l)];
+        loc_shard_bytes += static_cast<size_t>(loc_rp) * bpp;
+      } else {
+        glob_page_shard_bytes += bpp;
+      }
+    }
+    df_card_bytes.assign(static_cast<size_t>(C), 0);
+    if (dflash) {
+      for (int c = 0; c < C; ++c) df_card_bytes[static_cast<size_t>(c)] = dflash->ring_slot_bytes(c);
+    }
+    if (!snaps.empty()) {
+      for (int c = 0; c < C; ++c) {
+        if (loc_shard_bytes + df_card_bytes[static_cast<size_t>(c)] != snap_card_bytes[static_cast<size_t>(c)])
+          fail("init_spill_layout: snap_card_bytes mismatch on card " + std::to_string(c));
+      }
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xffULL;
+        h *= 1099511628211ULL;
+      }
+    };
+    auto mix_str = [&](const std::string &s) {
+      mix_u64(s.size());
+      for (unsigned char ch : s) {
+        h ^= ch;
+        h *= 1099511628211ULL;
+      }
+    };
+    mix_str("muse-kvspill-v1");
+    mix_u64(model::KvSpill::kLayoutVersion);
+    mix_u64(static_cast<uint64_t>(cfg.vocab));
+    mix_u64(static_cast<uint64_t>(cfg.layers));
+    mix_u64(static_cast<uint64_t>(cfg.hidden));
+    mix_u64(static_cast<uint64_t>(cfg.heads));
+    mix_u64(static_cast<uint64_t>(cfg.kv_heads));
+    mix_u64(static_cast<uint64_t>(cfg.head_dim));
+    mix_u64(static_cast<uint64_t>(cfg.sliding_window));
+    mix_u64(static_cast<uint64_t>(cfg.n_local));
+    mix_u64(static_cast<uint64_t>(cfg.n_global));
+    mix_u64(static_cast<uint64_t>(kv_i4 ? 4 : (kv_i8 ? 8 : 16)));
+    mix_u64(static_cast<uint64_t>(C));
+    mix_u64(static_cast<uint64_t>(kv_reps.size()));
+    mix_u64(static_cast<uint64_t>(kv_heads_local()));
+    mix_u64(static_cast<uint64_t>(loc_rp));
+    mix_u64(static_cast<uint64_t>(stats.parameters));
+    mix_u64(dflash ? 1ULL : 0ULL);
+    if (dflash) {
+      mix_u64(static_cast<uint64_t>(dflash->ring_tokens()));
+      for (size_t b : df_card_bytes) mix_u64(static_cast<uint64_t>(b));
+      mix_str(opts.drafter_dir);
+    }
+    mix_str(model_dir);
+    spill_tag = h ? h : 1ULL;
+  }
+
+  void reset_slot_transient(int slot) {
+    tree_parents_[static_cast<size_t>(slot)].clear();
+    if (num_slots == 1) {
+      last_pick = -1;
+      picks_n = 0;
+      verify_slots.clear();
+      verify_p0s.clear();
+      verify_seg_rows = 0;
+      verify_rows = 0;
+      verify_is_tree = false;
+      logits_on_device = false;
+      verify_logits_in_gu = false;
+    } else {
+      last_pick = -1;
+      logits_on_device = false;
+      verify_logits_in_gu = false;
+    }
+  }
+
+  void ram_evict_to_fit(size_t need_bytes) {
+    while (ram_cap > 0 && ram_bytes + need_bytes > ram_cap && !ram_order.empty()) {
+      const uint64_t old_k = ram_order.front();
+      ram_order.pop_front();
+      auto it = ram_recs.find(old_k);
+      if (it == ram_recs.end()) continue;
+      ram_bytes -= it->second.data.size();
+      ram_recs.erase(it);
+      ++ram_evictions;
+    }
+  }
+
+  // Prefix-cache snapshots (host RAM, 0 GPU VRAM): per-card sliding-layer KV rings (+ DFlash-2 context rings).
+  struct Snap {
+    int64_t pos = 0;
+    int slot = -1;
+    std::array<std::vector<uint8_t>, 4> host;
+  };
+  std::vector<Snap> snaps;
+  std::array<size_t, 4> snap_card_bytes{};
+
+  void copy_rings(int slot, Snap &s, bool save) {
+    if (slot < 0 || slot >= num_slots) fail("copy_rings: slot out of range");
+    if (dflash) dflash->settle(slot, save ? std::numeric_limits<int64_t>::max() : 0);
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    const int hkv_l = kv_heads_local();
+    for (int c = 0; c < C; ++c) {
+      CardState &S = cs[static_cast<size_t>(c)];
+      sycl::queue &q = fab.compute(static_cast<size_t>(c));
+      uint8_t *h = s.host[static_cast<size_t>(c)].data();
+      size_t at = 0;
+      auto cp = [&](void *dev, size_t bytes) {
+        if (save) q.memcpy(h + at, dev, bytes);
+        else q.memcpy(dev, h + at, bytes);
+        at += bytes;
+      };
+      for (int l = 0; l < cfg.layers; ++l) {
+        const size_t rp = static_cast<size_t>(S.ring_pages[static_cast<size_t>(l)]);
+        if (!rp) continue;
+        const size_t p0 = static_cast<size_t>(slot) * static_cast<size_t>(S.slot_pages[static_cast<size_t>(l)]);
+        const size_t elem0 = p0 * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t sc0 = p0 * 64 * static_cast<size_t>(hkv_l);
+        const size_t n = rp * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t sn = rp * 64 * static_cast<size_t>(hkv_l);
+        if (kv_i4) {
+          cp(S.kv_k4[static_cast<size_t>(l)] + elem0 / 2, n / 2);
+          cp(S.kv_v4[static_cast<size_t>(l)] + elem0 / 2, n / 2);
+          cp(S.kv_ks4[static_cast<size_t>(l)] + sc0 * 2, sn * 2 * sizeof(uint32_t));
+          cp(S.kv_vs4[static_cast<size_t>(l)] + sc0 * 2, sn * 2 * sizeof(uint32_t));
+        } else if (kv_i8) {
+          cp(S.kv_k8[static_cast<size_t>(l)] + elem0, n);
+          cp(S.kv_v8[static_cast<size_t>(l)] + elem0, n);
+          cp(S.kv_ks[static_cast<size_t>(l)] + sc0, sn * sizeof(float));
+          cp(S.kv_vs[static_cast<size_t>(l)] + sc0, sn * sizeof(float));
+        } else {
+          cp(S.kv_k[static_cast<size_t>(l)] + elem0, n * sizeof(bf16));
+          cp(S.kv_v[static_cast<size_t>(l)] + elem0, n * sizeof(bf16));
+        }
+      }
+      if (dflash) {
+        const size_t db = dflash->ring_slot_bytes(c);
+        dflash->ring_copy(c, q, slot, h + at, save);
+        at += db;
+      }
+      if (at != snap_card_bytes[static_cast<size_t>(c)]) fail("copy_rings: byte count mismatch");
+    }
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+  }
+
+  void copy_global_kv(int dst, int src, int64_t pos_limit) {
+    if (dst < 0 || dst >= num_slots || src < 0 || src >= num_slots || dst == src) fail("copy_global_kv: bad slot");
+    const size_t n_pages = static_cast<size_t>((pos_limit + 63) / 64);
+    if (!n_pages) return;
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    const int hkv_l = kv_heads_local();
+    for (int c = 0; c < C; ++c) {
+      CardState &S = cs[static_cast<size_t>(c)];
+      sycl::queue &q = fab.compute(static_cast<size_t>(c));
+      for (int l = 0; l < cfg.layers; ++l) {
+        if (S.ring_pages[static_cast<size_t>(l)] != 0) continue;  // global layers only
+        const size_t spg = static_cast<size_t>(S.slot_pages[static_cast<size_t>(l)]);
+        if (n_pages > spg) fail("copy_global_kv: pos exceeds slot_pages");
+        const size_t src_p0 = static_cast<size_t>(src) * spg;
+        const size_t dst_p0 = static_cast<size_t>(dst) * spg;
+        const size_t s_elem = src_p0 * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t d_elem = dst_p0 * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t s_sc = src_p0 * 64 * static_cast<size_t>(hkv_l);
+        const size_t d_sc = dst_p0 * 64 * static_cast<size_t>(hkv_l);
+        const size_t n = n_pages * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t sn = n_pages * 64 * static_cast<size_t>(hkv_l);
+        if (kv_i4) {
+          q.memcpy(S.kv_k4[static_cast<size_t>(l)] + d_elem / 2, S.kv_k4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
+          q.memcpy(S.kv_v4[static_cast<size_t>(l)] + d_elem / 2, S.kv_v4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
+          q.memcpy(S.kv_ks4[static_cast<size_t>(l)] + d_sc * 2, S.kv_ks4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
+          q.memcpy(S.kv_vs4[static_cast<size_t>(l)] + d_sc * 2, S.kv_vs4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
+        } else if (kv_i8) {
+          q.memcpy(S.kv_k8[static_cast<size_t>(l)] + d_elem, S.kv_k8[static_cast<size_t>(l)] + s_elem, n);
+          q.memcpy(S.kv_v8[static_cast<size_t>(l)] + d_elem, S.kv_v8[static_cast<size_t>(l)] + s_elem, n);
+          q.memcpy(S.kv_ks[static_cast<size_t>(l)] + d_sc, S.kv_ks[static_cast<size_t>(l)] + s_sc, sn * sizeof(float));
+          q.memcpy(S.kv_vs[static_cast<size_t>(l)] + d_sc, S.kv_vs[static_cast<size_t>(l)] + s_sc, sn * sizeof(float));
+        } else {
+          q.memcpy(S.kv_k[static_cast<size_t>(l)] + d_elem, S.kv_k[static_cast<size_t>(l)] + s_elem, n * sizeof(bf16));
+          q.memcpy(S.kv_v[static_cast<size_t>(l)] + d_elem, S.kv_v[static_cast<size_t>(l)] + s_elem, n * sizeof(bf16));
+        }
+      }
+    }
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+  }
   bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
   bool prof = std::getenv("XEN_MUSE_PROF") != nullptr;
   struct ProfAcc {
@@ -212,7 +695,7 @@ struct EngineModel::Impl {
   };
   mutable ProfAcc p_dec{}, p_ver{};
 
-  Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)) {
+  Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)), model_dir(dir) {
     cfg = Config::load(dir);
     C = static_cast<int>(fab.size());
     if (C != 1 && C != 2 && C != 4) fail("the engine runs on 1, 2, or 4 cards (TP1/TP2/TP4), fabric has " + std::to_string(C));
@@ -311,6 +794,25 @@ struct EngineModel::Impl {
     }
     kv_alloc();
     scratch_alloc();
+    if (!row_split) {
+      const int hkv_l = kv_heads_local();
+      for (int c = 0; c < C; ++c) {
+        const CardState &S = cs[static_cast<size_t>(c)];
+        size_t b = 0;
+        for (int l = 0; l < cfg.layers; ++l) {
+          const size_t rp = static_cast<size_t>(S.ring_pages[static_cast<size_t>(l)]);
+          if (!rp) continue;
+          const size_t n = rp * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+          const size_t sn = rp * 64 * static_cast<size_t>(hkv_l);
+          if (kv_i4) b += n + sn * 4 * sizeof(uint32_t);
+          else if (kv_i8) b += 2 * n + 2 * sn * sizeof(float);
+          else b += 2 * n * sizeof(bf16);
+        }
+        if (dflash) b += dflash->ring_slot_bytes(c);
+        snap_card_bytes[static_cast<size_t>(c)] = b;
+      }
+      if (opts.snapshots > 0) snaps.resize(static_cast<size_t>(opts.snapshots));
+    }
     if (C > 1) wire_init();
     if (!row_split) cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, wide_tree_rows);
     {
@@ -386,6 +888,7 @@ struct EngineModel::Impl {
     }
     stats.drafter_bytes = 0;
     if (dflash) for (int c = 0; c < C; ++c) stats.drafter_bytes += static_cast<int64_t>(dflash->card_bytes(static_cast<size_t>(c)));
+    init_spill_layout();
   }
 
   ~Impl() {
@@ -398,8 +901,11 @@ struct EngineModel::Impl {
                       static_cast<void *>(S.tree_depths_h), static_cast<void *>(S.tree_ancm_h), static_cast<void *>(S.path_h),
                       static_cast<void *>(S.seg_rec_h), static_cast<void *>(S.row_slots_h),
                       static_cast<void *>(S.row_pos_h), static_cast<void *>(S.row_rope_pos_h),
-                      static_cast<void *>(S.picks_h), static_cast<void *>(S.vals_h)})
+                      static_cast<void *>(S.picks_h), static_cast<void *>(S.vals_h),
+                      static_cast<void *>(S.spill_bounce)})
         if (p) sycl::free(p, qc);
+      S.spill_bounce = nullptr;
+      S.spill_bounce_bytes = 0;
     }
   }
 
@@ -1941,6 +2447,14 @@ int EngineModel::lookup_seg_rows_max() const { return (impl_->dflash && impl_->c
 bool EngineModel::has_drafter() const { return impl_->dflash != nullptr; }
 int EngineModel::prefill_chunk() const { return impl_->rows_max; }
 int64_t EngineModel::position() const { return impl_->pos[0]; }
+int64_t EngineModel::kv_fill_tokens() const {
+  int64_t n = 0;
+  for (int64_t p : impl_->pos) n += p;
+  return n;
+}
+void EngineModel::kv_release(int slot) {
+  if (slot >= 0 && slot < impl_->num_slots) impl_->pos[static_cast<size_t>(slot)] = 0;
+}
 
 int EngineModel::draft_depth(int sequences) const {
   if (!impl_->dflash || sequences < 1 || sequences > impl_->num_slots) return 0;
@@ -1958,6 +2472,7 @@ void EngineModel::begin(int slot) {
   if (slot < 0 || slot >= impl_->num_slots) fail("begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   impl_->pos[static_cast<size_t>(slot)] = 0;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
+  if (impl_->dflash) impl_->dflash->settle(slot, 0);
   if (impl_->num_slots == 1) {
     impl_->last_pick = -1;
     impl_->picks_n = 0;
@@ -1969,6 +2484,108 @@ void EngineModel::begin(int slot) {
     impl_->logits_on_device = false;
     impl_->verify_logits_in_gu = false;
   }
+}
+
+int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int tp, bool with_drafter) {
+  const int C = std::max(1, tp);
+  const int rows = std::max(1, std::min(2048, prefill_chunk));
+  const int64_t ring_pages = (c.sliding_window + rows - 2) / 64 + 2;
+  const int64_t hkv_l = std::max(1, c.kv_heads / C);
+  const int64_t n = ring_pages * 64 * hkv_l * c.head_dim;
+  const int64_t sn = ring_pages * 64 * hkv_l;
+  int64_t per_layer = 0;
+  if (kv == "int4") per_layer = n + sn * 4 * static_cast<int64_t>(sizeof(uint32_t));
+  else if (kv == "int8") per_layer = 2 * n + 2 * sn * static_cast<int64_t>(sizeof(float));
+  else per_layer = 2 * n * static_cast<int64_t>(sizeof(bf16));
+  int64_t total = int64_t{C} * int64_t{c.n_local} * per_layer;
+  // Conservative upper bound for DFlash-2 5-layer context ring (2048+16 tokens, 8 KV heads split across TP)
+  if (with_drafter) {
+    const int64_t df_hkv_l = std::max(1, 8 / C);
+    total += int64_t{C} * 5 * 2 * 2064 * df_hkv_l * 128 * static_cast<int64_t>(sizeof(bf16));
+  }
+  return total;
+}
+
+int64_t EngineModel::snapshot_bytes_actual() const {
+  int64_t sum = 0;
+  for (int c = 0; c < impl_->C; ++c) sum += static_cast<int64_t>(impl_->snap_card_bytes[static_cast<size_t>(c)]);
+  return sum;
+}
+
+int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
+
+bool EngineModel::snap_live(int slot) const {
+  return slot >= 0 && slot < impl_->num_slots && snap_capacity() > 0 && impl_->pos[static_cast<size_t>(slot)] > 0;
+}
+
+void EngineModel::resume(int slot) {
+  if (!snap_live(slot)) fail("resume: no live sequence on slot " + std::to_string(slot));
+  impl_->tree_parents_[static_cast<size_t>(slot)].clear();
+  impl_->last_pick = -1;
+  impl_->logits_on_device = false;
+  impl_->verify_logits_in_gu = false;
+}
+
+int EngineModel::snap_save(int slot) {
+  if (slot < 0 || slot >= impl_->num_slots || impl_->pos[static_cast<size_t>(slot)] <= 0)
+    fail("snap_save: no sequence on slot " + std::to_string(slot));
+  for (size_t id = 0; id < impl_->snaps.size(); ++id) {
+    Impl::Snap &s = impl_->snaps[id];
+    if (s.pos) continue;
+    try {
+      for (int c = 0; c < impl_->C; ++c) {
+        if (s.host[static_cast<size_t>(c)].size() != impl_->snap_card_bytes[static_cast<size_t>(c)])
+          s.host[static_cast<size_t>(c)].resize(impl_->snap_card_bytes[static_cast<size_t>(c)]);
+      }
+    } catch (const std::bad_alloc &) {
+      for (int c = 0; c < impl_->C; ++c) s.host[static_cast<size_t>(c)].clear();
+      return -1;
+    }
+    impl_->copy_rings(slot, s, true);
+    s.pos = impl_->pos[static_cast<size_t>(slot)];
+    s.slot = slot;
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+
+void EngineModel::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= impl_->num_slots || id < 0 || id >= snap_capacity())
+    fail("snap_restore: slot " + std::to_string(slot) + " id " + std::to_string(id));
+  Impl::Snap &s = impl_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.slot != slot || s.pos > impl_->pos[static_cast<size_t>(slot)])
+    fail("snap_restore: invalid snapshot id " + std::to_string(id) + " (pos " + std::to_string(s.pos) +
+         ", snap_slot " + std::to_string(s.slot) + ", slot " + std::to_string(slot) + " at " +
+         std::to_string(impl_->pos[static_cast<size_t>(slot)]) + ")");
+  impl_->copy_rings(slot, s, false);
+  impl_->pos[static_cast<size_t>(slot)] = s.pos;
+  impl_->tree_parents_[static_cast<size_t>(slot)].clear();
+  impl_->last_pick = -1;
+  impl_->logits_on_device = false;
+  impl_->verify_logits_in_gu = false;
+}
+
+void EngineModel::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= impl_->num_slots || src < 0 || src >= impl_->num_slots || dst == src || id < 0 || id >= snap_capacity())
+    fail("snap_fork: dst " + std::to_string(dst) + " src " + std::to_string(src) + " id " + std::to_string(id));
+  Impl::Snap &s = impl_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.slot != src || s.pos > impl_->pos[static_cast<size_t>(src)])
+    fail("snap_fork: invalid snapshot id " + std::to_string(id) + " (pos " + std::to_string(s.pos) +
+         ", snap_slot " + std::to_string(s.slot) + ", src " + std::to_string(src) + " at " +
+         std::to_string(impl_->pos[static_cast<size_t>(src)]) + ")");
+  impl_->copy_global_kv(dst, src, s.pos);
+  impl_->copy_rings(dst, s, false);
+  impl_->pos[static_cast<size_t>(dst)] = s.pos;
+  impl_->tree_parents_[static_cast<size_t>(dst)].clear();
+  impl_->last_pick = -1;
+  impl_->logits_on_device = false;
+  impl_->verify_logits_in_gu = false;
+}
+
+void EngineModel::snap_free(int id) {
+  if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
+  impl_->snaps[static_cast<size_t>(id)].pos = 0;
+  impl_->snaps[static_cast<size_t>(id)].slot = -1;
 }
 
 void EngineModel::set_vision_store(MuseVisionStore *store) { impl_->vision_store = store; }
@@ -2485,6 +3102,392 @@ void EngineModel::capture_take(int rows, std::vector<uint16_t> &taps, std::vecto
   head_input.resize(static_cast<size_t>(rows) * H);
   q.memcpy(taps.data(), I.cap_src, taps.size() * 2).wait();          // the bf16 taps the drafter reads
   q.memcpy(head_input.data(), I.cs[0].xn, head_input.size() * 2).wait();  // the post-final-norm head input
+}
+
+bool EngineModel::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  if (impl_->row_split) {
+    if (err) *err = "Muse Tier-2 spill requires XEN_MUSE_TP2_ROW=0";
+    return false;
+  }
+  if (snap_capacity() <= 0) {
+    if (err) *err = "Muse Tier-2 spill requires prefix cache snapshots (--prefix-cache 1)";
+    return false;
+  }
+  if (dir.empty()) {
+    if (err) *err = "empty spill directory";
+    return false;
+  }
+  spill_clear();
+  impl_->disk_spill.close();
+  impl_->spill_enabled = false;
+  impl_->spill_ram_mode = false;
+  impl_->ram_evictions = 0;
+  if (Impl::is_ram_spill_dir(dir)) {
+    impl_->ram_cap = cap_bytes > 0 ? cap_bytes : Impl::auto_ram_cap_bytes();
+    impl_->spill_ram_mode = true;
+    impl_->spill_enabled = true;
+    return true;
+  }
+  if (!impl_->disk_spill.open(dir, cap_bytes, err)) return false;
+  impl_->spill_ram_mode = false;
+  impl_->spill_enabled = true;
+  return true;
+}
+
+bool EngineModel::spill_on() const { return impl_->spill_enabled; }
+
+bool EngineModel::spill_ephemeral() const { return impl_->spill_enabled && impl_->spill_ram_mode; }
+
+uint64_t EngineModel::spill_model_tag() const { return impl_->spill_tag; }
+
+uint64_t EngineModel::spill_cap_bytes() const {
+  if (!impl_->spill_enabled) return 0;
+  return impl_->spill_ram_mode ? impl_->ram_cap : impl_->disk_spill.cap_bytes();
+}
+
+size_t EngineModel::spill_record_bytes(int64_t tokens) const {
+  return impl_->spill_payload_bytes_for_pages(impl_->active_glob_pages(tokens));
+}
+
+void EngineModel::spill_clear() {
+  if (impl_->spill_ram_mode) {
+    impl_->ram_recs.clear();
+    impl_->ram_order.clear();
+    impl_->ram_bytes = 0;
+    return;
+  }
+  if (impl_->disk_spill.is_open()) {
+    for (uint64_t k : impl_->disk_spill.keys()) impl_->disk_spill.erase(k);
+  }
+}
+
+uint64_t EngineModel::snap_spill(int slot, int id) {
+  if (!impl_->spill_enabled || slot < 0 || slot >= impl_->num_slots) return 0;
+  if (id < 0 || id >= snap_capacity()) return 0;
+  const auto &s = impl_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.pos > impl_->max_ctx || s.slot != slot) return 0;
+  for (int c = 0; c < impl_->C; ++c) {
+    if (s.host[static_cast<size_t>(c)].size() != impl_->loc_shard_bytes + impl_->df_card_bytes[static_cast<size_t>(c)])
+      return 0;
+  }
+  const int n_glob = impl_->active_glob_pages(s.pos);
+  const size_t n_reps = impl_->kv_reps.size();
+  const size_t total_bytes = impl_->spill_payload_bytes_for_pages(n_glob);
+  const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
+
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSnapshot;
+  meta.slot = slot;
+  meta.pos = s.pos;
+  meta.aux[0] = n_glob;
+  meta.aux[1] = static_cast<int64_t>(n_reps);
+  meta.aux[2] = static_cast<int64_t>(impl_->C);
+  meta.aux[3] = static_cast<int64_t>(impl_->spill_tag);
+  meta.bytes = total_bytes;
+
+  if (impl_->spill_ram_mode) {
+    if (impl_->ram_cap > 0 && total_bytes > impl_->ram_cap) return 0;
+    if (n_glob > 0) {
+      for (int rep_c : impl_->kv_reps)
+        if (!impl_->ensure_bounce(rep_c)) return 0;
+    }
+    Impl::RamRec rec;
+    if (!rec.data.alloc(total_bytes)) return 0;
+    const uint64_t key = ++impl_->ram_next_key;
+    meta.key = key;
+    rec.meta = meta;
+    char *dst_p = rec.data.data();
+    // Copy deduplicated sliding rings from s.host[rep] (first loc_shard_bytes of s.host[rep]).
+    for (size_t ri = 0; ri < n_reps; ++ri) {
+      const int rep_c = impl_->kv_reps[ri];
+      if (impl_->loc_shard_bytes > 0) {
+        std::memcpy(dst_p, s.host[static_cast<size_t>(rep_c)].data(), impl_->loc_shard_bytes);
+        dst_p += impl_->loc_shard_bytes;
+      }
+    }
+    // Copy per-card DFlash-2 rings from s.host[c] (immediately after loc_shard_bytes).
+    for (int c = 0; c < impl_->C; ++c) {
+      const size_t nb = impl_->df_card_bytes[static_cast<size_t>(c)];
+      if (nb > 0) {
+        std::memcpy(dst_p, s.host[static_cast<size_t>(c)].data() + impl_->loc_shard_bytes, nb);
+        dst_p += nb;
+      }
+    }
+    // Stream active global KV pages from unique kv_reps cards in parallel via per-card pinned bounce buffers.
+    if (n_glob > 0) {
+      std::vector<std::vector<Impl::DevSpan>> spans(n_reps);
+      for (size_t ri = 0; ri < n_reps; ++ri) {
+        impl_->collect_glob_spans(impl_->kv_reps[ri], slot, n_glob, dst_p + ri * glob_shard_bytes, spans[ri]);
+      }
+      if (!impl_->dma_spans_parallel(impl_->kv_reps, spans, /*d2h=*/true)) return 0;
+    }
+    impl_->ram_evict_to_fit(rec.data.size());
+    impl_->ram_bytes += rec.data.size();
+    impl_->ram_recs.emplace(key, std::move(rec));
+    impl_->ram_order.push_back(key);
+    return key;
+  }
+
+  // Persistent NVMe KvSpill path (streamed via per-card 32 MiB pinned bounce buffer, CRC32 checked).
+  if (!impl_->disk_spill.is_open()) return 0;
+  meta.key = impl_->disk_spill.next_key();
+  model::KvSpill::Out out;
+  std::string err;
+  if (!out.open(impl_->disk_spill, meta, &err)) {
+    std::fprintf(stderr, "muse: Tier-2 disk spill open failed (%s)\n", err.c_str());
+    return 0;
+  }
+  for (size_t ri = 0; ri < n_reps; ++ri) {
+    const int rep_c = impl_->kv_reps[ri];
+    if (impl_->loc_shard_bytes > 0 && !out.write(s.host[static_cast<size_t>(rep_c)].data(), impl_->loc_shard_bytes)) return 0;
+  }
+  for (int c = 0; c < impl_->C; ++c) {
+    const size_t nb = impl_->df_card_bytes[static_cast<size_t>(c)];
+    if (nb > 0 && !out.write(s.host[static_cast<size_t>(c)].data() + impl_->loc_shard_bytes, nb)) return 0;
+  }
+  if (n_glob > 0) {
+    for (size_t ri = 0; ri < n_reps; ++ri) {
+      const int c = impl_->kv_reps[ri];
+      if (!impl_->ensure_bounce(c)) return 0;
+      auto &S = impl_->cs[static_cast<size_t>(c)];
+      sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+      std::vector<std::pair<char *, size_t>> pieces;
+      for (int l = 0; l < impl_->cfg.layers; ++l) {
+        if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
+        impl_->for_each_kv_piece(c, l, slot, n_glob, [&](char *p, size_t len) { pieces.push_back({p, len}); });
+      }
+      size_t pi = 0, poff = 0;
+      while (pi < pieces.size()) {
+        size_t used = 0;
+        while (pi < pieces.size() && used < S.spill_bounce_bytes) {
+          const size_t take = std::min(pieces[pi].second - poff, S.spill_bounce_bytes - used);
+          if (take > 0) qc.memcpy(S.spill_bounce + used, pieces[pi].first + poff, take);
+          used += take;
+          poff += take;
+          if (poff == pieces[pi].second) {
+            ++pi;
+            poff = 0;
+          }
+        }
+        if (used > 0) {
+          qc.wait();
+          if (!out.write(S.spill_bounce, used)) return 0;
+        }
+      }
+    }
+  }
+  if (!out.finish(&err)) {
+    std::fprintf(stderr, "muse: Tier-2 disk spill finish failed (%s)\n", err.c_str());
+    return 0;
+  }
+  return meta.key;
+}
+
+bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
+  if (!impl_->spill_enabled || key == 0 || slot < 0 || slot >= impl_->num_slots) return false;
+  const size_t n_reps = impl_->kv_reps.size();
+
+  auto check_meta = [&](const model::KvSpill::Meta &m) -> bool {
+    if (m.kind != model::KvSpill::kSnapshot) return false;
+    if (m.pos <= 0 || m.pos > impl_->max_ctx) return false;
+    const int n_glob = impl_->active_glob_pages(m.pos);
+    if (m.aux[0] != n_glob || m.aux[1] != static_cast<int64_t>(n_reps) ||
+        m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag))
+      return false;
+    return m.bytes == impl_->spill_payload_bytes_for_pages(n_glob);
+  };
+
+  if (impl_->spill_ram_mode) {
+    auto it = impl_->ram_recs.find(key);
+    if (it == impl_->ram_recs.end()) return false;
+    const auto &rec = it->second;
+    if (!check_meta(rec.meta) || rec.data.size() != rec.meta.bytes) return false;
+    const int n_glob = static_cast<int>(rec.meta.aux[0]);
+    const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
+    const char *base = rec.data.data();
+    const char *df_base = base + n_reps * impl_->loc_shard_bytes;
+    std::vector<const char *> df_ptrs(static_cast<size_t>(impl_->C), nullptr);
+    size_t df_off = 0;
+    for (int c = 0; c < impl_->C; ++c) {
+      df_ptrs[static_cast<size_t>(c)] = df_base + df_off;
+      df_off += impl_->df_card_bytes[static_cast<size_t>(c)];
+    }
+    const char *glob_base = df_base + df_off;
+
+    if (impl_->dflash) impl_->dflash->settle(slot, 0);
+    std::vector<int> all_cards(static_cast<size_t>(impl_->C));
+    std::vector<std::vector<Impl::DevSpan>> spans(static_cast<size_t>(impl_->C));
+    for (int c = 0; c < impl_->C; ++c) {
+      all_cards[static_cast<size_t>(c)] = c;
+      const size_t ri = static_cast<size_t>(impl_->kv_shard_idx[static_cast<size_t>(c)]);
+      impl_->collect_loc_spans(c, slot, const_cast<char *>(base + ri * impl_->loc_shard_bytes), spans[static_cast<size_t>(c)]);
+      if (impl_->dflash && impl_->df_card_bytes[static_cast<size_t>(c)] > 0)
+        impl_->collect_df_spans(c, slot, const_cast<char *>(df_ptrs[static_cast<size_t>(c)]), spans[static_cast<size_t>(c)]);
+      if (n_glob > 0)
+        impl_->collect_glob_spans(c, slot, n_glob, const_cast<char *>(glob_base + ri * glob_shard_bytes), spans[static_cast<size_t>(c)]);
+    }
+    if (!impl_->dma_spans_parallel(all_cards, spans, /*d2h=*/false)) {
+      impl_->pos[static_cast<size_t>(slot)] = 0;
+      impl_->reset_slot_transient(slot);
+      return false;
+    }
+    impl_->pos[static_cast<size_t>(slot)] = rec.meta.pos;
+    impl_->reset_slot_transient(slot);
+    return true;
+  }
+
+  // Persistent NVMe KvSpill restore path: stream global KV chunks into all cards holding each shard, verify CRC32.
+  if (!impl_->disk_spill.is_open()) return false;
+  model::KvSpill::In in;
+  model::KvSpill::Meta meta;
+  std::string err;
+  if (!in.open(impl_->disk_spill, key, &meta, &err)) return false;
+  if (!check_meta(meta)) return false;
+  const int n_glob = static_cast<int>(meta.aux[0]);
+  const size_t snap_bytes = impl_->spill_snap_bytes_total();
+  std::vector<char> snap_buf;
+  try {
+    snap_buf.resize(snap_bytes);
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+  if (snap_bytes > 0 && in.read(snap_buf.data(), snap_bytes) != snap_bytes) return false;
+
+  if (impl_->dflash) impl_->dflash->settle(slot, 0);
+  // Global KV pages stream into device before in.finish() checks CRC32; on CRC failure we return false without
+  // advancing pos[slot], and BatchEngine falls back to a cold prefill from token 0 that overwrites those pages.
+  if (n_glob > 0) {
+    for (size_t ri = 0; ri < n_reps; ++ri) {
+      std::vector<int> targets;
+      for (int c = 0; c < impl_->C; ++c)
+        if (impl_->kv_shard_idx[static_cast<size_t>(c)] == static_cast<int>(ri)) targets.push_back(c);
+      size_t chunk_cap = std::numeric_limits<size_t>::max();
+      for (int c : targets) {
+        if (!impl_->ensure_bounce(c)) {
+          impl_->reset_slot_transient(slot);
+          return false;
+        }
+        chunk_cap = std::min(chunk_cap, impl_->cs[static_cast<size_t>(c)].spill_bounce_bytes);
+      }
+      const int rep = targets[0];
+      std::vector<std::vector<std::pair<char *, size_t>>> pieces(targets.size());
+      for (size_t ti = 0; ti < targets.size(); ++ti) {
+        for (int l = 0; l < impl_->cfg.layers; ++l) {
+          if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
+          impl_->for_each_kv_piece(targets[ti], l, slot, n_glob, [&](char *p, size_t len) { pieces[ti].push_back({p, len}); });
+        }
+      }
+      size_t pi = 0, poff = 0;
+      const auto &p0 = pieces[0];
+      while (pi < p0.size()) {
+        struct CopyOp {
+          size_t idx;
+          size_t off;
+          size_t bounce_off;
+          size_t len;
+        };
+        std::vector<CopyOp> ops;
+        size_t used = 0;
+        while (pi < p0.size() && used < chunk_cap) {
+          const size_t take = std::min(p0[pi].second - poff, chunk_cap - used);
+          if (take > 0) ops.push_back({pi, poff, used, take});
+          used += take;
+          poff += take;
+          if (poff == p0[pi].second) {
+            ++pi;
+            poff = 0;
+          }
+        }
+        if (used == 0) continue;
+        char *rep_b = impl_->cs[static_cast<size_t>(rep)].spill_bounce;
+        if (in.read(rep_b, used) != used) {
+          impl_->reset_slot_transient(slot);
+          return false;
+        }
+        for (size_t ti = 0; ti < targets.size(); ++ti) {
+          const int c = targets[ti];
+          char *cb = impl_->cs[static_cast<size_t>(c)].spill_bounce;
+          if (c != rep) std::memcpy(cb, rep_b, used);
+          sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+          for (const auto &op : ops) qc.memcpy(pieces[ti][op.idx].first + op.off, cb + op.bounce_off, op.len);
+        }
+        for (int c : targets) impl_->fab.compute(static_cast<size_t>(c)).wait();
+      }
+    }
+  }
+  if (!in.finish(&err)) {
+    std::fprintf(stderr, "muse: Tier-2 disk spill restore failed CRC/check (%s)\n", err.c_str());
+    impl_->pos[static_cast<size_t>(slot)] = 0;
+    impl_->reset_slot_transient(slot);
+    return false;
+  }
+
+  // Upload sliding rings and DFlash rings in parallel across all C cards after CRC passes.
+  const char *base = snap_buf.data();
+  const char *df_base = base + n_reps * impl_->loc_shard_bytes;
+  std::vector<const char *> df_ptrs(static_cast<size_t>(impl_->C), nullptr);
+  size_t df_off = 0;
+  for (int c = 0; c < impl_->C; ++c) {
+    df_ptrs[static_cast<size_t>(c)] = df_base + df_off;
+    df_off += impl_->df_card_bytes[static_cast<size_t>(c)];
+  }
+  std::vector<int> all_cards(static_cast<size_t>(impl_->C));
+  std::vector<std::vector<Impl::DevSpan>> spans(static_cast<size_t>(impl_->C));
+  for (int c = 0; c < impl_->C; ++c) {
+    all_cards[static_cast<size_t>(c)] = c;
+    const size_t ri = static_cast<size_t>(impl_->kv_shard_idx[static_cast<size_t>(c)]);
+    impl_->collect_loc_spans(c, slot, const_cast<char *>(base + ri * impl_->loc_shard_bytes), spans[static_cast<size_t>(c)]);
+    if (impl_->dflash && impl_->df_card_bytes[static_cast<size_t>(c)] > 0)
+      impl_->collect_df_spans(c, slot, const_cast<char *>(df_ptrs[static_cast<size_t>(c)]), spans[static_cast<size_t>(c)]);
+  }
+  if (!impl_->dma_spans_parallel(all_cards, spans, /*d2h=*/false)) {
+    impl_->pos[static_cast<size_t>(slot)] = 0;
+    impl_->reset_slot_transient(slot);
+    return false;
+  }
+  impl_->pos[static_cast<size_t>(slot)] = meta.pos;
+  impl_->reset_slot_transient(slot);
+  return true;
+}
+
+void EngineModel::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  if (!impl_->spill_enabled) return;
+  for (uint64_t k : {kv_key, snap_key}) {
+    if (k == 0) continue;
+    if (impl_->spill_ram_mode) {
+      auto it = impl_->ram_recs.find(k);
+      if (it != impl_->ram_recs.end()) {
+        impl_->ram_bytes -= it->second.data.size();
+        impl_->ram_recs.erase(it);
+      }
+      while (!impl_->ram_order.empty() && impl_->ram_recs.find(impl_->ram_order.front()) == impl_->ram_recs.end())
+        impl_->ram_order.pop_front();
+      if (impl_->ram_order.size() > impl_->ram_recs.size() * 2 + 64) {
+        std::deque<uint64_t> live;
+        for (uint64_t ok : impl_->ram_order)
+          if (impl_->ram_recs.find(ok) != impl_->ram_recs.end()) live.push_back(ok);
+        impl_->ram_order.swap(live);
+      }
+    } else if (impl_->disk_spill.is_open()) {
+      impl_->disk_spill.erase(k);
+    }
+  }
+}
+
+bool EngineModel::spill_has(uint64_t key) const {
+  if (!impl_->spill_enabled || key == 0) return false;
+  if (impl_->spill_ram_mode) return impl_->ram_recs.find(key) != impl_->ram_recs.end();
+  return impl_->disk_spill.is_open() && impl_->disk_spill.has(key);
+}
+
+uint64_t EngineModel::spill_disk_bytes() const {
+  if (!impl_->spill_enabled) return 0;
+  return impl_->spill_ram_mode ? impl_->ram_bytes : impl_->disk_spill.stats().bytes;
+}
+
+uint64_t EngineModel::spill_evictions() const {
+  if (!impl_->spill_enabled) return 0;
+  return impl_->spill_ram_mode ? impl_->ram_evictions : impl_->disk_spill.stats().evictions;
 }
 
 }  // namespace xenithium::arch::muse

@@ -2,12 +2,14 @@
 // Changed in 2026 by nxtlvltech: new file for the GPU/engine path (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/muse/serve.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
 
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/muse/config.hpp"
 #include "xenithium/arch/muse/engine_model.hpp"
 #include "xenithium/arch/muse/vision.hpp"
 #include "xenithium/model/arch.hpp"
@@ -31,8 +33,9 @@ void check(const serve::Options &o) {
   const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
   const bool tp2_row = o.tp == 2 && (!tp2_row_env || std::string(tp2_row_env) != "0");
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
-  if (tp2_row && (o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || (o.drafter != 0 && !o.drafter_model.empty())))
-    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision or a drafter; set XEN_MUSE_TP2_ROW=0 for TP2 weight split with --kv int8|int4 / --slots > 1 / --vision / --drafter-model");
+  if (tp2_row && (o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
+                  (o.drafter != 0 && !o.drafter_model.empty())))
+    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, or a drafter; set XEN_MUSE_TP2_ROW=0 for TP2 weight split with --kv int8|int4 / --slots > 1 / --vision / --kv-spill-dir / --drafter-model");
   if (o.slots < 1 || o.slots > 8) throw serve::OptionError("Muse serves --slots 1..8");
   if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP layer (use --drafter-model for the DFlash 2 drafter)");
   if (vision_on) {
@@ -52,6 +55,23 @@ void check(const serve::Options &o) {
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
 
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 1024; }
+
+bool is_tp2_row(const serve::Options &o) {
+  const char *e = std::getenv("XEN_MUSE_TP2_ROW");
+  return o.tp == 2 && (!e || std::string(e) != "0");
+}
+
+// Host-RAM prefix-cache snapshots (0 GPU VRAM): what --prefix-cache-gib holds, up to 8 per slot.
+int snapshots_of(const serve::Options &o, const Config &c) {
+  if (!o.prefix_cache || o.prefix_cache_gib <= 0.0 || is_tp2_row(o)) return 0;
+  const bool df = o.drafter != 0 && !o.drafter_model.empty();
+  const int64_t sb = EngineModel::snapshot_bytes(c, chunk_of(o), o.kv, o.tp, df);
+  if (sb <= 0) return 0;
+  const int max_s = std::max(8, 8 * o.slots);
+  return std::max(0, static_cast<int>(std::min(static_cast<double>(max_s), o.prefix_cache_gib * 1073741824.0 / static_cast<double>(sb))));
+}
+
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) {
@@ -60,9 +80,11 @@ class Backend final : public serve::Backend {
     EngineOptions eo;
     eo.slots = o.slots;
     eo.context = o.context;
-    eo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 1024;
+    eo.prefill_chunk = chunk_of(o);
     eo.threads = o.threads;
     eo.kv = o.kv;
+    const Config cfg_m = Config::load(o.model_dir);
+    eo.snapshots = snapshots_of(o, cfg_m);
     if (o.drafter != 0 && !o.drafter_model.empty()) {
       eo.drafter_dir = o.drafter_model;
       eo.drafter_depth = drafter_depth_of(o);
@@ -74,6 +96,28 @@ class Backend final : public serve::Backend {
       eo.copy_lookup = o.copy_lookup != 0;
     }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (eo.snapshots > 0)
+      std::fprintf(stderr,
+                   "server: prefix cache on: up to %d snapshots of %.1f MiB in host RAM (sliding + drafter KV rings, 0.000 GiB VRAM), mark from %d tokens\n",
+                   eo.snapshots, static_cast<double>(model_->snapshot_bytes_actual()) / 1048576.0, o.prefix_mark_min);
+    else
+      std::fprintf(stderr, "server: prefix cache off\n");
+    if (!o.kv_spill_dir.empty()) {
+      std::string serr;
+      const uint64_t cap = o.kv_spill_gib > 0.0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0ULL;
+      if (model_->spill_init(o.kv_spill_dir, cap, &serr)) {
+        constexpr double G = 1073741824.0;
+        const double cap_g = static_cast<double>(model_->spill_cap_bytes()) / G;
+        const int64_t sample_ctx = std::min<int64_t>(o.context, 131072);
+        const double rec_g = static_cast<double>(model_->spill_record_bytes(sample_ctx)) / G;
+        std::fprintf(stderr, "server: muse Tier-2 KV spill (%s): %s (cap %.2f GiB, ~%.3f GiB/seq @ %lldK %s KV)\n",
+                     model_->spill_ephemeral() ? "Host-RAM swap" : "NVMe", o.kv_spill_dir.c_str(), cap_g, rec_g,
+                     static_cast<long long>(sample_ctx / 1024), o.kv.c_str());
+      } else {
+        std::fprintf(stderr, "server: muse Tier-2 KV spill %s unavailable (%s); continuing without Tier-2 spill\n",
+                     o.kv_spill_dir.c_str(), serr.c_str());
+      }
+    }
     if (o.vision != 0 || o.vision_cpu != 0) {
       const bool cpu_offload = (o.vision_cpu != 0);
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
@@ -142,7 +186,12 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     else
       m.weights_gib += r.resident_bytes / G;
   }
-  m.scratch_gib = 0.25 + 0.35 * static_cast<double>(o.prefill_chunk > 0 ? o.prefill_chunk : 256) / 256.0;  // activations (est)
+  {
+    const Config c = Config::load(o.model_dir);
+    const bool df = o.drafter != 0 && !o.drafter_model.empty();
+    m.prefix_gib = snapshots_of(o, c) * static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o), o.kv, o.tp, df)) / G;
+  }
+  m.scratch_gib = 0.25 + 0.35 * static_cast<double>(chunk_of(o)) / 256.0;  // activations (est)
   return serve::plan_json(m);
 }
 
