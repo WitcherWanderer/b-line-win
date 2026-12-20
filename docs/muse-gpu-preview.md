@@ -1,81 +1,105 @@
-# Muse-Glimmer 1.5 on the Arc GPU — GPU preview
+# Muse-Glimmer-1.5-30B on Intel Arc Pro B70 — B-Line `v1.4.1` Guide
 
-Meta's **Muse-Glimmer-1.5-30B** (`muse` arch, dense 27.85B text model) on **one Intel Arc Pro B70**, served through the
-B-Line engine: every projection and the head on the **existing XMX W4-g32 kernels**, a new XMX attention path for
-Muse's gated GQA with the `[Local, Local, Local, Global] × 13` pattern, and bf16 KV. This is the GPU preview that
-follows the CPU preview ([muse-glimmer.md](muse-glimmer.md)) — the same weights, on the card.
+Meta's **Muse-Glimmer-1.5-30B** (`muse` arch, dense 27.85B text + 50-layer ViT Vision) running on **1×, 2×, or 4× Intel Arc Pro B70 (32 GB)** GPUs in B-Line `v1.4.1`, with full OpenAI-compatible serving, native recipient/tool-call parsing, speculative drafting, multimodal Vision, and up to `8× 1M` concurrent context.
 
-The fast path uses our **`muse-text-w4g32` pack** (16.11 GB, B-Line's dense W4 `ct_zp` g32 layout, decode verified
-2e-16 against the layout reference; weight error: 4-bit RTN from BF16 — head-to-head in
-`MUSE-QUANT-REPORT.md`, best top-1/task accuracy of the 4-bit arms). The official INT4 checkpoint (14.37 GB, group 256)
-still needs a new dense W4 layout/kernel; IQ4_XS (14.8 GB) is the closest-to-BF16 pack but needs a new decode kernel.
+For the CPU-only reference forward, see [muse-glimmer.md](muse-glimmer.md). For benchmark rules and verification gates, see [RELEASE-CONDITIONS.md](RELEASE-CONDITIONS.md).
 
-## Requirements
+---
 
-- Linux, the Intel oneAPI/SYCL toolchain (`icpx`, AOT `bmg`), OpenMP. Build: `scripts/build-muse-gpu.sh` (or the full
-  engine build; `xenithium-muse-gpu` is the standalone forward, `xenithium-muse-engine` the engine-path parity/timing
-  tool, `xenithium-server` the server).
-- **One Arc Pro B70 (32 GB)** in this preview (no TP2 yet). Driver: compute-runtime 26.44.40734.8 as for the other Arc
-  previews.
-- The pack: `/mnt/nas/muse/packs/muse-text-w4g32` (16.11 GB) — **not yet on Hugging Face**; it is staged on octo, or
-  build it from the BF16 checkpoint with `tools/muse-quant`.
-- Text only; one sequence/slot; no vision, no DFlash-2 drafter, no Muse tool parser (chat renders the checkpoint's
-  `chat_template.jinja`, but the reply lands in the reasoning field under the generic ChatML parser).
+## Features Live in `v1.4.1`
 
-## Build and run
+- **Official INT4 QAT `g256` Fast Path (`scripts/muse/build_qat_pack.py`):** Byte-exact lossless repack of Meta's official [`Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) into B-Line's XMX `qat/` overlay (`XEN_MUSE_QAT_FULL=1`, `XEN_MUSE_QAT_HEAD=1`, `--draft-vocab 0` full `202,048` vocab). Also supports BF16-derived packs (`Mix-B22`, `Mix-A18`, `W4-g32`, `IQ4-XS`).
+- **Multi-Card Scaling (`--tp 1`, `--tp 2`, `--tp 4`):** Fused INT8-g32 PCIe peer mailbox (`XEN_MUSE_WIRE_I8=1`, `-47%` TP2 / `-65%` TP4 PCIe traffic), pair-replicated KV (`kv_heads=2`), and 256-aligned unequal MLP splits (`{5120, 5120, 4864, 4864}`) on `TP4`.
+- **Multi-Slot Serving (`--slots 1..8`) & Rotated 4-Bit KV (`--kv int4`):** Walsh-Hadamard rotated group-64 4-bit KV cuts KV VRAM by **`-45.5%`**: `128K` = **`526 MB`** (`int4`) vs **`965 MB`** (`int8`); `1M` = **`3.69 GiB`** (`int4`) vs **`6.76 GiB`** (`int8`), fitting **`8× 1M` live** on 2× B70 (`48.42 GiB`).
+- **57× Sliding-Ring Prefix Cache + Multi-Slot `snap_fork` (`--prefix-cache`):** Caches global KV pages, 39 sliding-window rings, and DFlash-2 rings in host RAM (`0.000 GiB` VRAM), cutting 14.4K TTFT from `4.62 s → 0.081 s` (`9/9` bit-exact `ndiff=0`).
+- **Host-RAM & NVMe Tier-2 KV Swap (`--kv-spill-dir ram` or `/path`):** Restores 128K `int4` sessions from RAM in **`111 ms`** (`TP2`, `39×` vs cold prefill) / **`164 ms`** (`TP4` deduped, `70×`), `205 ms` (`int8` RAM), or `543 ms` (NVMe CRC32), `ndiff=0`.
+- **Multimodal Vision (`--vision 1` GPU / `--vision-cpu 1` CPU Offload):** Compact `1.91 GiB` `Q8-g128` Vision pack ([`Vision-Q8`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-Vision-Q8)) runs on **Card 0 only** (`63–85 ms` warm encode, `+1.99 GiB` Card 0 / `+0.000 GiB` Cards 1–3, `0.9869` cos) or **zero-VRAM CPU offload** (`+0.000 GiB` GPU VRAM, `0.9972` cos), `22/22` visual Q&A across `TP1`/`TP2`/`TP4`, `0.0%` text decode regression.
+- **Native Chat & Tool-Call Parser (`src/text/chat/parser_muse.cpp` + PR `#71`):** Splits `to=self` reasoning, `to=user`/`commentary` content, and `<atem:function_calls>` typed tool calls cleanly (`200/200` `chat-muse` unit tests + `24/24` concurrent tool calls verified).
+- **Speculative Drafting (`DBlaze-P8` / `P7` / Meta Stock + Wide Trees + `--copy-lookup 1`):** Full-weight 2.77B unfrozen [`DBlaze-P8`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8) (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`), `--drafter-tree-wide 15..23`, and optional lossless context copy lookup (`--copy-lookup 1`, `0.00 GiB` VRAM).
+
+---
+
+## Requirements & Build
+
+- Linux (Ubuntu 26.04 or container), Linux 7.0+ `xe` driver, Intel NEO `26.44.40734.8`, Intel oneAPI `2026.2` (`icpx`, AOT `bmg`).
+- Companion Hugging Face Collection (packs, QAT overlay, Vision pack, and DBlaze drafters with `SHA256SUMS`):
+  👉 **[Muse-Glimmer-1.5-30B for Intel Arc Pro B70 (B-Line)](https://huggingface.co/collections/nxtlvltech/muse-glimmer-15-30b-for-intel-arc-pro-b70-b-line-6b280d38faec90e5a11d77ab)**
 
 ```bash
-scripts/build-muse-gpu.sh                       # xenithium-muse-gpu (standalone SYCL forward)
-# engine path (server + parity/timing tool) is part of the normal build:
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-muse-engine -j8
+cmake --build build --target xenithium-server xenithium-muse-engine xenithium-test-chat-muse -j8
+./build/xenithium-test-chat-muse   # 200 passed, 0 failed
 ```
 
-Standalone: `build/xenithium-muse-gpu --model <muse-text-w4g32 pack> --prompt "..."` (or `--chat`, `--batch`).
-Server (1 card):
-
+To build the QAT `g256` overlay yourself from Meta's official INT4 checkpoint:
 ```bash
-export ONEAPI_DEVICE_SELECTOR=level_zero:0 OMP_NUM_THREADS=8
-build/xenithium-server --model <muse-text-w4g32 pack> --tp 1 --card 0 --kv bf16 --slots 1 \
-  --context 8192 --port 8131 --served-model-name muse --warmup 1
+python3 scripts/muse/build_qat_pack.py \
+  --src /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --out /path/to/muse-text-qat
 ```
 
-`/v1/models` lists `muse`; `/v1/completions` and chat work (chat via the checkpoint's template; see the parser limit).
-The engine tool: `build/xenithium-muse-engine --model <pack> --batch <tokens.tsv> --max-new N --context C --prefill-chunk 256`
-(tokens in a file — a `--tokens` string over ~128 KiB hits the argv limit).
+---
 
-## Measured on 1 × Arc Pro B70 (octo, 19 Dec 2026)
+## Launch Examples
 
-| | 4K prompt | 32K prompt |
-|---|---|---|
-| prefill (chunk 256) | **1,370–1,410 tok/s** (2.90–2.99 s) | **1,302 tok/s** (25.16 s) |
-| decode | 23.7–25.3 tok/s (0.040–0.042 s/tok) | 23.8 tok/s |
-| short context decode | 28–29 tok/s | |
+### 1× Arc Pro B70 (`--drafter-tree-wide 23`, 128K `int4` KV, DBlaze-P8)
+```bash
+export ONEAPI_DEVICE_SELECTOR=level_zero:0
+export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
+export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
+export XEN_DFLASH_TREE_TEMP=1.4
 
-Roofline floor: 16.1 GB read per token at ~600 GB/s → ~27 ms/token; measured ~40 ms/token (≈1.5× the floor).
-Parity against the CPU w4g32 reference (`tests/muse_ref.py --report`): **greedy 24/24 tokens identical**, teacher-forced
-top-1 **66/66** (14/14, 37/37, 15/15), mean |Δlogit| **0.027**, max 0.305 — the W4A16 XMX numerics floor (the F32
-minimal runner is at 5.6e-6). Minimal F32 runner (not the deliverable): 20.4 tok/s decode.
+./build/xenithium-server \
+  --model /path/to/muse-text-w4g32 \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter-int4 1 --draft-vocab 0 \
+  --drafter-wide 15 --drafter-tree-wide 23 \
+  --tp 1 --kv int4 --slots 4 --context 131072 \
+  --prefix-cache-gib 4 --kv-spill-dir ram \
+  --port 8000 --served-model-name muse
+```
 
-Tests: `xenithium-test-muse-host` (54 checks with the INT4 checkpoint), `model`, `tokenizer`, `test-docs`; the engine
-parity/timing runs are the numbers above. A 300-token prompt at chunk 1 vs 256 gave the same 4 greedy tokens
-(argmax level; full-row chunk comparison not run).
+### 2× or 4× Arc Pro B70 (`TP2` / `TP4` Peer, Fused INT8 Mailbox, `tw15`)
+```bash
+export ONEAPI_DEVICE_SELECTOR=level_zero:0,1   # or 0,1,2,3 for --tp 4
+export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
+export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
+export XEN_MUSE_WIRE_I8=1
 
-## Limits and notes
+./build/xenithium-server \
+  --model /path/to/muse-text-w4g32 \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter-int4 1 --draft-vocab 0 \
+  --drafter-wide 15 --drafter-tree-wide 15 \
+  --tp 2 --kv int4 --slots 8 --context 131072 \
+  --prefix-cache-gib 8 --kv-spill-dir ram \
+  --port 8000 --served-model-name muse
+```
 
-- **One card only** (no TP2); **bf16 KV only** — the int8 KV and 1M context are not in this preview (16.1 GB weights +
-  14 GB bf16 KV at 1M is tight on 32 GB; int8 KV 7 GB fits).
-- **w4g32 is a plain RTN pack** (no calibration): the "capital of…" prompt answers "Italy" — that is the pack's own
-  output, identical between the GPU and the CPU reference (not a runtime bug). Quality: `MUSE-QUANT-REPORT.md`
-  (W4-g32: KL 0.0267 vs official INT4 0.0352 as run in W4A16; task accuracy 57 % vs 22 %).
-- Raw-completion needle: 853-token prompt **PASS** (`4821-ORCHID-77`); a 5,533-token raw prompt **FAILS** (format drift
-  / quality of the uncalibrated pack without the chat template) — chat-template needles and the cage bars are not in
-  this preview.
-- Fixed in this branch: the windowed layers of the new `gqa_attn_fa_muse` (G=16/D=128 wrapper of the XMX `gqa` fa
-  body) ran whole groups and left the tail partial unset, so windowed attention produced NaN; now windowed layers run
-  `attn_fa<FL>` directly and full layers keep the tail split + merge.
-- No vision, no DFlash-2, no MTP; no Muse tool parser; no 1M context yet.
-- Licence: Apache-2.0 (Meta Superintelligence Labs); weights not re-hosted. B-Line is our modified fork of Niluthon's
-  Xenithium.
+- **Add Vision:** Append `--vision 1 --vision-model /path/to/muse_vision_q8g128.safetensors` (GPU Card 0, `+1.99 GiB`; ensure `/usr/lib/x86_64-linux-gnu` precedes oneAPI in `LD_LIBRARY_PATH` and `OCL_ICD_VENDORS=/etc/OpenCL/vendors`), OR `--vision-cpu 1 --vision-model ...` (`+0.000 GiB` GPU VRAM).
+- **Add Copy Lookup (for code editing / doc quoting):** Append `--copy-lookup 1` (`0.00 GiB` VRAM; kept `0` on standard benchmarks).
+- **Non-P2P Chipset PCIe Slot Tip (from `#57`):** On motherboards where Card 1 sits on a chipset slot (`XEN_P2P_MODE=host`), two independent `1× B70` servers outperform host-mode `TP2`, and `--drafter-tree-wide 15` beats `23` in host mode.
 
-Next: int8 KV + 1M on one B70, TP2, the tool parser, the official-INT4 / IQ4_XS kernels, the HF pack.
+---
+
+## Verified Benchmarks (`v1.4.1`, `FAULT_DELTA = 0`)
+
+Per [RELEASE-CONDITIONS.md](RELEASE-CONDITIONS.md): official Meta INT4 QAT `g256` repack, full `202,048` vocab (`--draft-vocab 0`), `Copy Lookup OFF`, 20 held-out GSM8K prompts (`max_tokens=600`).
+
+| Setup | Drafter | Model-Card `temp=1.0` (Pooled / Med) | Greedy `temp=0.0` (Pooled / Med) |
+|---|---|---:|---:|
+| **1× B70 (`tw15`)** | Meta Stock | 154.5 / 158.6 tok/s | 182.0 / 177.4 tok/s |
+| **1× B70 (`tw23`, `T=1.4`)** | **DBlaze-P8 Full** | **165.4 / 164.7 tok/s** | **196.8 / 198.8 tok/s** |
+| **2× B70 TP2 (`tw15`)** | Meta Stock | 230.1 / 228.4 tok/s | 278.0 / 271.2 tok/s |
+| **2× B70 TP2 (`tw15`)** | **DBlaze-P7** | **243.7 / 244.3 tok/s** | 292.4 / 295.7 tok/s |
+| **2× B70 TP2 (`tw15`)** | **DBlaze-P8 Full** | 239.2 / 241.9 tok/s | **295.4 / 302.6 tok/s** *(+11.6% med)* |
+| **4× B70 TP4 (`tw15`)** | **DBlaze-P7** | **308.0 / 317.9 tok/s** *(decode)* | **392.0 / 399.4 tok/s** *(decode)* |
+
+- **Direct CLI Greedy (`max-new 256`, labeled separately):** `2× B70` DBlaze-P8 `364.9` pooled / `392.4` med (`524.3` max); `4× B70` DBlaze-P7 `455.1` pooled / `471.9` med (`682.8` max).
+- **Independent Replication (`#57` / `#71`, `@deriknel` on 1× B70):** `177 tok/s` greedy / `158 tok/s` sampled (`DBlaze-P8`), `2,265 tok/s` 45K prefill, `0.6 s` 45K prefix-cache repeat, `24/24` concurrent tool calls, Vision PASS.
+
+---
+
+## Credits & Licence
+
+Muse-Glimmer-1.5-30B © Meta Superintelligence Labs (Apache-2.0). B-Line is an extensively modified fork of Niluthon's Xenithium (Apache-2.0). Thanks to `@deriknel` for PRs `#61`, `#62`, `#65`, `#68`, `#71` and independent verification. No weights are distributed in this repository.

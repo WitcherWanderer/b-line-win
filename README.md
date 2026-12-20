@@ -1,12 +1,31 @@
-# B-Line: Qwen4 and Qwen3.8 on Intel Arc Pro, built on Xenithium
+# B-Line: High-Throughput Local LLM Inference for Intel Arc Pro
 
-> **Unofficial modified fork.** B-Line is [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`) with changes for
-> Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Intel Arc Pro GPUs, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
-> the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md) · Qwen4 port:
-> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md) · Qwen3.8: [docs/qwen38.md](docs/qwen38.md) · Muse-Glimmer 1.5 (GPU preview): [docs/muse-gpu-preview.md](docs/muse-gpu-preview.md) · CPU preview: [docs/muse-glimmer.md](docs/muse-glimmer.md) · Licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE).
-> The title, Quick Start, and the B-Line sections below are ours; the rest of this README (from the Xenithium logo on) is upstream's (originally titled "Xenithium"), with minor B-Line additions noted inline.
+> Native C++20 / SYCL / ESIMD / XMX inference engine and OpenAI-compatible server for **Intel Arc Pro B70 / B65 / B60**, supporting **Muse-Glimmer 1.5**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **DeepSeek-V4.1**, and **Mistral NemoChonk**.
+> Docs: [Muse-Glimmer 1.5 (`v1.4.1`)](docs/muse-gpu-preview.md) · [Qwen4](docs/qwen4-35b-a3b.md) · [Qwen3.8](docs/qwen38.md) · [Release Conditions](docs/RELEASE-CONDITIONS.md) · [Changelog](CHANGES.md) · [LICENSE](LICENSE) · [NOTICE](NOTICE).
 
-[Quick Start](#-quick-start) · [Connect your tools](docs/connect.md) · [Release Conditions](docs/RELEASE-CONDITIONS.md) · [Qwen4 results](#qwen4-35b-a3b-on-intel-arc-pro-b70-b-line) · [Qwen3.8 results](#qwen38-flash-next-on-intel-arc-pro-b70-b-line) · [Supported Models](#-supported-models) · [Docs](#-documentation-index)
+[Quick Start](#-quick-start) · [Muse-Glimmer 1.5 (`v1.4.1`)](#muse-glimmer-15-30b-on-intel-arc-pro-b70-b-line-v141) · [Qwen4 results](#qwen4-35b-a3b-on-intel-arc-pro-b70-b-line) · [Release Conditions](docs/RELEASE-CONDITIONS.md) · [Connect your tools](docs/connect.md) · [Docs](#-documentation-index)
+
+---
+
+## Muse-Glimmer-1.5-30B on Intel Arc Pro B70 (B-Line `v1.4.1`)
+
+Full production-grade Intel Arc Pro B70 stack for [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (Apache-2.0): **`TP1` / `TP2` / `TP4`**, official INT4 QAT `g256` XMX repack (`scripts/muse/build_qat_pack.py`), fused INT8-g32 PCIe mailbox (`XEN_MUSE_WIRE_I8=1`), rotated 4-bit KV (`--kv int4`, **`8× 1M` live** on 2×/4× B70), multi-slot **`--slots 1..8`**, **57×** sliding-ring prefix cache + `snap_fork`, **Host-RAM & NVMe KV swap** (`111 ms` 128K restore), **Vision** (`--vision 1` GPU Card-0 + `--vision-cpu 1` zero-VRAM CPU), native recipient/tool-call parser (`200/200`), and lossless `--copy-lookup 1`.
+
+**Companion Hugging Face Collection** (QAT overlay, `Vision-Q8`, `Mix-B22`/`A18`/`W4-g32`/`IQ4-XS`, and zero-contamination **DBlaze-P8** drafter in both `safetensors` and `llama.cpp` GGUF `bf16`/`q8_0`):
+👉 **[Muse-Glimmer-1.5-30B for Intel Arc Pro B70 (B-Line)](https://huggingface.co/collections/nxtlvltech/muse-glimmer-15-30b-for-intel-arc-pro-b70-b-line-6b280d38faec90e5a11d77ab)**
+
+All `v1.4.0+` headlines follow [docs/RELEASE-CONDITIONS.md](docs/RELEASE-CONDITIONS.md): model-card sampling (`temp=1.0`, `top_p=0.95`, `top_k=64`, thinking ON), full `202,048` vocab (`--draft-vocab 0`), Copy Lookup OFF, 20 held-out GSM8K prompts (`max_tokens=600`), and `FAULT_DELTA = 0`.
+
+| Setup (`xenithium-server`, Official QAT `g256`) | Drafter | Model-Card `temp=1.0` (Pooled / Med) | Greedy `temp=0.0` (Labeled Separately) |
+|---|---|---:|---:|
+| **1× Arc Pro B70** | **DBlaze-P8 Full (2.77B)** (`tw23`) | **165.4 / 164.7 tok/s** *(Stock `tw23` `158.5/157.6`)* | **196.8 / 198.8 tok/s** *(Stock `tw23` `188.4/186.9`)* |
+| **2× Arc Pro B70 (TP2 P2P)** | **DBlaze-P7 / P8 Full** (`tw15`) | **243.7 / 244.3 tok/s** *(P7; P8 `239.2/241.9`)* | **295.4 / 302.6 tok/s** *(P8; +11.6% vs Stock `271.2`)* |
+| **4× Arc Pro B70 (TP4 Quad)** | **DBlaze-P7** (`tw15`) | **308.0 / 317.9 tok/s** *(decode)* | **392.0 / 399.4 tok/s** *(decode)* |
+
+- **Multi-user (`2× B70`, `temp=1.0`, `--slots 8`):** `8× 8K` = **`507.8 tok/s`** total (`62.5/user`); `8× 128K` = **`323.1 tok/s`** total (`39.9/user`, `int8`; `128K` KV = `965 MB` `int8` / `526 MB` `int4`); **`8× 1M`** live in `48.42 GiB` (`1M` KV = `3.69 GiB` `int4` vs `6.76 GiB` `int8`).
+- **Vision (`--vision 1` / `--vision-cpu 1`):** `63–85 ms` GPU (`+1.99 GiB` Card 0 only) or `+0.000 GiB` VRAM on CPU, `22/22` visual Q&A across `TP1`/`TP2`/`TP4`, `0.0%` text decode regression.
+- **Lossless Copy Lookup (`--copy-lookup 1`, paired `OFF vs ON`, `2× B70` code editing):** `517.7 → 1,165.5 tok/s` (`temp=1.0`, `+2.25×`), `611.2 → 1,781.5 tok/s` (`temp=0.0`, `+2.91×`), `0.00 GiB` VRAM.
+- Full build/launch commands, chipset-slot tips (`#57`), and replication notes: **[docs/muse-gpu-preview.md](docs/muse-gpu-preview.md)**.
 
 ## 🚀 Quick Start
 
@@ -643,19 +662,9 @@ xenithium-repo/
 
 ---
 
-## 💖 Support & Donations
-
-Xenithium is an independent, community-driven open-source project built for Intel Arc Pro GPUs. Contributions help fund dedicated multi-GPU testing, hardware upgrades, and continued C++20/SYCL/ESIMD development. Thank you for supporting the project.
-
-- **Monero (XMR · Native):** `44GHMEWtiJ3Fi7JUwGMWwrHY8BuhQ61mf84EoTo6oCzsGUJxZ3y6GHF5NNQ4x29jJni9qwinQnd5o5VBbGzHdLZTD5RHdZW`
-- **Ethereum / BNB / USDT (ERC20 / BEP20):** `0xD252aB929903b8059f75cA3162023565787dF647`
-- **Bitcoin (BTC · Native SegWit):** `bc1q7l2gr9ltetkelms2tuq4za3rwwzxhey7krj5sx`
-
----
-
 ## 📄 Licence & Attribution
 
-Xenithium is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
-All rights not expressly granted by this licence are reserved by **Niluthon**, who develops and owns the engine (see [NOTICE](NOTICE)).
+**B-Line** is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
+B-Line is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`); upstream copyright and modification notices are preserved in [NOTICE](NOTICE). Not endorsed by Niluthon or any model creator.
 
-> *Third-Party Models:* Model weights, drafters, and LoRA adapters referenced in this repository are subject to their respective creators' third-party licenses. Xenithium does not distribute weights or modify upstream licensing terms. Verify all model terms prior to deployment.
+> *Third-Party Models:* Model weights, drafters, and LoRA adapters referenced in this repository are subject to their respective creators' third-party licenses. B-Line does not distribute weights or modify upstream licensing terms. Verify all model terms prior to deployment.
