@@ -92,6 +92,11 @@ int main() {
          {"one\n\ntwo", "A\n\nB", ""});
   expect(*f, tools, with_tools, "a tool the request does not have is content", " to=rm_rf<|message|><atem:invoke name=\"rm_rf\"></atem:invoke>",
          {"", "<atem:invoke name=\"rm_rf\"></atem:invoke>", ""});
+  expect(*f, tools, with_tools, "tool.function for a plain name is a call to that name",
+         " to=get_weather.get_weather<|message|><atem:invoke name=\"get_weather.get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke>",
+         {"", "", R"(get_weather({"city": "Paris"}))"});
+  expect(*f, tools, with_tools, "a dotted name ending in no known tool is content", " to=a.rm_rf<|message|><atem:invoke name=\"a.rm_rf\"></atem:invoke>",
+         {"", "<atem:invoke name=\"a.rm_rf\"></atem:invoke>", ""});
   expect(*f, tools, no_tools, "a call with no tools is content", " to=get_weather<|message|>" + call, {"", call, ""});
   expect(*f, tools, choice_none, "tool_choice none drops the call",
          " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|>" + call, {"", "Checking.", ""});

@@ -15,8 +15,8 @@ constexpr string_view kStart = "<|start|>", kMessage = "<|message|>", kEom = "<|
 // "user" and "commentary" (and no recipient) are content, any other recipient is a tool call whose body is
 //   <atem:function_calls><atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter>...</atem:invoke></atem:function_calls>
 // one call a message. Parameter values are taken as written and typed by the tool's schema. Messages of one kind are
-// joined with a blank line. A call to a name the request does not have, or with no tools in the request, is returned
-// as content, as written. no_calls (tool_choice "none"): every call is dropped.
+// joined with a blank line. An unknown "a.b" is a call to b when the request has b. A call to any other name the request
+// does not have, or with no tools in the request, is returned as content, as written. no_calls (tool_choice "none"): every call is dropped.
 class MuseParser final : public OutputParser {
  public:
   MuseParser(bool tools, const Value *schemas, bool no_calls) : tools_(tools), no_calls_(no_calls), schemas_(schemas) {}
@@ -142,6 +142,9 @@ class MuseParser final : public OutputParser {
       if (v1 == string_view::npos) break;
       pos = v1 + pend.size();
     }
+    // The template's examples call "tool.function", so the model sometimes writes "read.read" for a plain "read".
+    if (const size_t dot = name.rfind('.'); tools_ && dot != std::string::npos && !known(name) && known(name.substr(dot + 1)))
+      name.erase(0, dot + 1);
     if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
       first_ = true;
       emit(Delta::content, raw, out);

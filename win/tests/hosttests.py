@@ -13,7 +13,9 @@ h=lambda *n:['obj/host/'+x+'.obj' for x in n]
 U=h('src_util_fetch','win_server_tls_win','win_server_wic','win_server_media_stub','win_posix_net','win_posix_win','src_util_image','src_util_image_png','src_util_image_jpeg','src_util_json')
 L=['-lws2_32','-lsecur32','-lwindowscodecs','-lole32']
 J={'fetch':(B/'t/test_fetch.cpp',['-include',q(W/'tests/test_extra.hpp')],U),'image':(S/'tests/test_image.cpp',[],U),
-   'vision_host':(S/'tests/test_vision_host.cpp',[],U+h('src_model_vision','src_model_config','src_kernels_pack'))}
+   'vision_host':(S/'tests/test_vision_host.cpp',[],U+h('src_model_vision','src_model_config','src_kernels_pack')),
+   'chat_muse':(S/'tests/test_chat_muse.cpp',[],U+h(*['src_text_'+x for x in 'tokenizer unicode json_constraint json_regex jinja chat_registry'.split()],
+     *['src_text_chat_'+x for x in 'nemochonk request template_qwen38 template_qwen4 template_nanbeige template_flint template_dsv41 parse_args parser_qwen3 parser_glm47 parser_dsv41 parser_muse formats'.split()]))}
 def go(k):
     f,x,o=J[k]
     if not f.exists(): return k,'no such test: '+str(f)
