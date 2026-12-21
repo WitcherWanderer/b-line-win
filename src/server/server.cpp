@@ -2055,6 +2055,7 @@ struct Server::Impl final : core::EventSink {
       sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format"});
+      if (chat && chat_fmt) sp.constraint = chat_fmt->content_constraint(std::move(sp.constraint), tok);
     } else if (p.dsml_lazy) {  // c791: a refusal (a schema the DSML grammar cannot express) = decode freely, as before
       std::string cerr;
       sp.constraint = constraint_for(p.tools_val, false, thinking ? think_end : -1, cerr, 3);
