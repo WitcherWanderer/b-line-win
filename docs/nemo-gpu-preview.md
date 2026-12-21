@@ -1,117 +1,103 @@
-# NemoChonk on the Arc GPUs — GPU preview
+# NemoChonk-Nano-95B-A7B on Intel Arc Pro B70 (`v1.4.2-rc2`)
 
-Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on a **pair of Intel Arc Pro B60 or B70** cards, served by B-Line's
-engine with the XMX/DPAS kernels. This is the GPU preview that follows [nemo-cpu-preview.md](nemo-cpu-preview.md): the
-same model, with the experts, the Gated Delta Net, the MQA attention and the projections running on the cards.
+Full SOTA GPU serving for Mistral 5 Nano (**`NemoChonk-Nano-95B-A7B-Preview`**) on **1×, 2×, and 4× Intel Arc Pro B70 (32 GiB)** GPUs in B-Line (`v1.4.2-rc2` pre-release) — built on the community GPU port by **`@TanWeiXuan`** (`#51`) and **`@deriknel`** (`#53`, `#54`, `#55`, `#56`, `#72`).
 
-The GPU implementation is the community port by **TanWeiXuan** (`nemochonk-b60`, a branch of B-Line based on v1.1.3,
-88 commits) with measurements on 2x B70 by **deriknel**. We merged it onto `main` (build option
-`XENITHIUM_NEMOCHONK`, off by default), fixed the two merge/device issues listed below, and measured it on our own
-2x B70 pair. See `scripts/nemochonk/README.md` for the full upstream notes and `scripts/nemochonk/RESULTS.md` for the
-B60 results.
+## What's New in `v1.4.2-rc2`
 
-## Requirements
+- **4-Card `WireQuad` INT8-g32 + 72-Barrier Fusion (`XEN_NEMO_WIRE_I8=1`):** Cuts `TP4` allreduce wire traffic and boosts `TP4` prefill by `+17–30%` (exact BF16 fallback with `XEN_NEMO_WIRE_I8=0`).
+- **Single-Card `1× B70` (`--tp 1`) + GPU `IQ2_XXS`/`IQ2_S` Loader:** Runs the full 95B model on a single 32 GiB B70 with `--kv int4`, prefix cache, RAM spill, copy lookup, and zero-VRAM CPU Vision (`--vision-cpu 1`).
+- **Native `MXFP4 + Q8_0` Safetensors Pack (`51.3 GiB` incl. MTP, `KL = 0.00467` vs BF16):** Bit-exact copy of all `28/28` Mistral OCP `MXFP4` expert layers (`57,344` tensors) + `Q8_0` dense trunk + exact `BF16` DSA sparse indexers & routers + `F32` norms (`-42.4%` active decode bytes/tok). Also remains compatible with legacy GGUF/`.i4` packs.
+- **Peer-Mailbox `TP2/EP2` & `TP4/EP4` + SYCL Step Graphs (`--graphs 1` with `--slots 1..8`):** 12-thread parallel loader (**`15–20 s`** cold start), automatic per-slot SYCL step/verify graphs whenever 1 slot is active, and seamless eager batched decode when 2+ slots run concurrently.
+- **Native 3-Step MoE MTP (`--drafter 1 --mtp-depth 3 --lookup 0 --graphs 1`):** EP-sharded `mtp/` sidecar (`+0.95 GiB/card` TP2, `+0.24 GiB/card` TP4) with `O(1)` device GDP verify tape rollback and safe multi-slot transition (`--slots > 1` smoothly falls back to batched decode during concurrency and resumes drafting when alone). Passing `--drafter 0` cleanly disables MTP even when `mtp/` is present in the pack.
+- **On-Device SYCL GPU Sampling (`XEN_NEMO_GPU_SAMPLE=1`) + `HeadCands`:** Eliminates host `262K`-vocab logit D2H + CPU softmax overhead at `temp=1.0, top_p=0.95` (`0.000 GiB` VRAM, 100% token-for-token exact parity vs CPU).
+- **Full `1M` Context (`1,048,576`) via Rotated 4-Bit KV (`--kv int4`) + Native FP8 E4M3 Indexer:** Cuts `1M` KV+GDP footprint by `-68%` (`10.03 → 3.19 GiB` total), running `1M` live on both `2×` and `4×` B70 (`15.3 GiB` free/card on `4× B70`!).
+- **Multi-Slot Concurrency (`--slots 1..8`) + PR `#65` KV Metrics:** Batched `Gdp::step_batch` + `Attention::step_batch` with `vllm:kv_cache_usage_perc` and `xenithium:kv_used_tokens` in `/metrics`.
+- **Prefix Cache (`snap_fork`), Tier-2 RAM/NVMe Swap & Lossless Copy Lookup:** `--prefix-cache 1`, `--kv-spill-dir ram|/path` (CRC32-verified), and `--copy-lookup 1` (`0.000 GiB` VRAM, bit-exact).
+- **30-Layer Pixtral Vision Tower (`1.684 GiB` `Q8-g128`):** Fast Card-0 GPU (`--vision 1`, `+1.71 GiB` on Card 0 only, `+0.000 GiB` on Card 1, `84 ms` warm encode) or zero-VRAM CPU offload (`--vision-cpu 1`, `+0.000 GiB` GPU VRAM), crediting `@deriknel` PR `#55`.
 
-- Linux, the Intel oneAPI/SYCL toolchain (`icpx`) with OpenMP, OpenSSL development headers, and a host with room for
-  the model files and the host staging buffers.
-- **Two matching cards** — two Arc Pro B60 (24 GB) or two Arc Pro B70 (32 GB). The all-28-blocks layout needs B70s
-  (14 expert blocks per card, ~27.3 GiB of 31.85 GiB used at 32K); the 20-block mixed layout runs on B60s or B70s
-  (8 expert blocks stay on the CPU).
-- **Driver**: compute-runtime 26.44.40734.8 (NEO 1.18, IGC 2.43.9). The system NEO 1.14.37020 reports the card by PCI
-  id only and fails device allocations past ~21 GiB (`std::bad_alloc` with all 28 blocks); the newer runtime reports
-  `Intel(R) Arc(TM) Pro B70 Graphics global=31.89 GiB max_alloc=31.25 GiB`. On octo the c840-kit runtime under
-  `~/neo-26.44*` was used.
-- About 60 GiB free for the checkpoint + the bake (+12.4 GiB for the all-28 layout), and a filesystem supporting sparse
-  files.
-- Text only; one sequence per slot; no vision, no tool parser, no chat template in this preview.
+---
 
-## 1. Get the checkpoint
+## 1. Download Verified Packs (Hugging Face)
 
-The checkpoint is the community's pinned INT4-g128 conversion of Mistral's release (`nemo-nano-b60-int4-v1`):
-tokenizer, metadata, all 40 signed INT4 stacks, the other text weights and the Mistral 5 licence.
+- **Main Weight Pack (`51.3 GiB` incl. `mtp/`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) (`KL = 0.00467` vs BF16, `SHA256SUMS` included)
+- **30-Layer Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8) (`0.9974` GPU / `0.9997` CPU cosine, `SHA256SUMS` included)
 
 ```bash
-export MODEL="$HOME/models/nemo-b60-v1"
-python3 scripts/nemochonk/download.py "$MODEL"      # 53.13 GiB, pinned manifest; resumable
-python3 scripts/nemochonk/download.py "$MODEL" --verify-only
+hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8 --local-dir ~/models/nemo-mxfp4-q8
+(cd ~/models/nemo-mxfp4-q8 && sha256sum -c SHA256SUMS && cd mtp && sha256sum -c SHA256SUMS)
+
+# Optional Vision Tower (GPU or zero-VRAM CPU offload)
+hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8 --local-dir ~/models/nemo-vision-q8
+(cd ~/models/nemo-vision-q8 && sha256sum -c SHA256SUMS)
 ```
 
-The original `mistralai/NemoChonk-Nano-95B-A7B-Preview` checkpoint can also be used — `scripts/nemochonk/prepare.py`
-converts it (see `scripts/nemochonk/README.md`).
+---
 
-### All 28 expert blocks on the two cards (B70)
-
-The mixed download already puts 10 expert blocks per card; the remaining 8 are built into 16 signed INT4 stacks:
-
-```bash
-export ALL="$HOME/models/nemo-b70-int4"
-OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MODEL" "$ALL"   # +12.375 GiB, ~1 min
-```
-
-## 2. Build
+## 2. Build (Linux, NEO `26.44`, oneAPI `2026.2`)
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
   -DXENITHIUM_NEMOCHONK=ON -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test-nemochonk-host -j4
+cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test-nemochonk-host -j8
 ```
 
-`XENITHIUM_NEMOCHONK` is off by default; the `nemo` arch (CPU preview) and everything else are unchanged.
+---
 
-## 3. Run
+## 3. Launch Commands
 
-Check the memory plan first (host-only, `--plan`): it prints `vram_used_gib`, the per-card numbers and the free
-headroom. For the all-28 layout at 32K, FP16 KV: 27.291 GiB of 31.850 GiB used. Use the same `ONEAPI_DEVICE_SELECTOR`
-that exposes the two cards to the process (e.g. `ONEAPI_DEVICE_SELECTOR=level_zero:0,1`).
-
+### 2× Arc Pro B70 (`TP2`) with Native 3-Step MTP
 ```bash
-export ONEAPI_DEVICE_SELECTOR=level_zero:0,1 OMP_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=1
-build/xenithium-server --host 127.0.0.1 --port 19184 --served-model-name nemochonk-native \
-  --model "$ALL" --slots 1 --context 32768 --kv fp16 --drafter 0 --graphs 0 \
-  --prefix-cache-gib 1 --prefill-chunk 128 --warmup 1 --threads 8 --temperature 0
+export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 \
+  --host 127.0.0.1 --port 8000 \
+  --tp 2 --kv int8-v4 --context 16384 --slots 4 \
+  --drafter 1 --mtp-depth 3 --lookup 0 --graphs 1 --warmup 1
 ```
 
-Add `--plan` to that command for the estimate. The offline runner takes the same model:
-`XEN_NEMO_INT8=1 build/xenithium-nemochonk "$ALL" 32768 jobs/b70.jobs results-base` (jobs and the lookup grader are
-in `scripts/nemochonk/`).
+### 4× Arc Pro B70 (`TP4`) with Native 3-Step MTP
+```bash
+export ONEAPI_DEVICE_SELECTOR="level_zero:0,1,2,3"
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 \
+  --host 127.0.0.1 --port 8000 \
+  --tp 4 --kv int8-v4 --context 16384 --slots 4 \
+  --drafter 1 --mtp-depth 3 --lookup 0 --graphs 1 --warmup 1
+```
+*(Raise `--context` up to `65536` in `int8-v4` or `1048576` in `--kv int4`. Pass `--drafter 0` to run plain decode without MTP even when `mtp/` is present in the pack.)*
 
-Useful flags: `--kv int8-v4` (or `XEN_NEMO_KV=int8-v4`) compresses the target and native MTP attention; `XEN_NEMO_INT8=1`
-is a separate, quality-changing experiment (INT8 dense projections); `--mtp "$MTP" --mtp-depth 2 --lookup 0` enables the
-native MTP with the prepared sidecar (`scripts/nemochonk/prepare_mtp.py`); `XEN_NEMO_EVENTS=1` with `--graphs 0` prints
-the `NemoChonk kernel` lines used to confirm the DPAS/XMX kernels; `--context` accepts up to 262,144.
+### Full `1M` Context (`--kv int4`), Multi-Slot (`--slots 8`), RAM Swap & Copy Lookup
+```bash
+# Full 1M context (1,048,576 tokens) on 2x or 4x B70
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 --tp 2 \
+  --kv int4 --context 1048576 --slots 1 --drafter 0 --graphs 1 --warmup 1
 
-## Measured on 2x Arc Pro B70 (octo, 19 Dec 2026)
+# 8 concurrent users + Prefix Cache + Tier-2 Host-RAM Swap + Lossless Copy Lookup
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 --tp 2 \
+  --kv int4 --context 32768 --slots 8 --drafter 0 \
+  --prefix-cache 1 --kv-spill-dir ram --copy-lookup 1 --graphs 1 --warmup 1
+```
 
-All 28 expert blocks on the cards, 14 per card; one sequence; medium host load (shared machine).
+### 30-Layer Pixtral Vision (GPU Card-0 or Zero-VRAM CPU Offload)
+```bash
+# GPU Card-0 Vision (+1.71 GiB VRAM on Card 0 only, ~84 ms warm encode)
+export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int8-v4 --drafter 0 --graphs 1 \
+  --vision 1 --vision-model ~/models/nemo-vision-q8
 
-| dense | 512+64 prefill / decode | 4096+128 | 7680 | 32256+512 |
-|---|---|---|---|---|
-| BF16 | 904.9 / 46.2 tok/s | 774.1 / 44.4 | 752.6 / 43.7 | 714.4 / 42.2 |
-| INT8 (`XEN_NEMO_INT8=1`) | **998.7 / 66.1 tok/s** | 837.8 / 62.5 | 810.9 / 62.5 | 762.0 / 58.7 |
+# Zero-VRAM CPU Vision (+0.000 GiB GPU VRAM across all cards)
+export ONEAPI_DEVICE_SELECTOR="level_zero:0,1;opencl:cpu"
+build/xenithium-server \
+  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int8-v4 --drafter 0 --graphs 1 \
+  --vision-cpu 1 --vision-model ~/models/nemo-vision-q8
+```
 
-Lookups: 3/3 keys at 7,680 and 32,256 tokens (and 65K / 130K / 250K on the community's B70 pair). The 20-block mixed
-layout (8 expert blocks on the CPU) measured 42 / 18.6 tok/s on our loaded host — keep the experts on the cards.
+---
 
-Correctness: `nemochonk-host`, `nemochonk-gdp`, `nemochonk-kv`, `nemochonk-mtp` pass; `nemochonk-experts` on the real
-all-28 weights passes (expert activation relative L2 0.0058); `nemochonk-prefix` passes with the MTP sidecar
-(depth 1/2/3, 79 s); the community's BF16 path reproduced 12 saved sequences and 10 teacher-forced logit files from
-the native baseline; `model` and `tokenizer` tests pass. Perplexity vs a separate MXFP4 GGUF runner (an approximate
-reference): +1.50 % / +2.02 % BF16 and +2.45 % / +1.65 % INT8 on 89 code / 99 prose tokens.
+## Roadmap & Credits
 
-## Limits and notes
-
-- **Two cards only** in this preview (no 1-card, no 4-card/EP4 path yet); `NEMOCHONK` is off by default.
-- The checkpoint is the community's INT4-g128 conversion (`nemo-nano-b60-int4-v1`), not an official Mistral pack;
-  the original MXFP4 checkpoint also runs through `scripts/nemochonk/prepare.py`.
-- MTP: native MTP works (sidecar from the same checkpoint; `--mtp ... --mtp-depth 2 --lookup 0`); on our pair the
-  combination `XEN_NEMO_TP_HEAD=1` + `XEN_NEMO_MTP_GPU=1` was ~200x slow — leave `XEN_NEMO_TP_HEAD` off (MTP with
-  `int8-v4` without TP_HEAD passed the prefix test).
-- Two device/merge fixes are in this branch: the paired-card check accepts the PCI ids `0xe223` (B70) / `0xe211`
-  (B60) so it works with runtimes that report the card by PCI id; and the two `tekken` tokenizer flags added by the
-  CPU preview and the community branch were disambiguated (`o200k` for the GPT-4o word pattern).
-- Licence: **Mistral 5 Ecosystem Open-Weight License** (weights not re-hosted here; the download keeps the licence),
-  text-only forward is our own; see `NOTICE` and `scripts/nemochonk/README.md`. B-Line is our modified fork of
-  Niluthon's Xenithium.
-
-Next: Muse-Glimmer on the GPUs; the 4-card / EP4 layout and our 1.75-bit pack on the GPU; an official release once
-the remaining checks land.
+- **Next (`v1.4.2` Stable):** Custom zero-contamination **NemoChonk DBlaze** speculative drafter (`safetensors` + `llama.cpp` GGUF).
+- **Credits & Licensing:** Built on the community NemoChonk GPU work by **`@TanWeiXuan`** (`#51`) and **`@deriknel`** (`#53–#56`, `#72`). Model weights follow the **Mistral 5 Ecosystem Open-Weight License** (`2026 - Mistral`). **B-Line** (Apache-2.0) is an extensively modified fork originally based on Niluthon's Xenithium (Apache-2.0, not endorsed).

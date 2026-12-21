@@ -53,6 +53,7 @@ class MediaHook {
     std::shared_ptr<void> lease;
     int64_t base = 0;  // ids base.. base + count - 1
     int count = 0;
+    std::vector<int32_t> explicit_ids;  // optional verbatim expansion (e.g. Pixtral [IMG_BREAK]/[IMG_END])
   };
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). owner names the calling
   // request so the vision store can avoid waiting on rows the request holds for its own earlier images.

@@ -403,6 +403,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter", "0|1", i32(o.drafter)},
       {"--draft-vocab", "K", i32(o.draft_vocab)},
       {"--drafter-model", "DIR", str(o.drafter_model)},
+      {"--drafter-path", "DIR", str(o.drafter_model)},
+      {"--drafter-depth", "N", i32(o.drafter_depth)},
       {"--drafter-defer", "N", i32(o.drafter_defer)},
       {"--drafter-cut", "P", f64(o.drafter_cut)},
       {"--drafter-tree", "N", i32(o.drafter_tree)},
@@ -574,6 +576,7 @@ int validate(const serve::Options &o) {
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 31)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..31 nodes");
+  if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
