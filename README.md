@@ -21,7 +21,11 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 
 </div>
 
-**Open source, local, and built for real-world throughput.** Run frontier open-weight models on 1×, 2×, or 4× Intel Arc Pro B70 / B65 / B60 cards — with an OpenAI-compatible API, built-in Web UI, and strict, reproducible **[Release & Benchmark Conditions](docs/RELEASE-CONDITIONS.md)** (`temp=1.0` model-card headlines, full vocab, copy lookup OFF, `FAULT_DELTA = 0`).
+**Open source, local, and built for real-world throughput.** Run frontier open-weight models on 1×, 2×, or 4× Intel Arc Pro B70 / B65 / B60 cards — with full **OpenAI Chat Completions (`/v1/chat/completions`)**, **OpenAI Responses (`/v1/responses`)**, and **Anthropic Messages (`/v1/messages` + `/v1/messages/count_tokens`)** APIs, built-in Web UI, and strict, reproducible **[Release & Benchmark Conditions](docs/RELEASE-CONDITIONS.md)** (`temp=1.0` model-card headlines, full vocab, copy lookup OFF, `FAULT_DELTA = 0`).
+
+<p align="center">
+  <a href="docs/nemo-gpu-preview.md"><img src="docs/images/nemo-b70-hero.png" alt="NemoChonk-Nano-95B-A7B v1.4.2 on Intel Arc Pro B70 &amp; B60 — 137.5 tok/s on 4x B70, 116.9 tok/s on 2x B70, 89.9 tok/s on 2x B60 with DBlaze-2 V2 at T=1.0" width="100%"></a>
+</p>
 
 <p align="center">
   <a href="docs/muse-gpu-preview.md"><img src="docs/images/muse-b70-hero.png" alt="Muse-Glimmer-1.5-30B on Intel Arc Pro B70 — 165 / 244 / 318 tok/s model-card temp=1.0, up to 399 tok/s greedy" width="100%"></a>
@@ -32,6 +36,29 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 ## Models
 
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
+
+<details open>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral — <code>137.5 / 116.9 tok/s</code> (4× / 2× B70), <code>89.9 tok/s</code> (2× B60), <code>1M</code> ctx + Pixtral Vision (<code>v1.4.2</code>)</summary>
+<br>
+
+Full `v1.4.2` stack: native bit-exact Mistral `MXFP4 + Q8_0` pack (`51.3 GiB`, `KL = 0.00467` vs BF16), Pareto-leading **`2× B60` Mixed Pack** (`41.38 GiB`, `KL = 0.05681` beating Unsloth `UD-IQ3_XXS` `0.07035`, `128K` ctx in `22.8 GiB/card`), 5-layer **`DBlaze-2 V2`** speculative drafter + 16-row on-device SYCL `GpuSampler`, `TP4` INT8-g32 quad wire (`XEN_NEMO_WIRE_I8=1`), rotated 4-bit KV (`--kv int4`, **`1M` live** on 2×/4× B70), multi-slot `--slots 1..8`, prefix cache + Tier-2 RAM/NVMe swap, lossless `--copy-lookup 1`, and 30-layer Pixtral Vision (`--vision 1` / `--vision-cpu 1`, crediting `@deriknel` PR `#55` &amp; `@TanWeiXuan` PR `#51`).
+
+| Setup (`xenithium-server`, 10 Held-Out 5-Domain Prompts, Copy Lookup OFF) | Mode | Peak VRAM / Card | **Model-Card `T=1.0, p=0.95` Decode / Wall `tok/s`** | *Greedy `T=0.0` (Separate)* |
+|---|---|---:|---:|---:|
+| **4× Arc Pro B70 `TP4`** (`MXFP4 + Q8_0`, `1M` ctx in `13.8–16.0 GiB/card`) | **DBlaze-2 V2** (`d=5, cut=0.02`) | `13.76 GiB` | **`137.5`** / `135.1` *(vs `122.3` MTP-3, `120.7` Plain)* | **`155.8`** / `152.8` *(Plain `132.8`)* |
+| **2× Arc Pro B70 `TP2`** (`MXFP4 + Q8_0`, `1M` ctx via `--kv int4`) | **DBlaze-2 V2** (`d=5, cut=0.05`) | `26.14 GiB` | **`116.9`** / `114.7` *(vs `104.3` MTP-3, `102.0` Plain)* | **`133.4`** / `130.7` *(Plain `110.2`)* |
+| **2× Arc Pro B60 `24 GB`** (`Mixed Pack`, `KL 0.0568`, `128K --kv int4`)* | **DBlaze-2 V2** (`d=5, cut=0.05`) | `22.79 GiB` | **`89.9`** / `85.8` *(vs `78.3` MTP-3, `86.7` Plain)* | **`99.6`** / `94.7` *(Plain `92.4`)* |
+
+*\*`2× B60` Mixed Pack measured on 2× B70 confirming `22.79 GiB/card` (`<= 23.0 GiB/card`) at full `128K` context (`83,688`-token NIAH exact recall `PASS`). Separate Copy Lookup ON (`--copy-lookup 1`) with DBlaze-2 V2: `4× B70` **`140.9`** / `138.4` (`T=1.0`) and `158.5` / `155.4` (`T=0.0`); `2× B70` **`117.4`** / `115.2` (`T=1.0`) and `136.1` / `133.2` (`T=0.0`).*
+
+<p align="center">
+  <a href="docs/nemo-gpu-preview.md"><img src="docs/images/nemo-quant-pareto.png" alt="NemoChonk-Nano-95B-A7B Quantization Quality vs Size Pareto Frontier — B-Line MXFP4+Q8 (KL 0.00467) and 2x B60 Mixed Pack (KL 0.05681)" width="100%"></a>
+</p>
+
+- **Vision &amp; Concurrency:** 30-layer Pixtral Vision OCR **`1.09 s`** GPU (`+1.71 GiB` Card 0 only, `84 ms` warm encode) or **`2.73 s`** CPU (`+0.000 GiB` VRAM); `--slots 4 --graphs 1` smooth `C=1 → C=4 (234.6 tok/s agg) → C=1` transition (`0` crashes, `FAULT_DELTA = 0`).
+- **Links:** [NemoChonk `v1.4.2` GPU Guide](docs/nemo-gpu-preview.md) · [CPU Preview](docs/nemo-cpu-preview.md) · [`MXFP4 + Q8_0` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) · [`Vision Q8` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
+
+</details>
 
 <details open>
 <summary><b>Muse-Glimmer-1.5-30B</b> · Meta — <code>165 / 244 / 318 tok/s</code> (1× / 2× / 4× B70, <code>temp=1.0</code>)</summary>
@@ -86,15 +113,6 @@ Full `v1.4.1` stack: official Meta INT4 QAT `g256` XMX repack (`scripts/muse/bui
 
 </details>
 
-<details>
-<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral — Preview live (<code>66 tok/s</code>), full SOTA upgrade underway</summary>
-<br>
-
-- Working 2× B70 GPU preview (`-DXENITHIUM_NEMOCHONK=ON`, `250K` NIAH verified) + CPU reference (`docs/nemo-cpu-preview.md`). Full `v1.5` SOTA upgrade (`MXFP4 + Q8_0`, peer `TP2/TP4`, multi-slot, 30-layer Vision, MTP/DBlaze) is actively in progress in [`#72`](https://github.com/nxtlvlyt/b-line/issues/72).
-- **Links:** [NemoChonk GPU Preview](docs/nemo-gpu-preview.md) · [CPU Preview](docs/nemo-cpu-preview.md)
-
-</details>
-
 ---
 
 ## Quick Start
@@ -132,7 +150,7 @@ See **[docs/muse-gpu-preview.md](docs/muse-gpu-preview.md)** for ready-to-paste 
 Our zero-contamination **DBlaze** speculative drafters are trained purely inside Intel Arc Pro B70 VRAM (including the **2.77B full-weight unfrozen** `Muse DBlaze-P8` on 8× B70) and published for the **entire local AI community**:
 
 - **Standard Hugging Face `safetensors`** — drop-in format for B-Line and other DFlash-2 compatible engines.
-- **Native `llama.cpp` GGUF (`bf16` &amp; `q8_0`)** — `arch=dflash`, `81/81` tensors verified with `gguf.GGUFReader`, ready for `llama.cpp` DFlash builds on NVIDIA, AMD, Intel, and Apple Silicon.
+- **Native `llama.cpp` GGUF (`bf16`, `q8_0`, `q4_k_m`)** — `arch=dflash`, `81/81` tensors verified with `gguf.GGUFReader`, ready for `llama.cpp` DFlash builds on NVIDIA, AMD, Intel, and Apple Silicon.
 
 👉 **[Browse DBlaze Speculative Drafters Collection on Hugging Face](https://huggingface.co/collections/nxtlvltech/dblaze-speculative-drafters-cross-platform-6b284d950f70562767078ac7)**
 
@@ -152,9 +170,10 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | Guide | What it covers |
 |---|---|
 | [RELEASE-CONDITIONS.md](docs/RELEASE-CONDITIONS.md) | Sampling, lossless verification, zero-contamination, disclosure &amp; `FAULT_DELTA = 0` rules |
+| [nemo-gpu-preview.md](docs/nemo-gpu-preview.md) | NemoChonk-Nano-95B-A7B `v1.4.2` (`TP2`/`TP4`/`2× B60`, `DBlaze-2 V2`, `1M` 4-bit KV, Vision) |
 | [muse-gpu-preview.md](docs/muse-gpu-preview.md) | Muse-Glimmer 1.5 `v1.4.1` build, `TP1`/`TP2`/`TP4`, Vision, 4-bit KV &amp; launch commands |
 | [install.md](docs/install.md) | Installer flags, day-2 updates, rollback &amp; safety checks ([SECURITY.md](SECURITY.md)) |
-| [connect.md](docs/connect.md) | OpenAI API &amp; coding tool setups (Codex, OpenCode, Cline, Continue, Open WebUI) |
+| [connect.md](docs/connect.md) | OpenAI (`/v1/chat/completions`, `/v1/responses`) &amp; Anthropic (`/v1/messages`) API + coding tools |
 | [bench-guide.md](docs/bench-guide.md) | Running reproducible `xenithium-bench` suites &amp; comparing servers |
 | [drafting.md](docs/drafting.md) | DFlash-2 &amp; DBlaze speculative decoding details |
 | [troubleshooting.md](docs/troubleshooting.md) | PCIe topology, chipset slots (`XEN_P2P_MODE=host`), kernels, RAM &amp; containers |
