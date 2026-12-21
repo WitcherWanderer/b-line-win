@@ -1078,59 +1078,6 @@ bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels,
 
 // ---- MuseVisionStore (Host-RAM ring, 0.00 GiB GPU VRAM) -------------------------------------------------------------
 
-struct MuseVisionStore::AllocState {
-  std::mutex mu;
-  std::condition_variable cv;
-  int64_t cap = 0;
-  int64_t total_held = 0;
-  std::vector<std::pair<int64_t, int64_t>> free_spans;  // sorted non-overlapping [start, len)
-  std::unordered_map<uint64_t, int64_t> owner_held;
-
-  int64_t try_alloc_locked(int64_t n, uint64_t owner) {
-    for (size_t i = 0; i < free_spans.size(); ++i) {
-      if (free_spans[i].second >= n) {
-        const int64_t base = free_spans[i].first;
-        free_spans[i].first += n;
-        free_spans[i].second -= n;
-        if (free_spans[i].second == 0) free_spans.erase(free_spans.begin() + static_cast<std::ptrdiff_t>(i));
-        total_held += n;
-        if (owner != 0) owner_held[owner] += n;
-        return base;
-      }
-    }
-    return -1;
-  }
-
-  void release(int64_t base, int64_t n, uint64_t owner) {
-    std::lock_guard<std::mutex> lk(mu);
-    total_held -= n;
-    if (owner != 0) {
-      auto it = owner_held.find(owner);
-      if (it != owner_held.end()) {
-        it->second -= n;
-        if (it->second <= 0) owner_held.erase(it);
-      }
-    }
-    auto pos = std::lower_bound(free_spans.begin(), free_spans.end(), base,
-                                [](const auto &s, int64_t b) { return s.first < b; });
-    auto ins = free_spans.insert(pos, {base, n});
-    // Coalesce with next
-    if (ins + 1 != free_spans.end() && ins->first + ins->second == (ins + 1)->first) {
-      ins->second += (ins + 1)->second;
-      free_spans.erase(ins + 1);
-    }
-    // Coalesce with prev
-    if (ins != free_spans.begin()) {
-      auto prev = ins - 1;
-      if (prev->first + prev->second == ins->first) {
-        prev->second += ins->second;
-        free_spans.erase(ins);
-      }
-    }
-    cv.notify_all();
-  }
-};
-
 MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images)
     : enc_(std::move(enc)), vocab_(vocab), max_pixels_(max_pixels) {
   text_hidden_ = enc_->config().text_hidden;
@@ -1138,14 +1085,18 @@ MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t
   const int64_t per_img = std::min<int64_t>(4096, std::max<int64_t>(1, max_pixels / (static_cast<int64_t>(factor) * factor)));
   cap_rows_ = std::max<int64_t>(per_img, static_cast<int64_t>(std::max(1, max_images)) * per_img);
   pool_.assign(static_cast<size_t>(cap_rows_) * text_hidden_, 0);
-  alloc_ = std::make_shared<AllocState>();
-  alloc_->cap = cap_rows_;
-  alloc_->free_spans.push_back({0, cap_rows_});
+  rows_ = std::make_unique<ImageRows>(vocab_, cap_rows_);
 }
 
 MuseVisionStore::~MuseVisionStore() = default;
 
 bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner) {
+  const ImageRows::Key key = ImageRows::key_of(img.rgb.data(), img.rgb.size(), img.w, img.h);
+  auto give = [&](ImageRows::Grant &&g) { out.base = g.base, out.count = g.count, out.lease = std::move(g.lease); };
+  if (ImageRows::Grant g = rows_->find(key, owner); g.base >= 0) {  // sent before (every turn of a chat resends its images)
+    give(std::move(g));
+    return true;
+  }
   std::vector<uint16_t> emb;
   int n_merged = 0;
   double ms = 0.0;
@@ -1159,39 +1110,23 @@ bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Token
     return false;
   }
 
-  int64_t base_row = -1;
-  {
-    std::unique_lock<std::mutex> lk(alloc_->mu);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    for (;;) {
-      base_row = alloc_->try_alloc_locked(n_merged, owner);
-      if (base_row >= 0) break;
-      const int64_t mine = (owner != 0 && alloc_->owner_held.count(owner)) ? alloc_->owner_held[owner] : 0;
-      if (alloc_->total_held <= mine) break;  // no other request to wait on
-      if (alloc_->cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
-    }
-  }
-  if (base_row < 0) {
+  ImageRows::Grant g = rows_->add(key, n_merged, owner, std::chrono::seconds(30), [&](int64_t row) {
+    std::memcpy(pool_.data() + static_cast<size_t>(row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
+  });
+  if (g.base < 0) {
     status = 503;
     err = "vision store full (" + std::to_string(cap_rows_) + " rows busy); retry";
     return false;
   }
-
-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
-  auto st = alloc_;
-  out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
-    st->release(base_row, n_merged, owner);
-  });
-  out.base = vocab_ + base_row;
-  out.count = n_merged;
+  give(std::move(g));
   std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
                enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
   return true;
 }
 
-const uint16_t *MuseVisionStore::row_ptr(int64_t row) const {
-  if (row < 0 || row >= cap_rows_) vfail("vision row " + std::to_string(row) + " out of range 0.." + std::to_string(cap_rows_ - 1));
-  return pool_.data() + static_cast<size_t>(row) * text_hidden_;
+const uint16_t *MuseVisionStore::row_ptr(int64_t id, std::shared_ptr<void> &pin) const {
+  const int64_t row = rows_->row_of(id, pin);
+  return row < 0 ? nullptr : pool_.data() + static_cast<size_t>(row) * text_hidden_;
 }
 
 std::string resolve_vision_pack_dir(const std::string &vision_model_opt, const std::string &model_dir) {

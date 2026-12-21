@@ -61,6 +61,7 @@ class EngineModel final : public core::StepModel {
   int slots() const override;
   int64_t capacity() const override;
   int64_t vocab() const override;
+  bool media_ids_unique() const override { return true; }  // MuseVisionStore
   int max_rows() const override;       // 16..32 with the DFlash drafter, else slots()
   int step_rows_at(int sequences) const override;
   int seg_rows_max() const override;

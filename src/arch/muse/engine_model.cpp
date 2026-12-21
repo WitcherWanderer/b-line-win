@@ -2598,22 +2598,27 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
   const int64_t V = impl_->cfg.vocab;
-  const int64_t vcap = impl_->vision_store ? impl_->vision_store->capacity_rows() : 0;
   bool has_img = false;
   for (int i = 0; i < n; ++i) {
     const int64_t t = tokens[i];
-    if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(tokens[i]));
+    if (t < 0 || (t >= V && !impl_->vision_store)) fail("token id out of range: " + std::to_string(tokens[i]));
     if (t >= V) has_img = true;
   }
   std::vector<int32_t> clean_toks;
   std::vector<ImageEmbedSpan> img_spans;
+  std::vector<std::shared_ptr<void>> pins;  // the images' rows stay until the call has read them
   if (has_img) {
     clean_toks.assign(tokens, tokens + n);
     const int D = impl_->cfg.hidden;
     for (int i = 0; i < n; ++i) {
       if (clean_toks[static_cast<size_t>(i)] >= V) {
-        const int64_t vrow = static_cast<int64_t>(clean_toks[static_cast<size_t>(i)]) - V;
-        const uint16_t *ptr = impl_->vision_store->row_ptr(vrow);
+        std::shared_ptr<void> pin;
+        const uint16_t *ptr = impl_->vision_store->row_ptr(clean_toks[static_cast<size_t>(i)], pin);
+        if (!ptr) {  // a cancelled request's image: its reply goes nowhere, and its ids are not used again
+          clean_toks[static_cast<size_t>(i)] = impl_->vision_store->config().image_token_id;
+          continue;
+        }
+        pins.push_back(std::move(pin));
         clean_toks[static_cast<size_t>(i)] = 0;
         if (!img_spans.empty() && img_spans.back().row0 + img_spans.back().len == i &&
             img_spans.back().data + static_cast<size_t>(img_spans.back().len) * D == ptr) {

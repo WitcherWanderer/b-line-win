@@ -71,6 +71,9 @@ class StepModel {
   virtual int slots() const = 0;            // sequences the model holds state for
   virtual int64_t capacity() const = 0;     // tokens per slot (prompt + output)
   virtual int64_t vocab() const = 0;        // logits row length
+  // Whether a prompt id >= vocab() (an image / video row) names the same content for as long as the process lives. Then the
+  // prefix cache reuses a prompt past its images; otherwise it stops at the first one (a reused id could be another image).
+  virtual bool media_ids_unique() const { return false; }
   virtual int max_rows() const = 0;         // rows per decode step (one per sequence here)
   // Rows a step of `sequences` sequences may carry, <= max_rows(): a model whose largest step shape pays only from some
   // sequence count on keeps the smaller budget below it (the drafts per sequence and the unequal layouts follow it).
@@ -618,6 +621,7 @@ class BatchEngine final : public Engine {
  private:
   // A prompt token's logprob target: an image id (>= the vocabulary) scores the image token (the input id of an image
   // position in the model's format); -1 (no target) without BatchConfig::media_token
+  int64_t pc_id_end() const { return m_.media_ids_unique() ? INT64_MAX : m_.vocab(); }  // ids from here on match nothing
   int32_t media_lp(int32_t t) const { return t < m_.vocab() ? t : cfg_.media_token_of ? cfg_.media_token_of(t) : cfg_.media_token; }
   using clock = std::chrono::steady_clock;
   struct Submit {

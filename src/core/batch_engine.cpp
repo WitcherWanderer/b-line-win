@@ -1876,12 +1876,12 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
 
 namespace {
 // the length of the common prefix of a and the concatenation b1 ++ b2
-int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t vocab) {
+int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t id_end) {
   const size_t n = std::min(a.size(), n1 + b2.size());
   size_t i = 0;
   for (; i < n; ++i) {
     const int32_t t = a[i];
-    if (t >= vocab || t != (i < n1 ? b1[i] : b2[i - n1])) break;
+    if (t >= id_end || t != (i < n1 ? b1[i] : b2[i - n1])) break;
   }
   return static_cast<int64_t>(i);
 }
@@ -1995,6 +1995,10 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   const int64_t pos = c.snaps.back().pos;
   if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
   if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+  // an image id means nothing to a later process (NVMe records outlive this one), nor here when ids are reused
+  if ((!m_.spill_ephemeral() || !m_.media_ids_unique()) &&
+      std::any_of(hist.begin(), hist.begin() + static_cast<std::ptrdiff_t>(pos), [V = m_.vocab()](int32_t t) { return t >= V; }))
+    return;
   if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
   // what this costs the scheduler (every running request waits for it: a soak test's 30-35 s pauses were
   // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
@@ -2328,7 +2332,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
-    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
+    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, pc_id_end()) : lcp2(T, c.hist.data(), c.hist.size(), {}, pc_id_end());
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
     // the cold run's last call does not start at R
     auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
@@ -2382,7 +2386,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
     if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
-    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, m_.vocab());
+    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, pc_id_end());
     const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
@@ -2417,7 +2421,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       const SlotCache &c = pc_[static_cast<size_t>(s)];
       const Req *b = busy(s);
       if (b ? c.snaps.empty() : c.hist.empty()) continue;
-      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
+      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, pc_id_end()) : lcp2(T, c.hist.data(), c.hist.size(), {}, pc_id_end());
       line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
               std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
       for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";

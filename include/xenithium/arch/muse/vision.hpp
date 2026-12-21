@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/muse/image_rows.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/util/image.hpp"
 
@@ -96,21 +97,21 @@ class MuseVisionStore {
   const VisionPackConfig &config() const { return enc_->config(); }
   const VisionStats &stats() const { return enc_->stats(); }
 
-  // Encode & reserve rows in the host ring; returns virtual token IDs [base, base + count) + RAII lease.
+  // The image's virtual token IDs [base, base + count) + RAII lease; encoded unless its rows are still held. The ids
+  // stand for the image's content while the server runs (image_rows.hpp), so the prefix cache may compare them.
   bool add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner = 0);
 
-  // Pointer to bf16 embedding row `row` (0 <= row < capacity_rows()). Caller holds active request lease.
-  const uint16_t *row_ptr(int64_t row) const;
+  // The bf16 embedding of virtual id `id`, in place while `pin` lives; null when its image is gone (a cancelled request).
+  const uint16_t *row_ptr(int64_t id, std::shared_ptr<void> &pin) const;
 
  private:
-  struct AllocState;
   std::unique_ptr<MuseVisionEncoder> enc_;
   int64_t vocab_ = 0;
   int64_t max_pixels_ = 1048576;
   int64_t cap_rows_ = 0;
   int text_hidden_ = 6656;
   std::vector<uint16_t> pool_;  // [cap_rows_][text_hidden_] bf16 on host (0 GPU VRAM)
-  std::shared_ptr<AllocState> alloc_;
+  std::unique_ptr<ImageRows> rows_;
 };
 
 // OpenAI / Anthropic MediaHook backed by MuseVisionStore.

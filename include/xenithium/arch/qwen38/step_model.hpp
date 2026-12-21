@@ -20,6 +20,7 @@ class StepModelAdapter final : public core::StepModel {
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
+  bool media_ids_unique() const override { return true; }  // arch::VisionStore
   int max_rows() const override {
     check_wide_slots();
     return step_rows_;
