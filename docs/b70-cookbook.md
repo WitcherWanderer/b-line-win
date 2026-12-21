@@ -91,19 +91,20 @@ After logging in again: `cd ~/qwen4-port` and check that the cards show up (`ls 
 (then it keeps that one and never downgrades without `--allow-downgrade`). 26.35 is not the runtime we measured;
 step 2 is required, not optional. If Launchpad does not answer, the script stops after about 2 minutes: install only
 oneAPI from Intel's apt repository (`sudo apt install intel-oneapi-compiler-dpcpp-cpp-2026.2 intel-oneapi-dnnl-devel-2026.1`)
-and continue with step 2. A oneAPI 2026.2 installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
+and continue with step 2. Any oneAPI 2026.2+ (2026.2, 2026.3, ...) installed elsewhere works too (`export XEN_ONEAPI=<dir>`).
 
-**oneAPI layouts.** The scripts find oneAPI 2026.2 in the umbrella folder (`$XEN_ONEAPI`, then
-`/opt/intel/oneapi/2026.2`) or in the component layout the apt packages alone give (`/opt/intel/oneapi/compiler/2026.2*`,
-`compiler/latest`, with oneDNN in `dnnl/2026.2*` or `dnnl/latest`; `ONEAPI_ROOT` moves the root). `env-neo.sh` takes the
+**oneAPI layouts.** The scripts find oneAPI 2026.2+ in the umbrella folder (`$XEN_ONEAPI`, then the newest `>= 2026.2`
+folder under `$ONEAPI_ROOT` or `/opt/intel/oneapi`) or in the component layout the apt packages alone give
+(`/opt/intel/oneapi/compiler/<ver >= 2026.2>`, `compiler/latest`, with oneDNN in `dnnl/<ver >= 2026.1>` or `dnnl/latest`;
+`ONEAPI_ROOT` moves the root). `env-neo.sh` takes the
 first of these, then the lib folder beside the `icpx` on your PATH, that holds `libsycl.so*`, and prints the one it
 chose. Set `ONEAPI_LIB=<the folder with libsycl.so>` to pick another; it must hold `libsycl.so*` or the script stops
 and names `ONEAPI_LIB`.
 
-**Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2 apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
+**Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2+ apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
 `glibc 2.39`). On Ubuntu 24.04 with a Linux 7.0+ kernel (`xe` driver), use the **Docker image** (`docker/Dockerfile`,
-`compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI 2026.2 inside the container over the host's
-kernel and `/dev/dri` (see [README: Deployment & Execution (Docker)](../README.md#-deployment--execution)). Testers have also
+`compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI inside the container over the host's
+kernel and `/dev/dri` without touching host oneAPI (see [README: Deployment & Execution (Docker)](../README.md#-deployment--execution)). Testers have also
 run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](../README.md#replications)), but that native
 24.04 path is **reported working only — exact oneAPI install details are unknown and not verified by us**.
 

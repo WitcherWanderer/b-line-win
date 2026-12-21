@@ -21,7 +21,7 @@ For the CPU-only reference forward, see [muse-glimmer.md](muse-glimmer.md). For 
 
 ## Requirements & Build
 
-- Linux (Ubuntu 26.04 or container), Linux 7.0+ `xe` driver, Intel NEO `26.44.40734.8`, Intel oneAPI `2026.2` (`icpx`, AOT `bmg`).
+- Linux (Ubuntu 26.04 or container), Linux 7.0+ `xe` driver, Intel NEO `26.44.40734.8`, Intel oneAPI `2026.2+` (`icpx`, AOT `bmg`).
 - Companion Hugging Face Collection (packs, QAT overlay, Vision pack, and DBlaze drafters with `SHA256SUMS`):
   👉 **[Muse-Glimmer-1.5-30B for Intel Arc Pro B70 (B-Line)](https://huggingface.co/collections/nxtlvltech/muse-glimmer-15-30b-for-intel-arc-pro-b70-b-line-6b280d38faec90e5a11d77ab)**
 

@@ -33,7 +33,7 @@ hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8 --local-dir ~/mod
 
 ---
 
-## 2. Build (Linux, NEO `26.44`, oneAPI `2026.2`)
+## 2. Build (Linux, NEO `26.44`, oneAPI `2026.2+`)
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
