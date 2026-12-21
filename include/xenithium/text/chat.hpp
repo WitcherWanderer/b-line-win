@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/core/engine.hpp"     // ConstraintSpec
 #include "xenithium/text/tokenizer.hpp"  // TextSpan
 #include "xenithium/util/json.hpp"
 
@@ -115,6 +116,14 @@ class ChatFormat {
   // Reported in GET /v1/models so clients show only the levels the loaded model really supports.
   virtual std::vector<std::string_view> reasoning_efforts() const { return {}; }
   virtual std::string_view default_reasoning_effort() const { return {}; }
+  // Structured output on a format whose reply is framed by its own markup (Muse-Glimmer's addressed messages): the
+  // constraint the engine gets. `inner` is the compiled grammar, starting at once; the result holds it back until the
+  // reply's content body opens, so the markup around the body is written freely. Default: inner as it is (a format
+  // whose reasoning ends at one token is handled by the grammar's own start_after).
+  virtual std::shared_ptr<const core::ConstraintSpec> content_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                         const Tokenizer &) const {
+    return inner;
+  }
 };
 
 // The chat format of an arch id (model:Arch:id); nullptr when the arch has none. Its renderer is the arch's

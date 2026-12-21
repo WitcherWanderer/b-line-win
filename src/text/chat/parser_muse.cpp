@@ -171,6 +171,65 @@ class MuseParser final : public OutputParser {
   int count_ = 0;
 };
 
+// Structured output (response_format, guided_json): the grammar applies to the body of the reply's content message
+// only. The reply opens inside a header and usually reasons first ("to=self"), so a grammar that starts at the first
+// token writes its JSON where the header belongs: the parser above then finds no <|message|> and the content is empty.
+// This holds the grammar back while headers, reasoning and tool-call bodies are written, and lets it run from the
+// <|message|> of a content message to that message's end.
+struct MuseGateIds {
+  int32_t start, message, eom;
+};
+
+class MuseGate final : public core::TokenConstraint {
+ public:
+  MuseGate(std::unique_ptr<core::TokenConstraint> inner, const Tokenizer &tok, MuseGateIds ids)
+      : inner_(std::move(inner)), tok_(tok), ids_(ids) {}
+  const uint64_t *allowed() override { return state_ == body ? inner_->allowed() : nullptr; }
+  void accept(int32_t token) override {
+    if (token == ids_.start) {
+      state_ = header;
+      header_.clear();
+    } else if (token == ids_.message && state_ == header) {
+      const size_t to = header_.find("to=");
+      const string_view r = to == std::string::npos ? string_view("user") : py_strip(string_view(header_).substr(to + 3));
+      // as MuseParser::open: these recipients are content; only the first content message is the document
+      const bool content = r == "user" || r == "commentary" || r.empty();
+      state_ = content && !used_ ? body : free;
+      used_ = used_ || content;
+    } else if (state_ == header) {
+      tok_.decode_piece(token, header_, false);
+    } else if (state_ == body) {
+      if (token == ids_.eom)
+        state_ = free;
+      else
+        inner_->accept(token);
+    }
+  }
+
+ private:
+  enum State : uint8_t { header, body, free };
+  std::unique_ptr<core::TokenConstraint> inner_;
+  const Tokenizer &tok_;
+  MuseGateIds ids_;
+  State state_ = header;  // the prompt ends at "<|start|>assistant"
+  bool used_ = false;
+  std::string header_;
+};
+
+class MuseGateSpec final : public core::ConstraintSpec {
+ public:
+  MuseGateSpec(std::shared_ptr<const core::ConstraintSpec> inner, const Tokenizer &tok, MuseGateIds ids)
+      : inner_(std::move(inner)), tok_(tok), ids_(ids) {}
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    return std::make_unique<MuseGate>(inner_->start(), tok_, ids_);
+  }
+
+ private:
+  std::shared_ptr<const core::ConstraintSpec> inner_;
+  const Tokenizer &tok_;
+  MuseGateIds ids_;
+};
+
 // Prompts come from the checkpoint's chat_template.jinja (the Jinja format wraps this one): there is no built-in
 // renderer. The model always reasons; the template takes reasoning_effort low / medium / high / xhigh.
 class MuseChat final : public ChatFormat {
@@ -192,6 +251,12 @@ class MuseChat final : public ChatFormat {
   }
   std::vector<string_view> reasoning_efforts() const override { return {"low", "medium", "high", "xhigh"}; }
   string_view default_reasoning_effort() const override { return "xhigh"; }
+  std::shared_ptr<const core::ConstraintSpec> content_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                 const Tokenizer &tok) const override {
+    const MuseGateIds ids{tok.token_id(kStart), tok.token_id(kMessage), tok.token_id(kEom)};
+    if (!inner || ids.start < 0 || ids.message < 0) return inner;  // not Muse-Glimmer's vocabulary: as before
+    return std::make_shared<MuseGateSpec>(std::move(inner), tok, ids);
+  }
 };
 
 }  // namespace
