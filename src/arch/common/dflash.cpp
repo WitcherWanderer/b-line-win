@@ -1,5 +1,8 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/util/wsl.hpp"
+#include <cstdlib>
+#include <string_view>
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
 
@@ -178,7 +181,9 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
   if (opt.tree_noise == DFlashOptions::TreeNoise::always && cfg_.kind != DFlashConfig::Kind::dspine)
     throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
-  if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
+  const char *vmap_env = std::getenv("XEN_DRAFT_VOCAB_MAP");
+  const bool has_vmap = (vmap_env && vmap_env[0] != '\0');
+  if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && !has_vmap && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
   if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || (cfg_.target_layers_total > 0 && cfg_.target_layers_total != tcfg.layers))
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
@@ -198,7 +203,66 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
-  if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
+  if (has_vmap) {  // frequency-ranked draft vocabulary map (raw int32 sorted unique token IDs)
+    std::FILE *mf = std::fopen(vmap_env, "rb");
+    if (!mf) throw std::runtime_error(std::string("dflash: cannot open XEN_DRAFT_VOCAB_MAP: ") + vmap_env);
+    std::fseek(mf, 0, SEEK_END);
+    const long fsz = std::ftell(mf);
+    std::fseek(mf, 0, SEEK_SET);
+    if (fsz <= 0 || (fsz % 4) != 0) {
+      std::fclose(mf);
+      throw std::runtime_error("dflash: invalid XEN_DRAFT_VOCAB_MAP file size");
+    }
+    const size_t K = static_cast<size_t>(fsz / 4);
+    vocab_map_h_.resize(K);
+    const size_t nr = std::fread(vocab_map_h_.data(), 4, K, mf);
+    std::fclose(mf);
+    if (nr != K) throw std::runtime_error("dflash: short read on XEN_DRAFT_VOCAB_MAP");
+    if (K < static_cast<size_t>(k::kDfTopK) || (K % static_cast<size_t>(16 * C)) != 0 || static_cast<int64_t>(K) > tcfg.vocab)
+      throw std::invalid_argument("dflash: XEN_DRAFT_VOCAB_MAP size must be a multiple of 16*C and <= vocab");
+    for (size_t i = 0; i < K; ++i) {
+      if (vocab_map_h_[i] < 0 || vocab_map_h_[i] >= tcfg.vocab || (i > 0 && vocab_map_h_[i] <= vocab_map_h_[i - 1]))
+        throw std::invalid_argument("dflash: XEN_DRAFT_VOCAB_MAP must contain strictly increasing valid token IDs");
+    }
+    const model::Checkpoint tck = model::Checkpoint::open(target_dir);
+    model::DenseSpec sp;
+    sp.name = opt.head_w4 ? "lm_head.qweight" : "lm_head.weight";
+    sp.key = "lm_head.weight";
+    sp.split = model::DenseSpec::Split::rows;
+    sp.store = opt.head_w4 ? model::DenseSpec::Store::w4 : opt.dense_bytes == 2 ? model::DenseSpec::Store::bf16 : model::DenseSpec::Store::i8;
+    sp.w4_layout = model::DenseSpec::W4Layout::gptq;
+    if (tck.find("lm_head.biases")) {
+      sp.name = "lm_head.weight";
+      sp.store = model::DenseSpec::Store::w4;
+      sp.w4_layout = model::DenseSpec::W4Layout::mlx;
+      sp.w4_group = k::kW4AffGroup;
+    } else if (tck.find("lm_head.weight_packed")) {
+      sp.name = "lm_head.weight_packed";
+      sp.store = model::DenseSpec::Store::w4;
+      sp.w4_layout = model::DenseSpec::W4Layout::ct_zp;
+      sp.w4_group = k::kW4ZpGroup;
+    }
+    // Coalesce sorted token IDs into contiguous [start, end) ranges.
+    int64_t r0 = vocab_map_h_[0], r1 = r0 + 1;
+    for (size_t i = 1; i < K; ++i) {
+      if (vocab_map_h_[i] == r1) {
+        ++r1;
+      } else {
+        sp.row_ranges.push_back({r0, r1});
+        r0 = vocab_map_h_[i];
+        r1 = r0 + 1;
+      }
+    }
+    sp.row_ranges.push_back({r0, r1});
+    sp.comp = model::Component::mtp;
+    sp.layer = 0;
+    if (!tck.find(sp.name)) throw std::runtime_error("dflash: the target has no " + sp.name + " for XEN_DRAFT_VOCAB_MAP");
+    head_store_ = std::make_unique<load::DenseStore>(fab);
+    head_store_->load(tck, {sp}, opt.threads);
+    head_n_ = static_cast<int>(K / static_cast<size_t>(C));
+    std::fprintf(stderr, "dflash: loaded frequency-ranked draft vocab map %s (K=%zu, ranges=%zu, head_n=%d/card)\n",
+                 vmap_env, K, sp.row_ranges.size(), head_n_);
+  } else if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
     if (opt.vocab % (16 * C)) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 64 at four cards (16 rows per card)");
     const int64_t e0 = *std::min_element(tcfg.eos.begin(), tcfg.eos.end()), s0 = e0 / 64 * 64;
@@ -217,6 +281,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       sp.store = model::DenseSpec::Store::w4;
       sp.w4_layout = model::DenseSpec::W4Layout::mlx;
       sp.w4_group = k::kW4AffGroup;
+    } else if (tck.find("lm_head.weight_packed")) {  // ct_zp int4 g32 head (arch muse): top-K + 128 special tokens
+      sp.name = "lm_head.weight_packed";
+      sp.store = model::DenseSpec::Store::w4;
+      sp.w4_layout = model::DenseSpec::W4Layout::ct_zp;
+      sp.w4_group = k::kW4ZpGroup;
     }
     sp.row_ranges = {{0, opt.vocab}, {s0, s0 + 128}};
     sp.comp = model::Component::mtp;
@@ -294,11 +363,15 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       ly.ring.hkv = hkv_;
       cd.layers.push_back(ly);
     }
-    if (sub_k_ > 0) {
+    if (head_n_ > 0) {
       head_w_.push_back(lm_mat(head_store_->at(c, "lm_head.weight")));
       if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("dflash: draft head slice shape");
+      if (c == 0 && !vocab_map_h_.empty()) {
+        vocab_map_d_ = static_cast<int32_t *>(dev(vocab_map_h_.size() * sizeof(int32_t)));
+        q.memcpy(vocab_map_d_, vocab_map_h_.data(), vocab_map_h_.size() * sizeof(int32_t));
+      }
     }
-    const int vpc = sub_k_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n;
+    const int vpc = head_n_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n;
     cd.feat_step = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_save = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_pf = static_cast<bf16 *>(dev(static_cast<size_t>(opt.prefill_rows) * fcols_ * 2));
@@ -376,18 +449,36 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
         if (ti.dtype != model::DType::bf16 || ti.shape.size() != 2 || ti.shape[0] != tcfg.vocab || ti.shape[1] != cfg_.sel_rank)
           throw std::runtime_error(std::string("dflash: ") + nm + " is not bf16 [vocab][selector_rank]");
         void *dst = dev(ti.bytes);
-        void *stage = fab.alloc_host(ti.bytes);
+        const char *lp_env = std::getenv("XEN_LOW_PIN");
+        const bool low_pin = (lp_env && lp_env[0] != '\0') ? (std::string_view(lp_env) != "0") : util::wsl_mode();
+        constexpr size_t kBounceBytes = 32ull << 20;
+        const size_t csz = low_pin ? std::min<size_t>(ti.bytes, kBounceBytes) : ti.bytes;
+        void *stage = fab.alloc_host(csz);
         const int fd = ::open(ck.shards()[ti.shard].path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("dflash: cannot open " + ck.shards()[ti.shard].path);
-        size_t got = 0;
-        while (got < ti.bytes) {
-          const ssize_t r = ::pread(fd, static_cast<char *>(stage) + got, ti.bytes - got, static_cast<off_t>(ti.offset + got));
-          if (r <= 0) break;
-          got += static_cast<size_t>(r);
+        if (fd < 0) {
+          fab.release(stage);
+          throw std::runtime_error("dflash: cannot open " + ck.shards()[ti.shard].path);
+        }
+        size_t off = 0;
+        try {
+          while (off < ti.bytes) {
+            const size_t want = std::min<size_t>(csz, ti.bytes - off);
+            size_t got = 0;
+            while (got < want) {
+              const ssize_t r = ::pread(fd, static_cast<char *>(stage) + got, want - got, static_cast<off_t>(ti.offset + off + got));
+              if (r <= 0) break;
+              got += static_cast<size_t>(r);
+            }
+            if (got != want) throw std::runtime_error(std::string("dflash: short read of ") + nm);
+            q.memcpy(static_cast<char *>(dst) + off, stage, want).wait();
+            off += want;
+          }
+        } catch (...) {
+          ::close(fd);
+          fab.release(stage);
+          throw;
         }
         ::close(fd);
-        if (got != ti.bytes) throw std::runtime_error(std::string("dflash: short read of ") + nm);
-        q.memcpy(dst, stage, ti.bytes).wait();
         fab.release(stage);
         (std::string(nm).find("predecessor") != std::string::npos ? cd.pred_cb : cd.succ_cb) = static_cast<const bf16 *>(dst);
       }
@@ -663,8 +754,11 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   read_bf16(ck, "selected_prefix_bridge.codebook", 0, cb_elems, codebook_);
   // card 0's tables over the candidate indices: v < sub_k -> token v, else v - sub_k + sub_s0 (the draft vocabulary); all
   // of the vocabulary without one
-  const int64_t n = sub_k_ > 0 ? sub_k_ + 128 : cfg_.vocab;
-  auto tok_of = [&](int64_t v) { return sub_k_ > 0 && v >= sub_k_ ? v - sub_k_ + sub_s0_ : v; };
+  const int64_t n = !vocab_map_h_.empty() ? static_cast<int64_t>(vocab_map_h_.size()) : (sub_k_ > 0 ? sub_k_ + 128 : cfg_.vocab);
+  auto tok_of = [&](int64_t v) {
+    if (!vocab_map_h_.empty()) return static_cast<int64_t>(vocab_map_h_[(v >= 0 && v < static_cast<int64_t>(vocab_map_h_.size())) ? static_cast<size_t>(v) : 0]);
+    return sub_k_ > 0 && v >= sub_k_ ? v - sub_k_ + sub_s0_ : v;
+  };
   Card &c0 = cards_[0];
   auto &q = fab_.compute(0);
   auto alloc0 = [&](size_t b) {
@@ -955,13 +1049,15 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     } else {
       k::dense_gemm(q, rb, cd.hout, cd.sel, cd.hp);
       q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
+      const int vmap_n = static_cast<int>(vocab_map_h_.size());
       if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
-                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)));  // DFlash 2's auto 1
+                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n);  // DFlash 2's auto 1
       else
-        k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise);
+        k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise, vocab_map_d_, vmap_n);
     }
-    q.memcpy(host_ + kDraftOff, cd.drafts, static_cast<size_t>(tree > 0 ? ns * k::kDfTreeInts : ns * (block_rows - 1)) * 4);
+    const int tree_ints = tree >= k::kTreeRows ? k::kDfWideTreeInts : k::kDfTreeInts;
+    q.memcpy(host_ + kDraftOff, cd.drafts, static_cast<size_t>(tree > 0 ? ns * tree_ints : ns * (block_rows - 1)) * 4);
     q.memcpy(host_ + kKeysOff, cd.keys, static_cast<size_t>(rb) * k::kDfTopK * 8);  // the drafts' confidences
   }
   mark(9);
@@ -994,8 +1090,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   // sequences. Sampled segments draft the same tree (the engine walks it with the sampler's draws); with
   // DFlashOptions::tree_noise (DSpine) their tree scores also carry those draws. The tree holds at most the step's depth (block_rows - 1 drafts):
   // a best-first tree of that budget, not the preorder prefix of a larger one (several sequences draft shallower blocks).
+  const bool wide_tree_ok = (cfg_.kind != DFlashConfig::Kind::dspine && ns == 1 && block_rows > k::kStepRows8 && opt_.tree_wide >= k::kTreeRows);
   const int tree = drafts_trees_at(std::max(ns, step_seqs)) && block_rows >= 2
-                       ? std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1})
+                       ? (wide_tree_ok ? std::min(opt_.tree_wide, k::kWideTreeRows - 1)
+                                       : std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1}))
                        : 0;
   tree_par_.assign(static_cast<size_t>(ns), {});
   int32_t *ids = host_ + kIdsOff, *rec = host_ + kRecOff, *anc = host_ + kAnchorOff;
@@ -1140,11 +1238,15 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
     for (int s = 0; s < ns; ++s) {
       if (keep_probs_) probs_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)].clear();
-      const int32_t *w = host_ + kDraftOff + s * k::kDfTreeInts;
-      const int n = std::clamp(w[0], 0, k::kTreeRows - 1);
-      int jpar[k::kTreeRows] = {-1}, node[k::kTreeRows] = {}, par[k::kTreeRows] = {};
-      for (int i = 1; i <= n; ++i) jpar[i] = w[k::kTreeRows + i];
-      k::tree_preorder(jpar, n + 1, node, par);
+      const bool wide = tree >= k::kTreeRows;
+      const int tree_kN = wide ? k::kWideTreeRows : k::kTreeRows;
+      const int tree_ints = wide ? k::kDfWideTreeInts : k::kDfTreeInts;
+      const int32_t *w = host_ + kDraftOff + s * tree_ints;
+      const int n = std::clamp(w[0], 0, tree_kN - 1);
+      int jpar[k::kWideTreeRows] = {-1}, node[k::kWideTreeRows] = {}, par[k::kWideTreeRows] = {};
+      for (int i = 1; i <= n; ++i) jpar[i] = w[tree_kN + i];
+      if (wide) k::tree_preorder_n<k::kWideTreeRows>(jpar, n + 1, node, par);
+      else k::tree_preorder(jpar, n + 1, node, par);
       tree_par_[static_cast<size_t>(s)].assign(par, par + n + 1);
       for (int r = 1; r <= n; ++r) out[static_cast<size_t>(s)].push_back(w[node[r]]);
     }
@@ -1260,7 +1362,8 @@ void DFlash::probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<
       const double v = k::df_key_value(kr[b]);
       se += std::exp(v - mx);
       int64_t t = k::df_key_index(kr[b]);
-      if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
+      if (!vocab_map_h_.empty()) t = vocab_map_h_[(t >= 0 && t < static_cast<int64_t>(vocab_map_h_.size())) ? static_cast<size_t>(t) : 0];
+      else if (sub_k_ > 0 && t >= sub_k_) t = t - sub_k_ + sub_s0_;
       if (t == drafts[j]) sel = v;
     }
     out[j] = sel > -1e29 ? std::exp(sel - mx) / se : 0.0;
@@ -1338,10 +1441,14 @@ void DFlash::flush(int slot, int m) {
 }
 
 void DFlash::set_wire_bf16(bool on) {
-  if (on == wire_bf16_) return;
+  if (on == wire_bf16_ && !(on && wire_i8_)) return;
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // no recorded pass in flight
   graphs_.clear();
   wire_bf16_ = on;
+  if (on && wire_i8_) {
+    wire_i8_ = false;
+    for (size_t c = 0; c < cards_.size(); ++c) cards_[c].wire.i8 = false;
+  }
   const size_t C = cards_.size();
   const int H = cfg_.hidden;
   const bool need_stage = on && C == k::kWireCardsMax && !fab_.host_staged();
@@ -1360,6 +1467,18 @@ void DFlash::set_wire_bf16(bool on) {
       }
     }
     if (cd.fl_wire.inbox) cd.fl_wire.bf16 = on;
+  }
+}
+
+void DFlash::set_wire_i8(bool on) {
+  if (cards_.size() != 2 || (on == wire_i8_ && !(on && wire_bf16_))) return;
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // no recorded pass in flight
+  graphs_.clear();
+  wire_i8_ = on;
+  if (on) wire_bf16_ = false;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    cards_[c].wire.i8 = on;
+    if (on) cards_[c].wire.bf16 = false;
   }
 }
 

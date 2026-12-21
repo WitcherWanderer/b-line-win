@@ -4,8 +4,13 @@
 #include <stdexcept>
 #include <string>
 
-#ifndef _WIN32  // the Windows build has the Qwen4 runtime only
+#ifndef _WIN32  // the Windows build has the Qwen4 and Muse runtimes only
+#include "xenithium/arch/ds41/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
+#endif
+#include "xenithium/arch/muse/serve.hpp"
+#ifdef XENITHIUM_NEMOCHONK
+#include "xenithium/arch/nemochonk/serve.hpp"
 #endif
 #include "xenithium/arch/qwen38/serve.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -15,8 +20,15 @@ namespace xenithium::serve {
 const std::vector<BackendEntry> &backend_registry() {
   static const std::vector<BackendEntry> entries = {
       arch::qwen38::serve_entry(),
+#ifdef XENITHIUM_NEMOCHONK
+      arch::nemochonk::serve_entry(),
+#endif
 #ifndef _WIN32
       arch::qwen35::serve_entry(),  // also the llama and flint archs
+#endif
+      arch::muse::serve_entry(),
+#ifndef _WIN32
+      arch::ds41::serve_entry(),    // c360: deepseek41, a skeleton: --plan and the option checks work, open() lists what is missing
 #endif
   };
   return entries;
@@ -39,6 +51,8 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
   for (const auto &e : backend_registry())
     for (const auto a : e.archs)
       if (a == arch_id) {
+        if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
+        if (opt.kv == "int4" && arch_id != "muse") throw OptionError("--kv int4 is currently supported on Muse only");
         check_lora(e, opt, arch_id);
         return e.open(opt, cfg, arch_id);
       }
@@ -49,6 +63,8 @@ std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std:
   for (const auto &e : backend_registry())
     for (const auto a : e.archs)
       if (a == arch_id) {
+        if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
+        if (opt.kv == "int4" && arch_id != "muse") throw OptionError("--kv int4 is currently supported on Muse only");
         if (!e.plan) throw OptionError("--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
         check_lora(e, opt, arch_id);
         return e.plan(opt, cfg, arch_id);

@@ -1,15 +1,16 @@
-# b-line-win: Qwen4-35B-A3B on an Intel Arc Pro B70, native on Windows
+# b-line-win: Qwen4-35B-A3B and Muse-Glimmer 1.5 on an Intel Arc Pro B70, native on Windows
 
-Runs Qwen4-35B-A3B at about **284 tokens per second** on one Arc Pro B70, as a normal Windows program: no WSL, no Docker. It has
-an OpenAI-compatible API and reads images.
+Runs Qwen4-35B-A3B at about **284 tokens per second** and Muse-Glimmer 1.5 30B at about **105 to 125** on one Arc Pro B70, as a
+normal Windows program: no WSL, no Docker. It has an OpenAI-compatible API and reads images.
 
-This is an unofficial Windows port of [B-Line](https://github.com/nxtlvlyt/b-line) 1.0.0 by nxtlvltech, which is built on
+This is an unofficial Windows port of [B-Line](https://github.com/nxtlvlyt/b-line) 1.4.1 by nxtlvltech, which is built on
 [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon. Neither they nor Intel made or endorse it. For Linux, other models or
 more than one card, use the original B-Line.
 
 ## What works
 
 - Qwen4-35B-A3B INT4 with the DFlash 2 drafter, on **one card**
+- Muse-Glimmer 1.5 30B with Meta's official INT4 weights and drafter, on one card: see [below](#muse-glimmer-15-30b)
 - The OpenAI-compatible API: chat, streaming, thinking, tool calls, JSON schema output, prefix cache, 4 requests at once
 - Images as `data:` URLs or `http(s)` links: PNG, JPEG, WebP, GIF (first frame) and BMP. `https` uses Windows' own TLS and
   certificate store; links to loopback and private addresses are refused
@@ -17,7 +18,7 @@ more than one card, use the original B-Line.
 ## What is not in it
 
 - Video input
-- Other models (only the Qwen4 runtime is registered) and more than one card
+- Other models and more than one card
 - The web UI, installer, launcher and agent tools
 
 ## What you need
@@ -87,7 +88,50 @@ Add these to the `serve.ps1` line in `start.bat`:
 
 Everything else is in `win/server-args.txt`.
 
-## Speed
+### Optional: a drafter for agent work
+
+[DBlaze-FT](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) by nxtlvltech replaces the drafter folder and nothing else.
+Measured here on coding-agent conversations with thinking on: 322 tok/s against 296, with identical greedy answers. Plain
+questions run at the same speed.
+
+## Muse-Glimmer 1.5 30B
+
+Four downloads, about 25 GB, then two conversions that need another 14 GB:
+
+```powershell
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir C:\Models\Glimmer-INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir C:\Models\Glimmer-drafter
+hf download nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-W4-g32 --exclude "layer-*" --local-dir C:\Models\Glimmer-base
+hf download nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-Vision-Q8 --local-dir C:\Models\Glimmer-vision
+```
+
+```powershell
+python win/prep-muse.py C:\Models\Glimmer-INT4 C:\Models\Glimmer-base
+python scripts/muse/build_qat_pack.py --src C:\Models\Glimmer-INT4 --dst C:\Models\Glimmer-qat
+```
+
+The second one needs `numpy`. `Glimmer-INT4` is not needed after that. Start the server with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File win\serve-muse.ps1 -Base C:\Models\Glimmer-base -Qat C:\Models\Glimmer-qat\qat -Drafter C:\Models\Glimmer-drafter -Vision C:\Models\Glimmer-vision
+```
+
+The model name is `Muse-Glimmer-1.5-30B-BLine-B70`. Defaults: two requests at once with 128K context each (`-Slots`, `-Context`),
+about 21 GB of card memory with images on. Leave out `-Vision` for text only.
+
+Measured on 20 December 2026 against llama.cpp b13526 (Vulkan, Meta's INT4 GGUF and drafter, 7 drafted tokens) on the same card.
+450-token answers, low reasoning effort, one run each:
+
+| Prompt | llama.cpp, greedy | Here, greedy | llama.cpp, temperature 1 | Here, temperature 1 |
+|---|---|---|---|---|
+| Code | 73 tok/s | 192 tok/s | 59 tok/s | 139 tok/s |
+| Chat | 47 tok/s | 111 tok/s | 42 tok/s | 90 tok/s |
+| Maths | 73 tok/s | 183 tok/s | 83 tok/s | 171 tok/s |
+| Story | 39 tok/s | 78 tok/s | 36 tok/s | 74 tok/s |
+
+It read a 35K prompt at 2,310 tok/s and an 81K prompt at 1,915 tok/s. Longer prompts and sessions lasting hours were not tested.
+
+## Speed (Qwen4)
 
 Measured on 20 December 2026. Same arguments, 512-token answers, thinking off, 18 runs each:
 

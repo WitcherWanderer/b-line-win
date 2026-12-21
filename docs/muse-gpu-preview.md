@@ -1,0 +1,105 @@
+# Muse-Glimmer-1.5-30B on Intel Arc Pro B70 — B-Line `v1.4.1` Guide
+
+Meta's **Muse-Glimmer-1.5-30B** (`muse` arch, dense 27.85B text + 50-layer ViT Vision) running on **1×, 2×, or 4× Intel Arc Pro B70 (32 GB)** GPUs in B-Line `v1.4.1`, with full OpenAI-compatible serving, native recipient/tool-call parsing, speculative drafting, multimodal Vision, and up to `8× 1M` concurrent context.
+
+For the CPU-only reference forward, see [muse-glimmer.md](muse-glimmer.md). For benchmark rules and verification gates, see [RELEASE-CONDITIONS.md](RELEASE-CONDITIONS.md).
+
+---
+
+## Features Live in `v1.4.1`
+
+- **Official INT4 QAT `g256` Fast Path (`scripts/muse/build_qat_pack.py`):** Byte-exact lossless repack of Meta's official [`Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) into B-Line's XMX `qat/` overlay (`XEN_MUSE_QAT_FULL=1`, `XEN_MUSE_QAT_HEAD=1`, `--draft-vocab 0` full `202,048` vocab). Also supports BF16-derived packs (`Mix-B22`, `Mix-A18`, `W4-g32`, `IQ4-XS`).
+- **Multi-Card Scaling (`--tp 1`, `--tp 2`, `--tp 4`):** Fused INT8-g32 PCIe peer mailbox (`XEN_MUSE_WIRE_I8=1`, `-47%` TP2 / `-65%` TP4 PCIe traffic), pair-replicated KV (`kv_heads=2`), and 256-aligned unequal MLP splits (`{5120, 5120, 4864, 4864}`) on `TP4`.
+- **Multi-Slot Serving (`--slots 1..8`) & Rotated 4-Bit KV (`--kv int4`):** Walsh-Hadamard rotated group-64 4-bit KV cuts KV VRAM by **`-45.5%`**: `128K` = **`526 MB`** (`int4`) vs **`965 MB`** (`int8`); `1M` = **`3.69 GiB`** (`int4`) vs **`6.76 GiB`** (`int8`), fitting **`8× 1M` live** on 2× B70 (`48.42 GiB`).
+- **57× Sliding-Ring Prefix Cache + Multi-Slot `snap_fork` (`--prefix-cache`):** Caches global KV pages, 39 sliding-window rings, and DFlash-2 rings in host RAM (`0.000 GiB` VRAM), cutting 14.4K TTFT from `4.62 s → 0.081 s` (`9/9` bit-exact `ndiff=0`).
+- **Host-RAM & NVMe Tier-2 KV Swap (`--kv-spill-dir ram` or `/path`):** Restores 128K `int4` sessions from RAM in **`111 ms`** (`TP2`, `39×` vs cold prefill) / **`164 ms`** (`TP4` deduped, `70×`), `205 ms` (`int8` RAM), or `543 ms` (NVMe CRC32), `ndiff=0`.
+- **Multimodal Vision (`--vision 1` GPU / `--vision-cpu 1` CPU Offload):** Compact `1.91 GiB` `Q8-g128` Vision pack ([`Vision-Q8`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-Vision-Q8)) runs on **Card 0 only** (`63–85 ms` warm encode, `+1.99 GiB` Card 0 / `+0.000 GiB` Cards 1–3, `0.9869` cos) or **zero-VRAM CPU offload** (`+0.000 GiB` GPU VRAM, `0.9972` cos), `22/22` visual Q&A across `TP1`/`TP2`/`TP4`, `0.0%` text decode regression.
+- **Native Chat & Tool-Call Parser (`src/text/chat/parser_muse.cpp` + PR `#71`):** Splits `to=self` reasoning, `to=user`/`commentary` content, and `<atem:function_calls>` typed tool calls cleanly (`200/200` `chat-muse` unit tests + `24/24` concurrent tool calls verified).
+- **Speculative Drafting (`DBlaze-P8` / `P7` / Meta Stock + Wide Trees + `--copy-lookup 1`):** Full-weight 2.77B unfrozen [`DBlaze-P8`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8) (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`), `--drafter-tree-wide 15..23`, and optional lossless context copy lookup (`--copy-lookup 1`, `0.00 GiB` VRAM).
+
+---
+
+## Requirements & Build
+
+- Linux (Ubuntu 26.04 or container), Linux 7.0+ `xe` driver, Intel NEO `26.44.40734.8`, Intel oneAPI `2026.2` (`icpx`, AOT `bmg`).
+- Companion Hugging Face Collection (packs, QAT overlay, Vision pack, and DBlaze drafters with `SHA256SUMS`):
+  👉 **[Muse-Glimmer-1.5-30B for Intel Arc Pro B70 (B-Line)](https://huggingface.co/collections/nxtlvltech/muse-glimmer-15-30b-for-intel-arc-pro-b70-b-line-6b280d38faec90e5a11d77ab)**
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BUILD_TESTS=ON
+cmake --build build --target xenithium-server xenithium-muse-engine xenithium-test-chat-muse -j8
+./build/xenithium-test-chat-muse   # 200 passed, 0 failed
+```
+
+To build the QAT `g256` overlay yourself from Meta's official INT4 checkpoint:
+```bash
+python3 scripts/muse/build_qat_pack.py \
+  --src /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --out /path/to/muse-text-qat
+```
+
+---
+
+## Launch Examples
+
+### 1× Arc Pro B70 (`--drafter-tree-wide 23`, 128K `int4` KV, DBlaze-P8)
+```bash
+export ONEAPI_DEVICE_SELECTOR=level_zero:0
+export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
+export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
+export XEN_DFLASH_TREE_TEMP=1.4
+
+./build/xenithium-server \
+  --model /path/to/muse-text-w4g32 \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter-int4 1 --draft-vocab 0 \
+  --drafter-wide 15 --drafter-tree-wide 23 \
+  --tp 1 --kv int4 --slots 4 --context 131072 \
+  --prefix-cache-gib 4 --kv-spill-dir ram \
+  --port 8000 --served-model-name muse
+```
+
+### 2× or 4× Arc Pro B70 (`TP2` / `TP4` Peer, Fused INT8 Mailbox, `tw15`)
+```bash
+export ONEAPI_DEVICE_SELECTOR=level_zero:0,1   # or 0,1,2,3 for --tp 4
+export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
+export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
+export XEN_MUSE_WIRE_I8=1
+
+./build/xenithium-server \
+  --model /path/to/muse-text-w4g32 \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter-int4 1 --draft-vocab 0 \
+  --drafter-wide 15 --drafter-tree-wide 15 \
+  --tp 2 --kv int4 --slots 8 --context 131072 \
+  --prefix-cache-gib 8 --kv-spill-dir ram \
+  --port 8000 --served-model-name muse
+```
+
+- **Add Vision:** Append `--vision 1 --vision-model /path/to/muse_vision_q8g128.safetensors` (GPU Card 0, `+1.99 GiB`; ensure `/usr/lib/x86_64-linux-gnu` precedes oneAPI in `LD_LIBRARY_PATH` and `OCL_ICD_VENDORS=/etc/OpenCL/vendors`), OR `--vision-cpu 1 --vision-model ...` (`+0.000 GiB` GPU VRAM).
+- **Add Copy Lookup (for code editing / doc quoting):** Append `--copy-lookup 1` (`0.00 GiB` VRAM; kept `0` on standard benchmarks).
+- **Non-P2P Chipset PCIe Slot Tip (from `#57`):** On motherboards where Card 1 sits on a chipset slot (`XEN_P2P_MODE=host`), two independent `1× B70` servers outperform host-mode `TP2`, and `--drafter-tree-wide 15` beats `23` in host mode.
+
+---
+
+## Verified Benchmarks (`v1.4.1`, `FAULT_DELTA = 0`)
+
+Per [RELEASE-CONDITIONS.md](RELEASE-CONDITIONS.md): official Meta INT4 QAT `g256` repack, full `202,048` vocab (`--draft-vocab 0`), `Copy Lookup OFF`, 20 held-out GSM8K prompts (`max_tokens=600`).
+
+| Setup | Drafter | Model-Card `temp=1.0` (Pooled / Med) | Greedy `temp=0.0` (Pooled / Med) |
+|---|---|---:|---:|
+| **1× B70 (`tw15`)** | Meta Stock | 154.5 / 158.6 tok/s | 182.0 / 177.4 tok/s |
+| **1× B70 (`tw23`, `T=1.4`)** | **DBlaze-P8 Full** | **165.4 / 164.7 tok/s** | **196.8 / 198.8 tok/s** |
+| **2× B70 TP2 (`tw15`)** | Meta Stock | 230.1 / 228.4 tok/s | 278.0 / 271.2 tok/s |
+| **2× B70 TP2 (`tw15`)** | **DBlaze-P7** | **243.7 / 244.3 tok/s** | 292.4 / 295.7 tok/s |
+| **2× B70 TP2 (`tw15`)** | **DBlaze-P8 Full** | 239.2 / 241.9 tok/s | **295.4 / 302.6 tok/s** *(+11.6% med)* |
+| **4× B70 TP4 (`tw15`)** | **DBlaze-P7** | **308.0 / 317.9 tok/s** *(decode)* | **392.0 / 399.4 tok/s** *(decode)* |
+
+- **Direct CLI Greedy (`max-new 256`, labeled separately):** `2× B70` DBlaze-P8 `364.9` pooled / `392.4` med (`524.3` max); `4× B70` DBlaze-P7 `455.1` pooled / `471.9` med (`682.8` max).
+- **Independent Replication (`#57` / `#71`, `@deriknel` on 1× B70):** `177 tok/s` greedy / `158 tok/s` sampled (`DBlaze-P8`), `2,265 tok/s` 45K prefill, `0.6 s` 45K prefix-cache repeat, `24/24` concurrent tool calls, Vision PASS.
+
+---
+
+## Credits & Licence
+
+Muse-Glimmer-1.5-30B © Meta Superintelligence Labs (Apache-2.0). B-Line is an extensively modified fork of Niluthon's Xenithium (Apache-2.0). Thanks to `@deriknel` for PRs `#61`, `#62`, `#65`, `#68`, `#71` and independent verification. No weights are distributed in this repository.

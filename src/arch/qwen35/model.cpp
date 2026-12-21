@@ -565,7 +565,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     dop.conf_cut = opt.dflash_conf_cut;
     dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
     dop.tree_seqs = opt.dflash_tree_seqs, dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
-    dop.wide = rows_max_ >= k::kGdnWideRows ? 1 : 0, dop.tree_wide = opt.dflash_tree_wide;
+    dop.wide = rows_max_ >= k::kGdnWideRows ? 1 : 0, dop.tree_wide = std::min(opt.dflash_tree_wide, k::kTreeRows - 1);
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < static_cast<int>(fab.size()); ++c) tg.embed.push_back(head_->embed_table(c)), tg.lm.push_back(head_->lm_weights(c));

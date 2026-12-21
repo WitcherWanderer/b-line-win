@@ -148,29 +148,32 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
   spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
   if (spill_on_) {
-    std::fprintf(stderr, "engine: Tier-2 KV spill on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
-                 cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
+    const char *tier = m_.spill_ephemeral() ? "RAM" : "NVMe";
+    std::fprintf(stderr, "engine: Tier-2 KV spill on (%s): %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
+                 tier, cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
-    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
-    idx_flush_.start(idx_path);
-    const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
-    if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
-      std::fprintf(stderr,
-                   "engine: Tier-2 KV spill index %s belongs to another model or configuration; dropping index and sweeping old records\n",
-                   idx_path.c_str());
-      ::unlink(idx_path.c_str());
-      m_.spill_clear();
-      stats_.spill_bytes = m_.spill_disk_bytes();
-    } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
-      spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
-        return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
-      });
-      spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
-      for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
-      if (spill_idx_.size() > 0) {
-        std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+    if (!m_.spill_ephemeral()) {
+      const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+      idx_flush_.start(idx_path);
+      const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
+      if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
+        std::fprintf(stderr,
+                     "engine: Tier-2 KV spill index %s belongs to another model or configuration; dropping index and sweeping old records\n",
                      idx_path.c_str());
+        ::unlink(idx_path.c_str());
+        m_.spill_clear();
         stats_.spill_bytes = m_.spill_disk_bytes();
+      } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
+        spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+          return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+        });
+        spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+        for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
+        if (spill_idx_.size() > 0) {
+          std::fprintf(stderr, "engine: Tier-2 KV spill restored %zu persistent sequence(s) from %s\n", spill_idx_.size(),
+                       idx_path.c_str());
+          stats_.spill_bytes = m_.spill_disk_bytes();
+        }
       }
     }
   }
@@ -181,7 +184,7 @@ BatchEngine::~BatchEngine() {
   stop();
   // Flush parked slots to Tier-2 NVMe before freeing their snapshots so active sessions survive restarts.
   // Runs before Model's destructor closes the spill writer, bounded by a 20 s cap so service shutdown stays within SIGKILL timeouts.
-  if (spill_on_) {
+  if (spill_on_ && !m_.spill_ephemeral()) {
     constexpr double kFlushLimitS = 20.0;
     const auto t0 = clock::now();
     int flushed = 0;
@@ -238,6 +241,7 @@ void BatchEngine::stop() {
     stop_ = true;
   }
   cv_.notify_all();
+  drop_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
 }
 
@@ -251,6 +255,16 @@ void BatchEngine::submit(uint64_t id, std::vector<int32_t> prompt, const Samplin
     submits_.push_back({id, std::move(prompt), params, clock::now()});
   }
   cv_.notify_one();
+}
+
+void BatchEngine::drop_slot_cache(int slot) {
+  if (!pc_on_ || slot < 0 || slot >= static_cast<int>(pc_.size())) return;
+  std::unique_lock<std::mutex> lk(mu_);
+  if (stop_ || !thread_.joinable()) return;
+  drops_.push_back(slot);
+  const uint64_t my = ++drop_req_;
+  cv_.notify_all();
+  drop_cv_.wait(lk, [&] { return stop_ || drop_done_ >= my; });
 }
 
 void BatchEngine::cancel(uint64_t id) {
@@ -399,7 +413,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
   ev.tokens[ev.n++] = tok;
   r.think_forced_tail = forced;
-  if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
+  if (cfg_.lookup > 0 || cfg_.copy_lookup) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
   if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
@@ -532,13 +546,17 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
-    sr = 1 + (N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N));  // a held wide block
+    const bool copy_long = cfg_.copy_lookup && N == 1 && active_[dec[0]]->lk_used && m_.lookup_seg_rows_max() > 1;
+    int max_d = N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N);  // a held wide block
+    if (copy_long) max_d = std::max(max_d, m_.lookup_seg_rows_max() - 1);
+    sr = 1 + max_d;
     for (size_t i : dec) {
       const Req &r = *active_[i];
       sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
       sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
     }
-    sr = std::max(1, std::min(sr, m_.step_rows_at(N) / N));
+    const int step_cap = copy_long ? std::max(m_.step_rows_at(N), m_.lookup_seg_rows_max()) : m_.step_rows_at(N);
+    sr = std::max(1, std::min(sr, step_cap / N));
     std::fill(rr.begin(), rr.end(), sr);
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
@@ -905,7 +923,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) continue;  // the lookup's drafts: the drafter's acceptance is not observed
     depth_observe(r, rk - 1, std::min(accepted, rk - 1));
     if (cfg_.conf_rows) conf_observe(r, rk - 1, std::min(accepted, rk - 1));
-    if (cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
+    if (!cfg_.copy_lookup && cfg_.lookup > 0) r.df_yield += (static_cast<float>(std::min(accepted, rk - 1) + 1) - r.df_yield) * kLkAlpha;
   }
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
@@ -935,25 +953,101 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // lookup drafting (BatchConfig::lookup): this step's proposals scored, the next ones made; the lookup drafts the next
   // step when it leads for every going request (one drafter per step: a verify's segments have the same rows; with
   // unequal segments at the largest picked depth, for all)
-  int lk_depth = depth;
-  for (int d : req_depth) lk_depth = std::max(lk_depth, d);
+  int lk_depth = std::min(depth, kDepthMax);
+  for (int d : req_depth) lk_depth = std::max(lk_depth, std::min(d, kDepthMax));
   // Deep lookup (XEN_LOOKUP_DEEP=1; B-Line: default OFF, upstream's is on): a copying request's lookup proposes as many tokens as
   // one sequence's segment can carry (up to kDepthMax and the model's segment rows), not only the drafter's depth for this many
   // sequences: a copy is right far more often than a draft, so at 2-4 streams it can fill segments the drafter's depth table
   // keeps short. The proposals are still scored against the tokens that came (lk_yield) and the step's layout still fits the rows.
   static const bool lk_deep = [] { const char *e = std::getenv("XEN_LOOKUP_DEEP"); return e && e[0] == '1'; }();
-  if (lk_deep && cfg_.lookup > 0 && going > 0)
-    lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
-  bool lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
+  bool lk_step = false;
   std::vector<std::vector<int32_t>> lk_props(static_cast<size_t>(N));
-  if (cfg_.lookup > 0)
+  std::vector<int32_t> cp_srcs(static_cast<size_t>(N), -1);
+  if (cfg_.copy_lookup) {
+    static const int cp_min_cold = [] {
+      const char *e = std::getenv("XEN_MUSE_COPY_MIN_MATCH");
+      if (!e || !*e) return 8;
+      return std::clamp(std::atoi(e), 4, 16);
+    }();
+    for (int k = 0; k < N; ++k) {
+      Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (fin[static_cast<size_t>(k)] != Finish::none || cut[static_cast<size_t>(k)]) continue;
+      const int rk = rv[static_cast<size_t>(k)];
+      if (r.lk_used && rk >= 2) {
+        const int acc_got = std::min(confirmed(k), rk - 1);
+        r.cp_last_acc = acc_got;
+        if (acc_got >= 5) {
+          r.cp_streak = std::min(r.cp_streak + 1, 16);
+          r.cp_cool = 0;
+          // acc[k].n is the exact count of newly emitted tokens pushed to r.lk_hist this step (each emit() increments keep)
+          const int64_t nxt_src = static_cast<int64_t>(r.cp_src) + acc[static_cast<size_t>(k)].n;
+          if (r.cp_src >= 4 && nxt_src < static_cast<int64_t>(r.lk_hist.size())) r.cp_src = static_cast<int32_t>(nxt_src);
+          else r.cp_src = -1;
+        } else {
+          r.cp_streak = 0;
+          r.cp_src = -1;
+          r.cp_cool = 2;
+        }
+      } else {
+        if (r.cp_cool > 0) --r.cp_cool;
+        r.cp_streak = 0;
+        r.cp_src = -1;
+      }
+    }
+    lk_step = (going > 0);
     for (int k = 0; k < N; ++k) {
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       if (fin[static_cast<size_t>(k)] != Finish::none) continue;
-      lk_score(r);
-      if (lk_depth > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
-      lk_step = lk_step && !lk_props[static_cast<size_t>(k)].empty() && r.lk_yield > r.df_yield;
+      if (think_pending(r) || r.think_forced_tail) {
+        lk_step = false;
+        continue;
+      }
+      int target_k = 0;
+      if (going == 1) {
+        const int lmax = m_.lookup_seg_rows_max();
+        const int model_cap = lmax > 1 ? lmax - 1 : std::max({lk_depth, m_.seg_rows_max() - 1});
+        // Smooth 4-tier ramp: cold hit stays on recorded 16-row SYCL graph (zero GSM8K/chat penalty),
+        // then ramps 15 -> 31 -> 63 -> model_cap (95) only as sustained copy acceptance proves the span length.
+        if (r.cp_streak >= 3 && r.cp_last_acc >= 54) target_k = model_cap;
+        else if (r.cp_streak >= 2 && r.cp_last_acc >= 26) target_k = std::min(model_cap, 63);
+        else if (r.cp_streak >= 1 && r.cp_last_acc >= 12) target_k = std::min(model_cap, 31);
+        else target_k = std::min(model_cap, 15);
+      } else {
+        target_k = std::max(0, std::min({lk_depth, m_.step_rows_at(going) / going - 1, m_.seg_rows_max() - 1}));
+      }
+      const int64_t rem_cap = std::max<int64_t>(0, m_.capacity() - r.pos - 1);
+      const int64_t rem_tok = r.params.max_tokens > 0
+                                  ? std::max<int64_t>(0, static_cast<int64_t>(r.params.max_tokens) - r.generated - 1)
+                                  : rem_cap;
+      const int64_t rem = std::min(rem_cap, rem_tok);
+      target_k = static_cast<int>(std::min<int64_t>(target_k, rem));
+      if (target_k < 1) {
+        lk_step = false;
+        continue;
+      }
+      int ml = 0;
+      int32_t src_pos = -1;
+      lk_props[static_cast<size_t>(k)] = cp_propose(r, target_k, ml, src_pos);
+      const int min_span = static_cast<int>(std::min<int64_t>(6, rem));
+      const int need_ml = r.cp_streak > 0 ? 4 : (r.cp_cool > 0 ? 10 : cp_min_cold);
+      const bool ok = !lk_props[static_cast<size_t>(k)].empty() &&
+                      static_cast<int>(lk_props[static_cast<size_t>(k)].size()) >= min_span && ml >= need_ml;
+      if (ok) cp_srcs[static_cast<size_t>(k)] = src_pos;
+      lk_step = lk_step && ok;
     }
+  } else {
+    if (lk_deep && cfg_.lookup > 0 && going > 0)
+      lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
+    lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
+    if (cfg_.lookup > 0)
+      for (int k = 0; k < N; ++k) {
+        Req &r = *active_[dec[static_cast<size_t>(k)]];
+        if (fin[static_cast<size_t>(k)] != Finish::none) continue;
+        lk_score(r);
+        if (lk_depth > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
+        lk_step = lk_step && !lk_props[static_cast<size_t>(k)].empty() && r.lk_yield > r.df_yield;
+      }
+  }
   size_t gi = 0;  // the going requests in order (req_depth)
   for (int k = 0; k < N; ++k) {
     auto &a = acc[static_cast<size_t>(k)];
@@ -1003,12 +1097,19 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
     r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
-    if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
-    else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
+    if (r.lk_used) {
+      r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
+      if (cfg_.copy_lookup) r.cp_src = cp_srcs[static_cast<size_t>(k)];
+    } else {
+      r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
+      if (cfg_.copy_lookup) r.cp_src = -1;
+    }
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
     if (think_pending(r)) {  // the close is queued: nothing drafts until it is out (think_cut already dropped them)
       r.drafts.clear();
       r.tree.clear();
+      r.lk_used = false;
+      r.cp_src = -1;
     }
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
@@ -1168,8 +1269,98 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
   if (j < n || !std::equal(r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j - n), r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j),
                            r.lk_hist.begin() + static_cast<std::ptrdiff_t>(L - n)))
     return prop;  // a hash collision
-  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) prop.push_back(r.lk_hist[q]);
+  const int64_t V = m_.vocab();
+  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) {
+    if (r.lk_hist[q] < 0 || r.lk_hist[q] >= V) break;
+    prop.push_back(r.lk_hist[q]);
+  }
   if (r.lk_pend.size() < 64) r.lk_pend.emplace_back(L, prop);
+  return prop;
+}
+
+namespace {
+uint64_t cp_hash4(const int32_t *t) {
+  uint64_t h = 0x9e3779b97f4a7c15ull;
+  for (int i = 0; i < 4; ++i) h = (h ^ static_cast<uint32_t>(t[i])) * 0x100000001b3ull + (h >> 29);
+  h ^= h >> 33;
+  return h;
+}
+}  // namespace
+
+void BatchEngine::cp_index(Req &r) {
+  const size_t L = r.lk_hist.size();
+  if (L <= 4) return;
+  if (r.cp_tab.empty()) {
+    size_t sz = 4096;
+    while (sz < 65536 && sz < L * 2) sz <<= 1;
+    r.cp_tab.assign(sz, Req::CopySlot{});
+    r.cp_indexed = 4;
+  }
+  const size_t mask = r.cp_tab.size() - 1;
+  const int32_t *h = r.lk_hist.data();
+  for (; r.cp_indexed < L; ++r.cp_indexed) {
+    const uint64_t hv = cp_hash4(h + r.cp_indexed - 4);
+    const uint32_t tag = static_cast<uint32_t>(hv >> 32) | 1u;
+    auto &b = r.cp_tab[static_cast<size_t>(hv) & mask];
+    if (b.tag != tag) {
+      b.tag = tag;
+      b.pos[0] = static_cast<int32_t>(r.cp_indexed);
+      b.n = 1;
+      b.next = 1;
+    } else {
+      b.pos[b.next & 3u] = static_cast<int32_t>(r.cp_indexed);
+      b.next = static_cast<uint8_t>((b.next + 1u) & 3u);
+      if (b.n < 4) ++b.n;
+    }
+  }
+}
+
+std::vector<int32_t> BatchEngine::cp_propose(Req &r, int max_k, int &match_len, int32_t &src_pos) {
+  match_len = 0;
+  src_pos = -1;
+  std::vector<int32_t> prop;
+  const size_t L = r.lk_hist.size();
+  if (L <= 4 || max_k <= 0) return prop;
+  cp_index(r);
+  if (r.cp_tab.empty()) return prop;
+  const int32_t *h = r.lk_hist.data();
+  const size_t mask = r.cp_tab.size() - 1;
+  const uint64_t hv = cp_hash4(h + L - 4);
+  const uint32_t tag = static_cast<uint32_t>(hv >> 32) | 1u;
+  int32_t cands[5];
+  int nc = 0;
+  if (r.cp_src >= 4 && static_cast<size_t>(r.cp_src) < L) cands[nc++] = r.cp_src;
+  const auto &b = r.cp_tab[static_cast<size_t>(hv) & mask];
+  if (b.tag == tag) {
+    for (uint8_t i = 0; i < b.n; ++i) cands[nc++] = b.pos[i];
+  }
+  int32_t best_j = -1;
+  int best_ml = 0;
+  bool best_cur = false;
+  for (int ci = 0; ci < nc; ++ci) {
+    const int32_t j = cands[ci];
+    if (j < 4 || static_cast<size_t>(j) >= L) continue;
+    if (h[j - 1] != h[L - 1] || h[j - 2] != h[L - 2] || h[j - 3] != h[L - 3] || h[j - 4] != h[L - 4]) continue;
+    int ml = 4;
+    const int ml_cap = static_cast<int>(std::min<size_t>(32, std::min<size_t>(static_cast<size_t>(j), L)));
+    while (ml < ml_cap && h[j - 1 - ml] == h[L - 1 - ml]) ++ml;
+    const bool is_cur = (r.cp_src >= 4 && j == r.cp_src);
+    if (ml > best_ml || (ml == best_ml && is_cur && !best_cur) || (ml == best_ml && is_cur == best_cur && j > best_j)) {
+      best_j = j;
+      best_ml = ml;
+      best_cur = is_cur;
+    }
+  }
+  if (best_j < 0) return prop;
+  match_len = best_ml;
+  src_pos = best_j;
+  const size_t lim = std::min(L, static_cast<size_t>(best_j) + static_cast<size_t>(max_k));
+  prop.reserve(lim - static_cast<size_t>(best_j));
+  const int64_t V = m_.vocab();
+  for (size_t q = static_cast<size_t>(best_j); q < lim; ++q) {
+    if (h[q] < 0 || h[q] >= V) break;
+    prop.push_back(h[q]);
+  }
   return prop;
 }
 
@@ -1180,7 +1371,7 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
 // drafts depth_max.
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
-  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax) return depth_max;
+  if (!cfg_.adaptive_depth || depth_max <= 0 || depth_max > kDepthMax || N > kSeqMax) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
   if (cur < 0 || cur > depth_max) cur = depth_max;
@@ -1527,6 +1718,8 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  stats_.kv_fill_tokens = pool > 0 ? -1 : m_.kv_fill_tokens();
+  stats_.kv_slot_tokens = static_cast<int64_t>(m_.slots()) * m_.capacity();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -1683,11 +1876,13 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
 
 namespace {
 // the length of the common prefix of a and the concatenation b1 ++ b2
-int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2) {
+int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t vocab) {
   const size_t n = std::min(a.size(), n1 + b2.size());
   size_t i = 0;
-  for (; i < n; ++i)
-    if (a[i] != (i < n1 ? b1[i] : b2[i - n1])) break;
+  for (; i < n; ++i) {
+    const int32_t t = a[i];
+    if (t >= vocab || t != (i < n1 ? b1[i] : b2[i - n1])) break;
+  }
   return static_cast<int64_t>(i);
 }
 }  // namespace
@@ -1820,13 +2015,13 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  if (save_idx) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
+  if (save_idx && !m_.spill_ephemeral()) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
     if (sp_log || ms > 1000.0)
-      std::fprintf(stderr, "engine: Tier-2 save of slot %d (%lld tokens) held the scheduler %.0f ms (%zu requests running)\n", slot,
-                   static_cast<long long>(pos), ms, active_.size());
+      std::fprintf(stderr, "engine: Tier-2 %s save of slot %d (%lld tokens) held the scheduler %.1f ms (%zu requests running)\n",
+                   m_.spill_ephemeral() ? "RAM" : "NVMe", slot, static_cast<long long>(pos), ms, active_.size());
   }
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.spill_saves++;
@@ -1903,7 +2098,8 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
   static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
   const double ms = dsec(clock::now() - t_in).count() * 1e3;
   if (sp_log || ms > 1000.0)
-    std::fprintf(stderr, "spill: %lld prompt tokens from NVMe onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
+    std::fprintf(stderr, "spill: %lld prompt tokens from %s onto slot %d (the scheduler held %.1f ms)\n",
+                 static_cast<long long>(r), m_.spill_ephemeral() ? "RAM" : "NVMe", dst, ms);
   return true;
 }
 
@@ -2132,7 +2328,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
-    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
+    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
     // the cold run's last call does not start at R
     auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
@@ -2146,6 +2342,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     if (!b && c.live >= 0 && live_usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};
     for (size_t k = c.snaps.size(); k-- > 0;)
       if (usable(c.snaps[k].pos)) {
+        if (!m_.snap_continue_ok(c.snaps[k].id, TN)) continue;  // c829: its prompt's row skipping leaves rings this prompt would read empty
         if (better(c.snaps[k].pos, b ? 0 : 1)) best = {s, c.snaps[k].pos, static_cast<int>(k), b ? 0 : 1};
         break;
       }
@@ -2183,8 +2380,9 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
     Req &b = *up;
     const int64_t TB = static_cast<int64_t>(b.prompt.size()), pb = static_cast<int64_t>(b.prefilled);
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
+    if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
-    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out);
+    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, m_.vocab());
     const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
@@ -2219,7 +2417,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       const SlotCache &c = pc_[static_cast<size_t>(s)];
       const Req *b = busy(s);
       if (b ? c.snaps.empty() : c.hist.empty()) continue;
-      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
+      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
       line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
               std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
       for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";
@@ -2305,6 +2503,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
   SlotCache &dc = pc_[static_cast<size_t>(dst)];
   if (in_place) {
+    // Non-pooled models overwrite dst's global pages from best.R onward: spill its deeper prefix first if worth saving.
+    if (spill_on_ && !kv_shared_ && !dc.snaps.empty() &&
+        dc.snaps.back().pos - best.R >= std::max<int64_t>(1, cfg_.kv_spill_min_tokens))
+      pc_tier2_write(dst, dc.hist);
     if (kv_shared_) m_.kv_trim(dst, best.R);
     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
   } else {
@@ -2367,6 +2569,7 @@ void BatchEngine::loop() {
   }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::vector<int> drops;
   log_at_ = clock::now();
   while (true) {
     {
@@ -2382,11 +2585,11 @@ void BatchEngine::loop() {
           do {
             n = m_.idle_work(kIdleBudget);
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || !drops_.empty()) break;
           } while (n > 0);
           const double w = lend_park_wait_s();
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !drops_.empty(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2398,6 +2601,18 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+      drops.swap(drops_);
+    }
+    if (!drops.empty()) {  // c809: another engine overwrites these slots' sequences: their parked state and snapshots go (a busy slot is not touched: the caller only asks while nothing runs)
+      for (int s : drops)
+        if (!busy(s)) pc_evict(s);
+      pc_stats();
+      drops.clear();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        drop_done_ = drop_req_;
+      }
+      drop_cv_.notify_all();
     }
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
@@ -2610,12 +2825,18 @@ void BatchEngine::loop() {
       r->cached = static_cast<size_t>(start);
       r->pos = start;
       r->prompt_len = r->prompt.size();
-      if (cfg_.lookup > 0) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
+      if (cfg_.lookup > 0 || cfg_.copy_lookup) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
         r->lk_hist = r->prompt;
         r->lk_idx.clear();
         r->lk_indexed = 0;
         r->lk_pend.clear();
         r->lk_used = false;
+        r->cp_tab.clear();
+        r->cp_indexed = 0;
+        r->cp_src = -1;
+        r->cp_streak = 0;
+        r->cp_last_acc = 0;
+        r->cp_cool = 0;
       }
       r->t_submit = s.t_submit;
       r->t_admit = now;
@@ -3297,7 +3518,7 @@ void BatchEngine::loop() {
         stats_.running = static_cast<uint32_t>(active_.size());
       }
     }
-    if (kv_shared_) kv_stats();
+    if (kv_shared_ || m_.kv_fill_tokens() >= 0) kv_stats();
     if (pc_on_) pc_stats();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);

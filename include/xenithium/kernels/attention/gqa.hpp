@@ -450,6 +450,15 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group);
 sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word,
                                const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan);
+// Arch muse: 16 q heads per kv head at head_dim 128, no output gate (the caller applies sigmoid(gate_proj) with the
+// merge's rounding after), bf16 or int8 KV; q / k already normed + roped; rows m consecutive positions from pos_word[0]
+// (single-segment) or m / seg_m segments of seg_m rows each described by seg_rec[seg][kSegRec] (kSegPos, kSegSlot,
+// optional kSegTree) over c.pages[slot * c.slot_pages]; windowed layers (window > 0 with the ring's pages) or full NoPE.
+// The XMX fa body (attn_fa, G 16, QB 16), tail split.
+sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
+                             gqa_bf16 *attn, bool windowed, const int32_t *tree_rec = nullptr,
+                             const int32_t *seg_rec = nullptr, int seg_m = 0,
+                             const uint32_t *tree_ancm = nullptr, const int32_t *tree_depths = nullptr);
 // gqa_attn_sdpa (gqa_sdpa.cpp, oneDNN Graph): the prefill attention on oneDNN's fused GQA kernel
 // (`sdpa,ocl:micro`), one kv head per call: gather the head's context [0, pos0 + m) from the pages into contiguous f16
 // K | V (int8: f16(code x scale); bf16: f16(value)), q to f16, then softmax(q . K^T / 16) . V with oneDNN's bottom-right

@@ -1,10 +1,12 @@
 // Xenithium · BPE tokenizer over tokenizer.json: byte-level (the Qwen family) or
 // SentencePiece-style (Metaspace + byte fallback: Llama-family checkpoints such as Nanbeige4.3).
+// Tekken v15: raw-byte ranked BPE from tekken.json (NemoChonk).
 // Golden ids: tests/data/tokenizer_golden.json / tokenizer_golden_sp.json.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/tokenizer.hpp"
 
 #include <algorithm>
+#include <set>
 #include <array>
 #include <cstdio>
 #include <fstream>
@@ -15,6 +17,7 @@
 
 #include "xenithium/text/unicode.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/image.hpp"  // strict base64_decode
 
 namespace xenithium::text {
 namespace uni = unicode;
@@ -137,6 +140,82 @@ constexpr std::string_view kSplitPatternLM =
 
 bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 
+// The GPT-4o / o200k word pattern, which the Muse-Glimmer-1.5 tokenizer ("inkling2" in GGUF) uses: the same
+// cased-word alternatives as Flint's, then \p{N}{1,3}, then ' ?[^\s\p{L}\p{N}]+[\r\n/]*', then the whitespace run.
+// (tokenizer.json stores the CR / LF as the regex escapes \r \n, unlike Flint's file.)
+constexpr std::string_view kTekkenWords =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// End of kTekkenWords' match at c[i] in c[0, n) (alternatives in order, each with the backtracking its
+// quantifiers imply; every code point starts some alternative, so the pieces tile the text).
+size_t match_tekken(const char32_t *c, size_t n, size_t i) {
+  auto A = [&](size_t k) { return k < n && uni::is_case_lead(c[k]); };  // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+  auto B = [&](size_t k) { return k < n && uni::is_case_tail(c[k]); };  // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+  auto contraction = [&](size_t e) -> size_t {
+    if (e + 1 < n && c[e] == U'\'') {
+      const char32_t y = c[e + 1];
+      if (uni::folds_to(y, 's') || uni::folds_to(y, 't') || uni::folds_to(y, 'm') || uni::folds_to(y, 'd')) return e + 2;
+      if (e + 2 < n) {
+        const char32_t z = c[e + 2];
+        if ((uni::folds_to(y, 'r') || uni::folds_to(y, 'v')) && uni::folds_to(z, 'e')) return e + 3;
+        if (uni::folds_to(y, 'l') && uni::folds_to(z, 'l')) return e + 3;
+      }
+    }
+    return e;
+  };
+  auto word1 = [&](size_t p) -> size_t {  // A* B+
+    size_t a = p;
+    while (A(a)) ++a;
+    for (size_t t = a + 1; t-- > p;)
+      if (B(t)) {
+        size_t e = t;
+        while (B(e)) ++e;
+        return contraction(e);
+      }
+    return 0;
+  };
+  auto word2 = [&](size_t p) -> size_t {  // A+ B*
+    if (!A(p)) return 0;
+    size_t e = p;
+    while (A(e)) ++e;
+    while (B(e)) ++e;
+    return contraction(e);
+  };
+  const char32_t x = c[i];
+  const bool lead = !is_nl(x) && !uni::is_letter(x) && !uni::is_number(x);  // [^\r\n\p{L}\p{N}]
+  if (lead && i + 1 < n)
+    if (size_t e = word1(i + 1)) return e;
+  if (size_t e = word1(i)) return e;
+  if (lead && i + 1 < n)
+    if (size_t e = word2(i + 1)) return e;
+  if (size_t e = word2(i)) return e;
+  // \p{N}{1,3}
+  if (uni::is_number(x)) {
+    size_t e = i + 1;
+    while (e < n && e - i < 3 && uni::is_number(c[e])) ++e;
+    return e;
+  }
+  // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+  {
+    auto other = [&](char32_t ch) { return !uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch); };
+    size_t j = n + 1;
+    if (x == U' ' && i + 1 < n && other(c[i + 1])) j = i + 1;
+    else if (other(x)) j = i;
+    if (j <= n) {
+      while (j < n && other(c[j])) ++j;
+      while (j < n && (is_nl(c[j]) || c[j] == U'/')) ++j;
+      return j;
+    }
+  }
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  size_t k = i;
+  while (k < n && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == n || k - 1 == i) return k;
+  return k - 1;
+}
+
 // End of the pattern's match at c[i] (alternatives in order, each with the backtracking its
 // quantifiers imply). Every code point starts some alternative, so pieces tile the text.
 // marks: the kSplitPatternLM variant.
@@ -202,11 +281,14 @@ bool is_cjk(char32_t c) { return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 &&
 // End of kFlintWords' match at c[i] inside the piece [i, hi) (the regex sees only the piece), or 0 when nothing matches
 // there (every alternative consumes at least one code point, so 0 is never a real end). Alternatives in order, each with
 // the backtracking its quantifiers imply (leftmost-first, as a backtracking regex engine matches).
-size_t match_flint(const char32_t *c, size_t hi, size_t i) {
+// Tekken v15 shares these two word alternatives, without contractions.
+// It also permits non-letter control/mark bytes in punctuation and a '/' suffix.
+size_t match_cased(const char32_t *c, size_t hi, size_t i, bool tekken) {
   auto A = [&](size_t k) { return k < hi && uni::is_case_lead(c[k]); };
   auto B = [&](size_t k) { return k < hi && uni::is_case_tail(c[k]); };
   // (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
   auto contraction = [&](size_t e) -> size_t {
+    if (tekken) return e;
     if (e + 1 < hi && c[e] == U'\'') {
       const char32_t y = c[e + 1];
       if (uni::folds_to(y, 's') || uni::folds_to(y, 't')) return e + 2;
@@ -251,11 +333,14 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   // ' ?[\p{P}\p{S}]+[\r\n]*'
   {
     size_t j = hi + 1;
-    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
-    else if (uni::is_punct_symbol(x)) j = i;
+    auto punct = [&](char32_t ch) {
+      return tekken ? !uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch) : uni::is_punct_symbol(ch);
+    };
+    if (x == U' ' && i + 1 < hi && punct(c[i + 1])) j = i + 1;
+    else if (punct(x)) j = i;
     if (j <= hi) {
-      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
-      while (j < hi && is_nl(c[j])) ++j;
+      while (j < hi && punct(c[j])) ++j;
+      while (j < hi && (is_nl(c[j]) || (tekken && c[j] == U'/'))) ++j;
       return j;
     }
   }
@@ -269,13 +354,65 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   return k - 1;
 }
 
-// Piece ends of the Flint pre-tokenizer over c[0, n), in order.
-void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends) {
+// ---- DeepSeek-V4.1's pre-tokenizer: the same three Splits as Flint's, but its third pattern is (c681, from the checkpoint's tokenizer.json)
+//   [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' ?[\p{P}\p{S}]+[\r\n]*' | \s*[\r\n]+ | \s+(?!\S) | \s+
+// tokenizer.json stores the CR / LF of the class and of the newline runs as real characters (JSON \r \n); the second spelling is the escaped text, as Flint's file has it
+constexpr std::string_view kDsv41Words =
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kDsv41WordsEscaped =
+    R"([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// End of kDsv41Words' match at c[i] inside the piece [i, hi), or 0 when nothing matches there (alternatives in order, leftmost-first).
+size_t match_dsv41(const char32_t *c, size_t hi, size_t i) {
+  auto ascii_punct = [](char32_t x) { return (x >= 33 && x <= 47) || (x >= 58 && x <= 64) || (x >= 91 && x <= 96) || (x >= 123 && x <= 126); };
+  auto ascii_alpha = [](char32_t x) { return (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z'); };
+  auto lm = [&](size_t k) { return k < hi && (uni::is_letter(c[k]) || uni::is_mark(c[k])); };
+  const char32_t x = c[i];
+  // [ASCII punctuation][A-Za-z]+
+  if (ascii_punct(x) && i + 1 < hi && ascii_alpha(c[i + 1])) {
+    size_t e = i + 1;
+    while (e < hi && ascii_alpha(c[e])) ++e;
+    return e;
+  }
+  // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+: the optional lead first, then without it
+  if (!is_nl(x) && !uni::is_letter(x) && !uni::is_punct_symbol(x) && lm(i + 1)) {
+    size_t e = i + 1;
+    while (lm(e)) ++e;
+    return e;
+  }
+  if (lm(i)) {
+    size_t e = i;
+    while (lm(e)) ++e;
+    return e;
+  }
+  // ' ?[\p{P}\p{S}]+[\r\n]*'
+  {
+    size_t j = hi + 1;
+    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
+    else if (uni::is_punct_symbol(x)) j = i;
+    if (j <= hi) {
+      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
+      while (j < hi && is_nl(c[j])) ++j;
+      return j;
+    }
+  }
+  if (!uni::is_space(x)) return 0;
+  size_t k = i;
+  while (k < hi && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == hi || k - 1 == i) return k;
+  return k - 1;
+}
+
+size_t match_flint(const char32_t *c, size_t hi, size_t i) { return match_cased(c, hi, i, false); }
+// Piece ends of the Flint / DeepSeek-V4.1 pre-tokenizer (digits, CJK runs, words: `match` is the third Split) over c[0, n), in order.
+void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends, size_t (*match)(const char32_t *, size_t, size_t) = match_flint) {
   // Split 3 over one piece [lo, hi): matches, and the gaps between them as pieces of their own.
   auto words = [&](size_t lo, size_t hi) {
     size_t gap = lo;
     for (size_t i = lo; i < hi;) {
-      const size_t e = match_flint(c, hi, i);
+      const size_t e = match(c, hi, i);
       if (!e) {
         ++i;
         continue;
@@ -310,6 +447,27 @@ void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends) {
       while (j < n && !uni::is_number(c[j])) ++j;
       cjk(i, j);
       i = j;
+    }
+  }
+}
+
+// Tekken v15 (NemoChonk). Unlike Flint, digit groups align to the right,
+// there is no prior CJK split, and a single pattern tiles the whole text.
+constexpr std::string_view kTekkenPattern =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+void tekken_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends) {
+  for (size_t i = 0; i < n;) {
+    if (uni::is_number(c[i])) {
+      size_t end = i + 1;
+      while (end < n && uni::is_number(c[end])) ++end;
+      // Split from the right without rescanning a long run at every triplet.
+      for (size_t j = i + 1 + (end - i - 1) % 3; j <= end; j += 3) ends.push_back(j);
+      i = end;
+    } else {
+      const size_t end = match_cased(c, n, i, true);
+      i = end ? end : i + 1;
+      ends.push_back(i);
     }
   }
 }
@@ -382,7 +540,10 @@ struct Tokenizer::Impl {
   bool nfc = true;
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
+  bool tekken = false;  // Tekken v15 byte ranks and case-sensitive split, without NFC
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
+  bool o200k = false;   // the pre-tokenizer is the GPT-4o / o200k word pattern (Muse-Glimmer-1.5, "inkling2")
+  bool dsv41 = false;  // ... or DeepSeek-V4.1's (same, with match_dsv41 as its third Split)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -408,6 +569,7 @@ struct Tokenizer::Impl {
   mutable std::unordered_map<std::string, std::vector<int32_t>> cache;
 
   bool load(const std::string &dir, std::string &err);
+  bool load_tekken(const json::Value &root, const std::string &path, std::string &err);
   bool load_sp(const json::Value &root, const std::string &path, std::string &err);
   bool load_added(const json::Value &root, const std::string &path, std::string &err, std::vector<std::pair<int32_t, std::string>> &entries);
   void bpe(std::string_view bytes, std::vector<int32_t> &out) const;
@@ -424,11 +586,17 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   // Qwen4Tokenizer class): the root file first, then that one
   if (!read_file(path, text)) {
     const std::string compat = dir + "/tokenizer-compat/tokenizer.json";
-    if (!read_file(compat, text)) {
-      err = "cannot read " + path + " (nor " + compat + ")";
-      return false;
+    if (read_file(compat, text)) {
+      path = compat;
+    } else {
+      const std::string raw = dir + "/tekken.json";
+      if (!read_file(raw, text)) {
+        err = "cannot read " + path + " (nor " + compat + " nor " + raw + ")";
+        return false;
+      }
+      path = raw;
+      tekken = true;
     }
-    path = compat;
   }
   json::Value root;
   std::string perr;
@@ -440,11 +608,13 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
     err = path + ": " + m;
     return false;
   };
+  if (tekken) return load_tekken(root, path, err);
   const json::Value *trunc = root.get("truncation");
   if (trunc && !trunc->is_null()) return fail("truncation is not supported");
   // normalizer: NFC or none
   const json::Value *norm = root.get("normalizer");
-  if (!norm || norm->is_null()) nfc = false;
+  const json::Value *norms = norm && is_type(norm, "Sequence") ? norm->get_array("normalizers") : nullptr;
+  if (!norm || norm->is_null() || (norms && norms->arr.empty())) nfc = false;  // none; DeepSeek-V4.1's is an empty Sequence (c681)
   else if (!is_type(norm, "NFC")) return fail("normalizer: only NFC is supported");
   // pre_tokenizer: Metaspace (SentencePiece-style) or Sequence[Split(<the pattern>, Isolated), ByteLevel(no prefix space,
   // no regex)]
@@ -460,13 +630,17 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   };
   if (seq->arr.size() == 4) {  // Flint: digits, CJK runs, cased words, then ByteLevel
     const std::string *r0 = split_rx(seq->arr[0]), *r1 = split_rx(seq->arr[1]), *r2 = split_rx(seq->arr[2]);
-    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || *r2 != kFlintWords) return fail("pre_tokenizer: split pattern sequence not implemented");
+    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || (*r2 != kFlintWords && *r2 != kDsv41Words && *r2 != kDsv41WordsEscaped)) return fail("pre_tokenizer: split pattern sequence not implemented");
     flint = true;
+    dsv41 = *r2 == kDsv41Words || *r2 == kDsv41WordsEscaped;
   }
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM))) return fail("pre_tokenizer: split pattern not implemented");
+  if (!flint) {
+    if (rx && *rx == kTekkenWords) o200k = true;
+    else if (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM)) return fail("pre_tokenizer: split pattern not implemented");
+  }
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
   // tests/data/tokenizer_golden_lm.json). So the mark-aware split applies only to a kSplitPatternLM
   // tokenizer.json whose tokenizer_config.json names another class.
@@ -507,12 +681,24 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   by_bytes.reserve(vocab->obj.size() * 2);
   std::vector<std::pair<int32_t, std::string>> entries;
   entries.reserve(vocab->obj.size());
+  // DeepSeek's tokenizer.json lists its first three special tokens (BOS, EOS, PAD) in the vocab as well as in added_tokens; their text is not byte-level
+  // (c681), so such an entry is the added token's, loaded below, and only its id counts here
+  std::set<std::string_view> added_text;
+  if (const json::Value *at0 = root.get_array("added_tokens"))
+    for (const json::Value &t : at0->arr)
+      if (const std::string *c = t.get_string("content")) added_text.insert(*c);
   for (const json::Member &m : vocab->obj) {
     if (!m.second.is_int()) return fail("vocab: non-integer id");
     long long id = std::stoll(m.second.str);
     if (id < 0 || id > (1 << 30)) return fail("vocab: id out of range");
     std::string b;
-    if (!blv.unmap(m.first, b)) return fail("vocab: entry outside the byte-level alphabet: " + m.first);
+    if (!blv.unmap(m.first, b)) {
+      if (added_text.count(m.first)) {
+        n_ids = std::max(n_ids, static_cast<int32_t>(id) + 1);
+        continue;
+      }
+      return fail("vocab: entry outside the byte-level alphabet: " + m.first);
+    }
     if (!by_bytes.emplace(b, static_cast<int32_t>(id)).second) return fail("vocab: duplicate entry");
     n_ids = std::max(n_ids, static_cast<int32_t>(id) + 1);
     entries.emplace_back(static_cast<int32_t>(id), std::move(b));
@@ -543,6 +729,71 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
     merges.insert(ia->second, ib->second, static_cast<uint32_t>(r), ic->second);  // first rank wins
   }
   if (!load_added(root, path, err, entries)) return false;
+  return true;
+}
+
+// The pinned v15 tokenizer reserves ids 0..999. The rest are the rank
+// of the token's raw bytes plus 1000. token_str can be null for UTF-8
+// fragments, so only the base64 payload is authoritative for BPE.
+bool Tokenizer::Impl::load_tekken(const json::Value &root, const std::string &path, std::string &err) {
+  auto fail = [&](const std::string &why) { err = path + ": " + why; return false; };
+  auto integer = [](const json::Value &obj, const char *key, int value) {
+    const auto *v = obj.get(key);
+    return v && v->is_int() && v->str == std::to_string(value);
+  };
+  constexpr int count = 262144, offset = 1000;
+  const auto *cfg = root.get_object("config");
+  const auto *vocab = root.get_array("vocab");
+  const auto *controls = root.get_array("special_tokens");
+  if (!cfg || !cfg->get_string("version") || *cfg->get_string("version") != "v15" ||
+      !cfg->get_string("pattern") || *cfg->get_string("pattern") != kTekkenPattern ||
+      !integer(*cfg, "num_vocab_tokens", count) || !integer(*cfg, "default_vocab_size", count) ||
+      !integer(*cfg, "default_num_special_tokens", offset))
+    return fail("unsupported Tekken configuration or split pattern");
+  if (!vocab || vocab->arr.size() != count - offset || !controls || controls->arr.size() != offset)
+    return fail("Tekken vocabulary or special token count mismatch");
+
+  nfc = false;
+  ignore_merges = true;
+  n_ids = count;
+  by_bytes.reserve(count - offset);
+  std::vector<std::pair<int32_t, std::string>> entries;
+  entries.reserve(count - offset);
+  for (int r = 0; r < count - offset; ++r) {
+    const auto &v = vocab->arr[r];
+    const auto *b64 = v.get_string("token_bytes");
+    std::string bytes;
+    if (!integer(v, "rank", r) || !b64 || !util::base64_decode(*b64, bytes) || bytes.empty() || bytes.size() > 1024 ||
+        !by_bytes.emplace(bytes, offset + r).second)
+      return fail("invalid or duplicate byte token at rank " + std::to_string(r));
+    if (r < 256) {
+      if (bytes.size() != 1 || static_cast<uint8_t>(bytes[0]) != r) return fail("unexpected byte alphabet");
+      byte_id[r] = offset + r;
+    }
+    entries.emplace_back(offset + r, std::move(bytes));
+  }
+  // Reuse the normal added-token matching, streaming and span guards.
+  json::Value header = json::Value::object(), list = json::Value::array();
+  std::unordered_map<std::string, int> unique;
+  for (int i = 0; i < offset; ++i) {
+    const auto &v = controls->arr[i];
+    const auto *label = v.get_string("token_str");
+    const auto *control = v.get("is_control");
+    if (!integer(v, "rank", i) || !label || label->empty() || !control || !control->is_bool() ||
+        !unique.emplace(*label, i).second || by_bytes.count(*label))
+      return fail("invalid or duplicate special token at id " + std::to_string(i));
+    json::Value t = json::Value::object();
+    t.set("id", json::Value::integer(i));
+    t.set("content", json::Value::string(*label));
+    t.set("special", json::Value::boolean(true));
+    list.push(std::move(t));
+  }
+  header.set("added_tokens", std::move(list));
+  if (!load_added(header, path, err, entries)) return false;
+  for (const auto &a : added) {
+    if (a.text == "[THINK]" || a.text == "[/THINK]" || a.text == "[TOOL_CALLS]" ||
+        a.text == "[ARGS]" || a.text == "[CALL_ID]") special[a.id] = 2;
+  }
   return true;
 }
 
@@ -591,7 +842,10 @@ bool Tokenizer::Impl::load_added(const json::Value &root, const std::string &pat
   // special (Qwen3.8's does not): skipping them would put the whole answer in the reasoning and lose every tool call.
   for (const auto &e : added_entries)
     if (special[e.first] && (e.second == "<think>" || e.second == "</think>" || e.second == "<tool_call>" || e.second == "</tool_call>" ||
-                             e.second == "<tool_response>" || e.second == "</tool_response>"))
+                             e.second == "<tool_response>" || e.second == "</tool_response>" ||
+                             // Muse-Glimmer: the message frame its parser reads (parser_muse.cpp). <|eot|> ends the turn
+                             // (an EOS id) and stays skipped.
+                             e.second == "<|start|>" || e.second == "<|message|>" || e.second == "<|eom|>"))
       special[e.first] = 2;
   if (sp) {
     byte_of.resize(n_ids, -1);
@@ -719,7 +973,17 @@ void Tokenizer::Impl::merge(std::vector<int32_t> &ids) const {
   auto push = [&](int32_t p) {
     int32_t q = sym[p].next;
     if (q < 0) return;
-    if (const auto *m = merges.find(sym[p].id, sym[q].id)) {
+    if (tekken) {
+      // Tekken ranks byte strings, not a fixed list of left/right pairs.
+      // Any split of a known byte string can be merged at the same rank.
+      const int32_t a = sym[p].id, b = sym[q].id;
+      auto bytes = piece_bytes.substr(piece_off[a], piece_off[a + 1] - piece_off[a]);
+      bytes.append(piece_bytes, piece_off[b], piece_off[b + 1] - piece_off[b]);
+      auto it = by_bytes.find(bytes);
+      if (it == by_bytes.end()) return;
+      heap.push_back({static_cast<uint32_t>(it->second), p, a, b, it->second});
+      std::push_heap(heap.begin(), heap.end(), std::greater<>());
+    } else if (const auto *m = merges.find(sym[p].id, sym[q].id)) {
       heap.push_back({m->first, p, sym[p].id, sym[q].id, m->second});
       std::push_heap(heap.begin(), heap.end(), std::greater<>());
     }
@@ -832,11 +1096,27 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     cps.swap(n);
   }
   std::string piece;
-  if (flint) {
+  if (flint || tekken) {
     std::vector<size_t> ends;
-    flint_pieces(cps.data(), cps.size(), ends);
+    if (tekken) tekken_pieces(cps.data(), cps.size(), ends);
+    else flint_pieces(cps.data(), cps.size(), ends, dsv41 ? match_dsv41 : match_flint);
     size_t i = 0;
     for (size_t j : ends) {
+      if (ascii) {
+        bpe(text.substr(i, j - i), out);
+      } else {
+        piece.clear();
+        for (size_t k = i; k < j; ++k) uni::append_utf8(cps[k], piece);
+        bpe(piece, out);
+      }
+      i = j;
+    }
+    return;
+  }
+  if (o200k) {
+    size_t i = 0;
+    while (i < cps.size()) {
+      const size_t j = match_tekken(cps.data(), cps.size(), i);
       if (ascii) {
         bpe(text.substr(i, j - i), out);
       } else {
@@ -986,7 +1266,7 @@ int32_t Tokenizer::token_id(std::string_view token) const {
   const Impl &m = *impl_;
   for (const Impl::Added &a : m.added)
     if (a.text == token) return a.id;
-  if (m.sp) {
+  if (m.sp || m.tekken) {
     auto it = m.by_bytes.find(std::string(token));
     return it == m.by_bytes.end() ? -1 : it->second;
   }
@@ -1092,7 +1372,10 @@ bool StopMatcher::feed(std::string_view piece, std::string &out) {
   // The earliest match wins (every stop string is searched; with streaming that is the one that
   // completes first, except when two complete within one piece).
   size_t best = std::string::npos;
-  for (const std::string &s : stops_) best = std::min(best, held_.find(s));
+  for (const std::string &s : stops_) {
+    const size_t at = held_.find(s);
+    if (at < best) best = at, matched_ = s;
+  }
   if (best != std::string::npos) {
     out.append(held_, 0, best);
     held_.clear();
@@ -1118,6 +1401,60 @@ bool StopMatcher::feed(std::string_view piece, std::string &out) {
 void StopMatcher::flush(std::string &out) {
   if (!stopped_) out.append(held_);
   held_.clear();
+}
+
+namespace {
+bool read_whole(const std::string &path, std::string &out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  out = ss.str();
+  return true;
+}
+}  // namespace
+
+std::vector<int32_t> resolve_eos_ids(const std::string &dir, const Tokenizer &tok, std::string *source) {
+  std::vector<int32_t> out;
+  auto add = [&](int32_t id) {
+    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+  };
+  std::string text;
+  if (read_whole(dir + "/generation_config.json", text)) {
+    json::Value g;
+    if (json::parse(text, g) && g.is_object())
+      if (const json::Value *e = g.get("eos_token_id")) {
+        if (e->is_int()) add(static_cast<int32_t>(e->num));
+        else if (e->is_array())
+          for (const auto &x : e->arr)
+            if (x.is_int()) add(static_cast<int32_t>(x.num));
+      }
+    if (!out.empty()) {
+      if (source) *source = "generation_config.json";
+      return out;
+    }
+  }
+  if (read_whole(dir + "/tokenizer_config.json", text)) {
+    json::Value c;
+    if (json::parse(text, c) && c.is_object())
+      if (const json::Value *e = c.get("eos_token")) {
+        if (e->is_string()) add(tok.token_id(e->str));
+        else if (e->is_object())
+          if (const std::string *n = e->get_string("content")) add(tok.token_id(*n));
+      }
+    if (!out.empty()) {
+      if (source) *source = "tokenizer_config.json eos_token";
+      return out;
+    }
+  }
+  for (const char *t : {"<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>"})
+    if (const int32_t id = tok.token_id(t); id >= 0) {
+      add(id);
+      if (source) *source = "tokenizer token names";
+    }
+  if (!out.empty()) return out;
+  if (source) *source = "none";
+  return out;
 }
 
 }  // namespace xenithium:text

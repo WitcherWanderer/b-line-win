@@ -2,6 +2,7 @@
 // through the DFlash 2 drafter).
 #pragma once
 
+#include <functional>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -15,6 +16,7 @@ namespace xenithium::arch {
 struct LmMat {
   kernels::DenseWeights d;
   kernels::W4Mat w4;
+  std::function<sycl::event(sycl::queue &, int, const sycl::ext::oneapi::bfloat16 *, float *)> custom;
   int n = 0, k = 0;
   bool is_w4() const { return w4.w != nullptr; }
 };

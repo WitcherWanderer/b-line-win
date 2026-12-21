@@ -19,25 +19,27 @@ LOW=0x4000
 K='src/kernels/'
 fam=lambda d,s:[K+d+'/'+x+'.cpp' for x in s.split()]
 DEV=(fam('gemm','int8_gemm w4a16_gemm dense pf_dense mlp w4kn_rows lora')+fam('attention','gqa gqa_sel qsa qsa_pf2 kv_copy')+fam('linear_attention','gdn gdn_rows gdn_core8')
- +fam('moe','moe moe_rows moe_aff')+fam('residual','rmsnorm hc hc_fused')+fam('embed','embed_aff ple')+fam('head','head logprob')+fam('drafter','mtp dflash dspine')+fam('comm','wire')+fam('encoder','vit')
+ +fam('moe','moe moe_rows moe_aff')+fam('residual','rmsnorm hc hc_fused muse_pair_norm')+fam('embed','embed_aff ple')+fam('head','head logprob')+fam('drafter','mtp dflash dspine')+fam('comm','wire')+fam('encoder','vit')
  +['src/rt/'+x+'.cpp' for x in 'l0 device fabric card'.split()]+['src/load/dense_store.cpp']
  +['src/arch/common/'+x+'.cpp' for x in 'head_cands vision lm_mat dflash'.split()]
  +['src/arch/qwen38/'+x+'.cpp' for x in 'expert_store head hc moe gdn qsa ple model drafter prefill prefix kv_spill'.split()]
+ +['src/arch/muse/'+x+'.cpp' for x in 'engine_model engine_kernels mix_kernels vision'.split()]
  +['tools/probe/dflash38.cpp','tools/probe/flags.cpp','win/main_win.cpp'])
 XL=(fam('gemm','w4a16_rows onednn_pf')+fam('attention','gqa_rows gqa_staged gqa_fa gqa_seg gqa_sdpa qsa_pf qsa_pf2_xl')+fam('linear_attention','gdn_scan gdn_core16')+fam('moe','moe_rows_gu moe_aff_rows')+fam('encoder','vit_onednn')+['win/xl_shared.cpp'])
 HOST=(fam('gemm','lora_ref')+fam('attention','qsa_ref')+fam('moe','moe_cpu')+fam('embed','ple_ref')+fam('encoder','vit_ref')+[K+'pack.cpp']
  +['src/model/'+x+'.cpp' for x in 'checkpoint adapter bulk_read row_reader route_counts route_record placement config registry vision kv_spill'.split()]
  +['src/arch/common/dflash_plan.cpp','src/arch/common/dspine_head.cpp']+['src/arch/qwen38/'+x+'.cpp' for x in 'arch experts ple_table mtp'.split()]
  +['src/arch/qwen35/'+x+'.cpp' for x in 'arch lora_plan trained_qsa'.split()]+['src/arch/llama/arch.cpp','src/arch/flint/arch.cpp']
+ +['src/arch/muse/'+x+'.cpp' for x in 'config weights model arch'.split()]+['src/arch/deepseek41/'+x+'.cpp' for x in 'arch config names layout'.split()]
  +['src/util/'+x+'.cpp' for x in 'json cards transport image image_png image_jpeg'.split()]+['win/posix_win.cpp'])
 q=lambda p:str(p).replace('\\','/')
 inc=f'-include {q(W/"posix_win.hpp")} -isystem {q(W/"posix")} -I{q(S/"include")} -I{q(S/"src/kernels")} -I{q(S/"src")} -I{q(S/"tools/probe")} -I{q(W)} -I{q(W/"sdk/include")}'
 com=f'-std=c++20 -O3 -DNDEBUG -w -DNOMINMAX -D_USE_MATH_DEFINES -D_CRT_SECURE_NO_WARNINGS -D_CRT_DECLARE_NONSTDC_NAMES=0 {inc}'
 T='-fsycl -fsycl-targets=spir64_gen'
 TARGET=sys.argv[1] if len(sys.argv)>1 else 'server'
-SRVDEV=['src/arch/qwen38/step_model.cpp','src/arch/qwen38/serve.cpp','src/serve/backend.cpp','src/serve/registry.cpp','tools/server/main.cpp','tools/server/options.cpp']
-SRVHOST=(['src/text/'+x+'.cpp' for x in 'tokenizer unicode json_constraint json_regex jinja chat_registry'.split()]+['src/text/chat/'+x+'.cpp' for x in 'request template_qwen38 template_qwen4 template_nanbeige template_flint parse_args parser_qwen3 parser_glm47 formats'.split()]
- +['src/core/'+x+'.cpp' for x in 'engine sampler stub_engine batch_engine'.split()]+['src/server/'+x+'.cpp' for x in 'http server placeholder_literals responses'.split()]
+SRVDEV=['src/arch/qwen38/step_model.cpp','src/arch/qwen38/serve.cpp','src/arch/muse/serve.cpp','src/serve/backend.cpp','src/serve/registry.cpp','tools/server/main.cpp','tools/server/options.cpp']
+SRVHOST=(['src/text/'+x+'.cpp' for x in 'tokenizer unicode json_constraint json_regex jinja chat_registry'.split()]+['src/text/chat/'+x+'.cpp' for x in 'nemochonk request template_qwen38 template_qwen4 template_nanbeige template_flint template_dsv41 parse_args parser_qwen3 parser_glm47 parser_dsv41 parser_muse formats'.split()]
+ +['src/core/'+x+'.cpp' for x in 'engine sampler stub_engine batch_engine'.split()]+['src/server/'+x+'.cpp' for x in 'http server placeholder_literals responses messages'.split()]
  +['src/util/fetch.cpp','win/server/tls_win.cpp','win/server/wic.cpp','win/server/media_stub.cpp','win/server/build_rev.cpp','win/posix_net.cpp'])
 DEV+=SRVDEV; HOST+=SRVHOST
 out=['rule cc','  command = icpx $flags -MD -MF $out.d -c $in -o $out','  depfile = $out.d','  deps = gcc','  description = $in']

@@ -186,7 +186,7 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
 // ---- the two-stage lm_head's shortlist ----
 namespace {
 
-constexpr int kHsTile = 16, kHsSuper = 16, kHsNP = 32;  // columns per tile, tiles per super tile, keys per lane (<= 512 / 16)
+constexpr int kHsTile = 16, kHsSuper = 16, kHsNP = 64;  // columns per tile, tiles per super tile, keys per lane (<= 1024 / 16)
 
 inline uint32_t float_key(float v) {  // order-preserving image of an fp32 (NaN above +inf: a NaN tile is rescored)
   const uint32_t u = sycl::bit_cast<uint32_t>(v);
@@ -208,20 +208,20 @@ inline void sg_topk(const Sg &sg, const uint32_t (&kv)[kHsNP], int T, Id id, int
   uint32_t base = left == 32 ? 0u : (mx >> left) << left;  // count(key >= base) >= T (base <= every valid key)
   while (left > 0) {
     const int w = left >= 2 ? 2 : 1, shift = left - w;
-    uint32_t pk = 0;  // count(key >= base | d << shift) for d = 1..3, 10 bits each (16 x 32 keys <= 512)
+    uint64_t pk = 0;  // count(key >= base | d << shift) for d = 1..3, 16 bits each (16 x 64 = 1024 <= 65535)
 #pragma unroll
     for (int d = 1; d < 4; ++d) {
       if (d >= (1 << w)) break;
       const uint32_t c = base | (static_cast<uint32_t>(d) << shift);
-      uint32_t n = 0;
+      uint64_t n = 0;
 #pragma unroll
       for (int j = 0; j < kHsNP; ++j) n += kv[j] >= c;
-      pk |= n << (10 * (d - 1));
+      pk |= n << (16 * (d - 1));
     }
-    pk = sycl::reduce_over_group(sg, pk, sycl::plus<uint32_t>());
+    pk = sycl::reduce_over_group(sg, pk, sycl::plus<uint64_t>());
     int best = 0;
     for (int d = (1 << w) - 1; d >= 1; --d)
-      if (static_cast<int>((pk >> (10 * (d - 1))) & 0x3FFu) >= T) {
+      if (static_cast<int>((pk >> (16 * (d - 1))) & 0xFFFFu) >= T) {
         best = d;
         break;
       }
@@ -307,7 +307,7 @@ sycl::event select_part(sycl::queue &q, const float *logits, int ld, int rows, i
         const int t = j < T ? ss[j] * kHsSuper + ln : NT;
         kv[j] = t < NT ? keys[static_cast<size_t>(r) * NT + t] : 0u;
       }
-      sg_topk(sg, kv, T, [&](int j) { return ss[j] * kHsSuper + ln + tbase; }, tiles + static_cast<size_t>(r) * ostr);
+      sg_topk(sg, kv, T, [&](int j) { return j < T ? (ss[j] * kHsSuper + ln + tbase) : 0; }, tiles + static_cast<size_t>(r) * ostr);
     });
   });
 }

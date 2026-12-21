@@ -167,6 +167,7 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int copy_lookup = 0;  // lossless suffix/n-gram context copy lookup (0 = off, 1 = on; --copy-lookup / XEN_MUSE_COPY_LOOKUP)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
   // ---- adapters ----
@@ -207,7 +208,9 @@ struct Options {
   std::string thinking_end_str = "\n\nI have thought enough; time to answer.\n</think>\n\n";
 
   // ---- image input ----
-  int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
+  int vision = 0;  // load the checkpoint's vision tower (qwen38 / muse); 0 = text only
+  std::string vision_model;  // muse: vision pack directory (--vision-model / XEN_MUSE_VISION_MODEL); empty = auto
+  int vision_cpu = 0;  // muse: 1 = run vision encoder on CPU (0.00 GiB GPU VRAM; --vision-cpu / XEN_MUSE_VISION_CPU)
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   long long vision_min_pixels = 0;  // a smaller image is scaled up to at least this many pixels (0 = the checkpoint's own minimum)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)

@@ -92,9 +92,19 @@ inline esimd::simd<bf16, kOp> v_operand(esimd::simd<bf16, kOp> v) SYCL_ESIMD_FUN
 // and applies the same o / l, bf16 and gate roundings. Whole groups keep their bits. tail = 0: no split.
 // a short call's split: up to 16 units per work-group; a tail's remainder keeps 8
 inline constexpr int kFaSplitMax = 16;
-// a decode call (gqa_attn_fa_decode) on this thread: the slot's page row from a device word, its own tail buffer, and
-// for a DDTree segment its record (the parents word: each row reads its ancestors among the block's rows)
-struct FaDec { const int32_t *slot_word = nullptr; int slot_pages = 0; bool on = false; const int32_t *tree_rec = nullptr; };
+// a decode call (gqa_attn_fa_decode / multi-slot gqa_attn_fa_muse) on this thread: the slot's page row from a device
+// word (or per-segment records seg_rec of seg_m rows each), its own tail buffer, and for a DDTree segment its record
+// (the parents word: each row reads its ancestors among the block's rows)
+struct FaDec {
+  const int32_t *slot_word = nullptr;
+  int slot_pages = 0;
+  bool on = false;
+  const int32_t *tree_rec = nullptr;
+  const int32_t *seg_rec = nullptr;
+  int seg_m = 0;
+  const uint32_t *tree_ancm = nullptr;
+  const int32_t *tree_depths = nullptr;
+};
 thread_local FaDec g_fa_dec;
 struct FaTail {
   int tail = 0, split = 1;
@@ -116,8 +126,10 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   constexpr int kSlm = 2 * kDc * kSubs * kOpBytes;    // 64 KB (D 256), 32 KB (D 128)
   constexpr int kC8 = kD / 32;                        // 32-dim s8 calls per head (QK > 0)
   constexpr float kmul = D == 256 ? 1.f / 16.f : 0.08838834764831845f;  // 1 / sqrt(D)
+  constexpr bool I4 = KV == QsaKv::i4;    // K & V int4 packed (64 B/row) + 2 x (bf16 scale, bf16 min) per 128-dim head
   constexpr bool V4 = KV == QsaKv::i8v4;  // K int8, V int4 codes + a bf16 scale per 32 dims (head_dim 256)
-  constexpr bool I8 = KV != QsaKv::bf16;  // K int8 (V int8 unless V4)
+  constexpr bool I8 = KV != QsaKv::bf16 && !I4;  // K int8 (V int8 unless V4)
+  static_assert(!I4 || (D == 128 && QK == 0 && !SEL && !TRAINED), "int4 KV: head_dim 128, bf16 DPAS");
   static_assert(!V4 || (D == 256 && !FL), "int8-v4 KV: head_dim 256, no window");
   static_assert(QK == 0 || I8, "int8 q.k reads the int8 KV codes");
   static_assert(QK >= 0 && QK <= 2, "QK 0 / 1 / 2");
@@ -130,17 +142,21 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   static_assert(NI <= 32, "ESIMD work-groups stay at <= 32 items");
   constexpr int kSlmQ = QK == 0 ? kSlm : kQlOff + (QK == 2 ? NI * kC8 * 256 : 0);
   constexpr int kE = I8 ? 1 : 2;           // KV element bytes
-  constexpr int kUw = 64 / kE;             // dims per staging unit (a 16-token x 64-byte 2D block)
+  constexpr int kUw = I4 ? 32 : 64 / kE;   // dims per staging unit (I4: 32 dims = 16 B packed, 32 units = NI)
   constexpr int kUdc = kUw / 16;           // 16-dim chunks per unit
   constexpr int kUnits = kSubs * (kD / kUw);  // units per K (and per V) tile
-  const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB;
+  const int seg_m = g_fa_dec.seg_m;
+  const int32_t *seg_rec = g_fa_dec.seg_rec;
+  const int hq = s.hq(), hkv = s.hkv(), blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
   const uint8_t *kp = c.k, *vp = c.v;
   const bool vrot = V4 && s.v_rot;  // int8-v4h: the finish rotates o back per 32-dim block (vrot.hpp)
   const float *ksp = c.ks, *vsp = c.vs;
   const int32_t *pages0 = c.pages, *slot_w = g_fa_dec.slot_word, *tree_rec = g_fa_dec.tree_rec;
+  const uint32_t *tree_ancm = g_fa_dec.tree_ancm;
+  const int32_t *tree_depths = g_fa_dec.tree_depths;
   const int slot_pg = g_fa_dec.slot_pages;
   const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
-  const int W = blocks * hkv, tail = FL ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
+  const int W = blocks * hkv, tail = tp.tail, split = tail ? tp.split : 1, whole = W - tail;
   float *tbuf = tp.buf;
   const int32_t *sel_pages = SEL ? sets->pages : nullptr, *sel_counts = SEL ? sets->counts : nullptr;  // [block][kv head]..., as g below
   constexpr int kPart = 8 * kD + 16;  // floats per item's partial: o [dc][row][16], m [8], l [8]
@@ -151,15 +167,23 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         const bool part = gg >= whole;  // a tail unit (uniform per work-group)
         const int tu = part ? (gg - whole) / split : 0, sp = part ? (gg - whole) % split : 0;
         const int g = part ? whole + tu : gg;
-        const int blk = g / hkv, kvh = g % hkv, r0 = blk * QB;
-        const int nrows = m - r0 < QB ? m - r0 : QB;
-        const int p0 = pos_word[0] + r0;  // position of the block's first row
-        const int32_t *pages = slot_w ? pages0 + static_cast<size_t>(slot_w[0]) * slot_pg : pages0;
+        const int blk = g / hkv, kvh = g % hkv;
+        const int r0 = seg_m > 0 ? blk * seg_m : blk * QB;
+        const int nrows = seg_m > 0 ? seg_m : (m - r0 < QB ? m - r0 : QB);
+        const int32_t *srec = seg_rec ? seg_rec + static_cast<size_t>(blk) * kSegRec : nullptr;
+        const int tree_p0 = srec ? srec[kSegPos] : pos_word[0];
+        const int p0 = srec ? srec[kSegPos] : (pos_word[0] + r0);  // position of the block's first row
+        const int32_t *pages = srec ? (pages0 + static_cast<size_t>(srec[kSegSlot]) * slot_pg)
+                                    : (slot_w ? pages0 + static_cast<size_t>(slot_w[0]) * slot_pg : pages0);
         const int ntok = p0 + nrows;
         int ntiles = (ntok + kTile - 1) / kTile;
-        // FL: the first tile any row of the block attends to (its first row's window), the ring's logical page
+        // FL: the first tile any row of the block attends to (its first row's window, or tree root for wide trees)
         int tlo = 0;
-        if constexpr (FL) tlo = win > 0 && p0 + 1 > win ? (p0 + 1 - win) / kTile : 0;
+        if constexpr (FL) {
+          const int win_p0 = tree_ancm ? tree_p0 : p0;
+          tlo = win > 0 && win_p0 + 1 > win ? (win_p0 + 1 - win) / kTile : 0;
+          if (tlo > ntiles) tlo = ntiles;
+        }
         // The walk: indexes tlo .. ntiles - 1, index w = tile w - or, SEL with a page set for this (block, kv head), the
         // set's w-th page (ascending, so the block's own pages come last, as in the dense walk).
         const int32_t *walk = nullptr;
@@ -172,10 +196,11 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           walk = trained.pages + static_cast<size_t>(blk) * trained.pitch;
           ntiles = trained.counts[blk];
         }
-        if (part) {  // this unit's contiguous share of the block's walk
-          const int nt_all = ntiles;
-          tlo = nt_all * sp / split;
-          ntiles = nt_all * (sp + 1) / split;
+        if (part) {  // this unit's contiguous share of the active window [tlo, ntiles)
+          const int tlo0 = tlo;
+          const int span = ntiles - tlo0;
+          tlo = tlo0 + span * sp / split;
+          ntiles = tlo0 + span * (sp + 1) / split;
         }
         auto tile_at = [&](int w) SYCL_ESIMD_FUNCTION {
           if constexpr (SEL || TRAINED) {
@@ -195,17 +220,29 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         // reads every slot below p0 and, among the block's own slots, only its ancestors and itself (bit i of ancm =
         // slot p0 + i): the keys the segment kernel's chain-over-ancestors view reads, in slot order.
         esimd::simd<uint32_t, 8> ancm(0xffffffffu);
+        esimd::simd<int32_t, 8> wpos(0);
         bool treeg = false;
-        if (tree_rec) {
-          const uint64_t tw = rec_word(tree_rec, kSegTree, kSegTreeHi);
-          treeg = (tw & kTreeFlag) != 0;
-          if (treeg) {
+        uint64_t tw_val = 0;
+        if (tree_ancm && tree_depths) {
+          treeg = true;
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-              uint32_t a = 0;
-              int u = rg * 8 + r < nrows ? rg * 8 + r : 0;
-              for (int d = 0; d < kTreeRows && u >= 0; ++d) a |= 1u << u, u = tree_parent(tw, u);
-              ancm[r] = a;
+          for (int r = 0; r < 8; ++r) {
+            const int j = rg * 8 + r, jj = j < nrows ? j : 0;
+            ancm[r] = tree_ancm[r0 + jj];
+          }
+        } else {
+          const int32_t *tr = srec ? (tree_rec ? srec : nullptr) : tree_rec;
+          if (tr) {
+            tw_val = rec_word(tr, kSegTree, kSegTreeHi);
+            treeg = (tw_val & kTreeFlag) != 0;
+            if (treeg) {
+#pragma unroll
+              for (int r = 0; r < 8; ++r) {
+                uint32_t a = 0;
+                int u = rg * 8 + r < nrows ? rg * 8 + r : 0;
+                for (int d = 0; d < kTreeRows && u >= 0; ++d) a |= 1u << u, u = tree_parent(tw_val, u);
+                ancm[r] = a;
+              }
             }
           }
         }
@@ -213,6 +250,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         for (int r = 0; r < 8; ++r) {
           const int j = rg * 8 + r, jj = j < nrows ? j : 0;
           rpos[r] = p0 + jj;
+          wpos[r] = (FL && treeg) ? (tree_depths ? (tree_p0 + tree_depths[r0 + jj]) : (p0 + tree_depth(tw_val, jj))) : (p0 + jj);
           esimd::simd<bf16, kD> row = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(r0 + jj) * hq + kvh * G + h) * kD);
           if constexpr (QK == 0) {
 #pragma unroll
@@ -257,6 +295,47 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             const int uu = isv ? u - kUnits : u, sub = uu / (kD / kUw), gw = uu % (kD / kUw);
             if constexpr(SKIP) if(!(work & (1u<<sub))) continue;
             const int live = nt - sub * 16;  // rows of this 16-token block holding tokens of the block's range
+            if constexpr (I4) {
+              // 16 tokens x 32 dims (16 packed bytes/row); 2 groups of 64 dims per 128-dim head with packed (bf16 s, bf16 z) in uint32_t.
+              const uint8_t *base = (isv ? vp : kp) + slot * (kD / 2);
+              esimd::simd<uint8_t, 16 * (kUw / 2)> raw =
+                  esimd::load_2d<uint8_t, kUw / 2, 16>(base, kD / 2 - 1, kPage - 1, kD / 2 - 1, gw * (kUw / 2), sub * 16);
+              const uint32_t *sbase = reinterpret_cast<const uint32_t *>(isv ? vsp : ksp) + (slot + sub * 16) * 2;
+              esimd::simd<uint32_t, 32> sw = esimd::block_load<uint32_t, 32>(sbase);
+              const int grp64 = gw >> 1;
+              const esimd::simd<uint32_t, 16> dw = sw.template select<16, 2>(grp64);
+              esimd::simd<uint32_t, 16> s_bits = dw << 16;
+              esimd::simd<uint32_t, 16> z_bits = dw & 0xFFFF0000u;
+              esimd::simd<float, 16> sc = s_bits.template bit_cast_view<float>();
+              esimd::simd<float, 16> zp = z_bits.template bit_cast_view<float>();
+              const esimd::simd<int32_t, 16> tr(0, 1);
+              sc.merge(esimd::simd<float, 16>(0.f), tr >= live);
+              zp.merge(esimd::simd<float, 16>(0.f), tr >= live);
+              esimd::simd<float, 128> s128, z128;
+#pragma unroll
+              for (int p = 0; p < 8; ++p) {
+                s128.template select<16, 8>(p) = sc;
+                z128.template select<16, 8>(p) = zp;
+              }
+              auto r2 = raw.template bit_cast_view<uint8_t, 16, kUw / 2>();
+#pragma unroll
+              for (int d4 = 0; d4 < kUdc; ++d4) {
+                const esimd::simd<uint16_t, 128> bb = esimd::simd<uint8_t, 128>(r2.template select<16, 1, 8, 1>(0, d4 * 8));
+                const esimd::simd<float, 128> lo = esimd::simd<uint16_t, 128>(bb & 15u);
+                const esimd::simd<float, 128> hi = esimd::simd<uint16_t, 128>(bb >> 4);
+                esimd::simd<bf16, kOp> b;
+                b.template select<128, 2>(0) = esimd::simd<bf16, 128>(lo * s128 + z128);
+                b.template select<128, 2>(1) = esimd::simd<bf16, 128>(hi * s128 + z128);
+                const int dc = gw * kUdc + d4;
+                if (isv) {
+                  b.merge(esimd::simd<bf16, kOp>(0.f), rowi >= live);
+                  esimd::slm_block_store<bf16, kOp>(static_cast<uint32_t>(kVOff + (sub * kDc + dc) * kOpBytes), v_operand(b));
+                } else {
+                  esimd::slm_block_store<bf16, kOp>(static_cast<uint32_t>(kKOff + (dc * kSubs + sub) * kOpBytes), k_operand(b));
+                }
+              }
+              continue;
+            }
             if constexpr (V4) {
               if (isv) {  // a V unit = this sub's 16 tokens x 64 dims = 32 bytes of each 128-byte row; nibbles widened exactly
                 esimd::simd<uint8_t, 16 * kUw / 2> raw = esimd::load_2d<uint8_t, kUw / 2, 16>(vp + slot * (kD / 2), kD / 2 - 1, kPage - 1, kD / 2 - 1, gw * kUw / 2, sub * 16);
@@ -327,7 +406,9 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               const bool isv = u >= kUnits;
               const int uu = isv ? u - kUnits : u, sub = uu / (kD / kUw), gw = uu % (kD / kUw);
               if constexpr(SKIP) if(!(trained.subtiles[size_t(blk)*trained.pitch+w+1] & (1u<<sub))) continue;
-              if constexpr (V4) {
+              if constexpr (I4) {
+                esimd::prefetch_2d<uint8_t, kUw / 2, 16>((isv ? vp : kp) + nslot * (kD / 2), kD / 2 - 1, kPage - 1, kD / 2 - 1, gw * (kUw / 2), sub * 16, pfp);
+              } else if constexpr (V4) {
                 if (isv) esimd::prefetch_2d<uint8_t, kUw / 2, 16>(vp + nslot * (kD / 2), kD / 2 - 1, kPage - 1, kD / 2 - 1, gw * kUw / 2, sub * 16, pfp);
                 else esimd::prefetch_2d<uint8_t, kUw, 16>(kp + nslot * kD, kD - 1, kPage - 1, kD - 1, gw * kUw, sub * 16, pfp);
               } else if constexpr (I8) {
@@ -395,7 +476,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             const int rp = rpos[r];
             esimd::simd_mask<kTile> dead = (ti + t0 > rp) | (ti >= nt);
             if (treeg) {  // a block slot that is not this row's ancestor or itself
-              const esimd::simd<int32_t, kTile> rel = ti + (t0 - p0);
+              const int tp0 = tree_ancm ? tree_p0 : p0;
+              const esimd::simd<int32_t, kTile> rel = ti + (t0 - tp0);
               esimd::simd<int32_t, kTile> rc = rel;
               rc.merge(esimd::simd<int32_t, kTile>(0), rel < 0);
               rc.merge(esimd::simd<int32_t, kTile>(31), rel > 31);
@@ -410,7 +492,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               dead |= ((esimd::simd<uint32_t, kTile>(bits) >> block) & 1u) == 0u;
             }
             if constexpr (FL) {
-              if (win > 0) dead |= ti + t0 <= rp - win;  // before the row's window
+              const int wp = wpos[r];
+              if (win > 0) dead |= ti + t0 <= wp - win;  // before the row's window (tree-depth exact)
             }
             sv.merge(esimd::simd<float, kTile>(-INFINITY), dead);
             const float mt = esimd::hmax<float>(sv);
@@ -550,7 +633,8 @@ template <int G, int QB, int D>
 sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_t *pos_word, const float *y, int ldy, bf16 *attn, FaTail tp) {
   constexpr int NI = (QB / 8) * G, kDc = D / 16, kPart = 8 * D + 16;
   constexpr bool kGate = D == 256;
-  const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB, W = blocks * hkv, whole = W - tp.tail, split = tp.split;
+  const int seg_m = g_fa_dec.seg_m;
+  const int hq = s.hq(), hkv = s.hkv(), blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB), W = blocks * hkv, whole = W - tp.tail, split = tp.split;
   const float *tbuf = tp.buf;
   const bool vrot = D == 256 && s.v_rot;  // int8-v4h: o rotated back per 32-dim block before the gate (vrot.hpp)
   const size_t items = static_cast<size_t>(tp.tail) * NI * 8;
@@ -558,8 +642,9 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
     const size_t id = it.get_global_id(0);
     if (id >= items) return;
     const int r = static_cast<int>(id % 8), i = static_cast<int>((id / 8) % NI), tu = static_cast<int>(id / (8 * NI));
-    const int g = whole + tu, blk = g / hkv, kvh = g % hkv, r0 = blk * QB;
-    const int nrows = m - r0 < QB ? m - r0 : QB;
+    const int g = whole + tu, blk = g / hkv, kvh = g % hkv;
+    const int r0 = seg_m > 0 ? blk * seg_m : blk * QB;
+    const int nrows = seg_m > 0 ? seg_m : (m - r0 < QB ? m - r0 : QB);
     const int rg = i / G, h = i % G, j = rg * 8 + r;
     if (j >= nrows) return;
     const int row = r0 + j, hh = kvh * G + h;
@@ -598,7 +683,7 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
         const float *pb = tbuf + (static_cast<size_t>(tu * split + sp) * NI + i) * kPart;
         ov += esimd::block_load<float, 16>(pb + dc * 128 + r * 16) * static_cast<float>(e[sp]);
       }
-      const esimd::simd<float, 16> a = esimd::simd<bf16, 16>(ov / L);
+      const esimd::simd<float, 16> a = L > 0.f ? esimd::simd<bf16, 16>(ov / L) : esimd::simd<bf16, 16>(0.f);
       if constexpr (kGate) {
         const float *gp = y + static_cast<size_t>(row) * ldy + hh * 2 * D + D;
         const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
@@ -752,6 +837,7 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const 
 
 sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
                                const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree) {
+  if (s.kv == QsaKv::i4) throw std::invalid_argument("gqa_attn_fa_decode: int4 KV is built for gqa_attn_fa_muse");
   if (tree && stride < kSegRec) throw std::invalid_argument("gqa_attn_fa_decode: a tree segment needs its record");
   if (s.head_dim != 256 || s.grp() != 6 || !s.gate || s.window > 0 || c.ring_pages > 0 || m < 1 || m > 16)
     throw std::invalid_argument("gqa_attn_fa_decode: grp 6 at head_dim 256 with the gate, 1..16 rows of one segment");
@@ -768,6 +854,65 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
 void gqa_attn_fa_set_tail(int mode) { g_tail_on = std::clamp(mode, 0, 2); }
 int gqa_attn_fa_tail() { return g_tail_on; }
 
+// Arch muse: 16 q heads per kv head (TP1/TP2) or 8 q heads per kv head (TP4 with pair-replicated KV) at head_dim 128,
+// no output gate (the caller applies sigmoid(gate_proj) with the merge's rounding), bf16, int8 or int4 KV; windowed
+// (window > 0, ring pages) or full NoPE; q / k already normed + roped.
+namespace {
+template <QsaKv KV, int G>
+sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
+                    bool windowed) {
+  constexpr int QB = 16;
+  // Split-K tail plan across all 32 Xe cores for both full and windowed ring layers (XEN_MUSE_LOC_SPLIT=0 disables windowed split).
+  static const bool loc_split = [] { const char *e = std::getenv("XEN_MUSE_LOC_SPLIT"); return !e || std::string(e) != "0"; }();
+  if (windowed && !loc_split) return attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, FaTail{});
+  const int seg_m = g_fa_dec.seg_m;
+  const int blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
+  const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, blocks * s.hkv());
+  sycl::event e = windowed ? attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp)
+                           : attn_fa<KV, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  if (tp.tail) e = attn_fa_merge<G, QB, 128>(q, s, m, pos_word, nullptr, 0, attn, tp);
+  return e;
+}
+}  // namespace
+
+sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
+                             gqa_bf16 *attn, bool windowed, const int32_t *tree_rec, const int32_t *seg_rec, int seg_m,
+                             const uint32_t *tree_ancm, const int32_t *tree_depths) {
+  if ((s.kv != QsaKv::bf16 && s.kv != QsaKv::i8 && s.kv != QsaKv::i4) || s.head_dim != 128 || (s.grp() != 16 && s.grp() != 8) || s.gate)
+    throw std::invalid_argument("gqa_attn_fa_muse: bf16, int8 or int4 KV, head_dim 128, 8 or 16 q heads per kv head, no gate");
+  if ((seg_rec != nullptr) != (seg_m > 0))
+    throw std::invalid_argument("gqa_attn_fa_muse: seg_rec and seg_m > 0 must be provided together");
+  if ((tree_ancm != nullptr) != (tree_depths != nullptr))
+    throw std::invalid_argument("gqa_attn_fa_muse: tree_ancm and tree_depths must be set together");
+  if (tree_ancm && (m < 1 || m > kWideTreeRows || seg_m > 0 || seg_rec != nullptr))
+    throw std::invalid_argument("gqa_attn_fa_muse: wide tree requires single-segment 1..32 rows");
+  if (seg_m > 0) {
+    if (seg_m > 16 || m < seg_m || (m % seg_m) != 0)
+      throw std::invalid_argument("gqa_attn_fa_muse: seg_m must be in 1..16 and divide m");
+    if (c.slot_pages <= 0)
+      throw std::invalid_argument("gqa_attn_fa_muse: multi-segment mode requires c.slot_pages > 0");
+  } else if (c.slot_pages) {
+    throw std::invalid_argument("gqa_attn_fa_muse: single-segment mode expects c.slot_pages == 0 (offset c.pages per slot)");
+  }
+  const int row_span = seg_m > 0 ? seg_m : m;
+  if (windowed && (s.window <= 0 || c.ring_pages < (s.window + row_span - 2) / kTile + 2))
+    throw std::invalid_argument("gqa_attn_fa_muse: a windowed layer needs its window and a ring of window + rows pages");
+  struct Guard {
+    Guard(int sp, const int32_t *tr, const int32_t *sr, int sm, const uint32_t *ta, const int32_t *td) {
+      g_fa_dec = FaDec{nullptr, sp, tr != nullptr || sr != nullptr || ta != nullptr, tr, sr, sm, ta, td};
+    }
+    ~Guard() { g_fa_dec = FaDec{}; }
+  } guard(seg_m > 0 ? c.slot_pages : 0, tree_rec, seg_rec, seg_m, tree_ancm, tree_depths);
+  if (s.grp() == 8) {
+    if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 8>(q, s, m, c, pos_word, qb, attn, windowed);
+    return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 8>(q, s, m, c, pos_word, qb, attn, windowed)
+                             : muse_fa<QsaKv::bf16, 8>(q, s, m, c, pos_word, qb, attn, windowed);
+  }
+  if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 16>(q, s, m, c, pos_word, qb, attn, windowed);
+  return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 16>(q, s, m, c, pos_word, qb, attn, windowed)
+                           : muse_fa<QsaKv::bf16, 16>(q, s, m, c, pos_word, qb, attn, windowed);
+}
+
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
   if (rows_per_group > 0) return rows_per_group;
   if (s.head_dim == 128) return 32;  // llama (grp 7) and flint (grp 8)
@@ -776,6 +921,7 @@ int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
 
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group, bool p_lo, int qk, const gqa_bf16 *sinks, const GqaPageSets *page_sets) {
+  if (s.kv == QsaKv::i4) throw std::invalid_argument("gqa_attn_fa: int4 KV is built for gqa_attn_fa_muse");
   if (c.slot_pages) throw std::invalid_argument("gqa_attn_fa: one slot (page table without slot stride)");
   if (page_sets) {
     if (s.head_dim != 256 || s.grp() != 6 || s.window > 0 || sinks || c.ring_pages > 0)

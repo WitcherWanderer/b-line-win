@@ -78,6 +78,8 @@ class StepModel {
   // Rows one sequence's verify segment may carry (the fed token + its drafts), <= max_rows(): a model whose kernels
   // hold fewer rows per sequence than per step refuses a longer segment, so every draft source stops one row short.
   virtual int seg_rows_max() const { return max_rows(); }
+  // Maximum linear-chain verify rows for a single-sequence (N == 1) copy-lookup step (0 = use seg_rows_max()).
+  virtual int lookup_seg_rows_max() const { return 0; }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
   // Optional model metadata; does not influence admission, matching or batching.
@@ -282,6 +284,8 @@ class StepModel {
   // them (begin() does too). 0 (the default): every slot owns capacity() tokens and kv_reserve always succeeds.
   virtual int64_t kv_pool_tokens() const { return 0; }
   virtual int64_t kv_free_tokens() const { return 0; }
+  // Without a pool: the tokens of context the slots hold now, for /metrics (-1 = not reported: no KV series).
+  virtual int64_t kv_fill_tokens() const { return -1; }
   virtual bool kv_reserve(int slot, int64_t tokens) { (void)slot, (void)tokens; return true; }
   virtual void kv_release(int slot) { (void)slot; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
@@ -332,6 +336,12 @@ class StepModel {
   virtual int64_t rope_tier_limit(int t) const { (void)t; return capacity(); }
   virtual void set_rope_tier(int slot, int t) { (void)slot, (void)t; }
   virtual bool prefix_strict() const { return draft_depth(1) > 0; }
+  // c829: prompt-chunk row skipping (the DeepSeek bridge's PF_SKIP cone, c793) leaves the rings of the skipped rows empty in a snapshot, so a snapshot
+  // is safe to resume only when the continuation is at least as long as the prompt that made it (the single-user path's rule, c809 PfxMark::n_src).
+  // snap_continue_ok(id, prompt_len): may snapshot id continue a prompt of prompt_len tokens? snap_min_len(): the model's snapshots carry that
+  // constraint, so in-flight prefix sharing (pc_leader) must not hold a waiting prompt shorter than the leader (a shorter one cannot use its snapshot).
+  virtual bool snap_continue_ok(int id, int64_t prompt_len) const { (void)id, (void)prompt_len; return true; }
+  virtual bool snap_min_len() const { return false; }
   // Snapshots from inside a prefill call. snap_inside(): the model can; snap_arm(slot,
   // pos) before the slot's next prefill call (pos a multiple of snap_align strictly inside it): the call also captures the
   // state at pos; snap_take() right after the call stores it (an id; -1 = the store is full: free one and ask again; -2 =
@@ -360,6 +370,9 @@ class StepModel {
   //   snap_restore_disk(slot, key): the snapshot's bytes come back from the store and the slot stands at its position,
   //     as after snap_restore. false = gone; the caller takes the cold path.
   virtual bool spill_on() const { return false; }
+  // Ephemeral Tier-2 store (e.g. in-process Host-RAM swap, --kv-spill-dir ram): no index.bin on disk and no
+  // shutdown flush (contents vanish on process exit).
+  virtual bool spill_ephemeral() const { return false; }
   virtual uint64_t spill_model_tag() const { return static_cast<uint64_t>(vocab()); }
   virtual void spill_clear() {}
   virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }
@@ -518,6 +531,10 @@ struct BatchConfig {
   // model's drafter pass of that step is skipped (its context deferred). Lossless: drafts only decide how many tokens a
   // verify keeps. 0 = off; else the match length (2..8).
   int lookup = 0;
+  // Lossless suffix/n-gram context copy lookup (--copy-lookup / XEN_MUSE_COPY_LOOKUP): flat multi-occurrence 4-gram
+  // index with backward suffix extension, cursor continuation, instant cold-hit gate, and adaptive long-span verify
+  // (up to StepModel::lookup_seg_rows_max() rows when N == 1). Lossless: every proposed token is verified identically.
+  bool copy_lookup = false;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
@@ -577,6 +594,7 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   const ModelInfo &model() const override { return cfg_.model; }
   bool ready() const override { return ready_bits_.load(std::memory_order_acquire) == 0; }
+  void drop_slot_cache(int slot) override;  // c809: runs on the loop thread; returns when the slot's cache is gone (a running slot is left alone)
   // Hold ready() false (/health -> 503) across backend startup phases outside warm_up() itself (e.g. bound-bucket
   // graph recording or auto KV-pool sizing).
   void set_warmup_pending(bool pending) {
@@ -660,6 +678,20 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
+    // Lossless context copy lookup (BatchConfig::copy_lookup): flat direct-mapped 4-gram table storing up to 4
+    // recent positions per bucket (zero per-insert heap allocs), plus cursor continuation and streak/cooldown state.
+    struct CopySlot {
+      uint32_t tag = 0;
+      int32_t pos[4] = {};
+      uint8_t n = 0;
+      uint8_t next = 0;
+    };
+    std::vector<CopySlot> cp_tab;
+    size_t cp_indexed = 0;
+    int32_t cp_src = -1;
+    int cp_streak = 0;
+    int cp_last_acc = 0;
+    int cp_cool = 0;
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -786,6 +818,9 @@ class BatchEngine final : public Engine {
   void lk_index(Req &r);
   void lk_score(Req &r);
   std::vector<int32_t> lk_propose(Req &r, int k);
+  // context copy lookup (BatchConfig::copy_lookup): flat 4-gram multi-occurrence index + longest backward suffix match
+  void cp_index(Req &r);
+  std::vector<int32_t> cp_propose(Req &r, int max_k, int &match_len, int32_t &src_pos);
   double spec_ms_[kSeqMax + 1][kDepthMax + 2] = {};  // EMA of a spec step's ms per (sequences, rows per sequence)
   static constexpr int kWarmSteps = 2;
   int step_n_[kSeqMax + 1][kDepthMax + 2];  // timed steps per shape; < 0: warm-up steps still to skip (constructor)
@@ -853,6 +888,9 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  std::vector<int> drops_;  // c809: slots whose cache another engine overwrites (drop_slot_cache)
+  uint64_t drop_req_ = 0, drop_done_ = 0;
+  std::condition_variable drop_cv_;
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

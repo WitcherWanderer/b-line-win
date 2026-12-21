@@ -20,7 +20,7 @@ variables.
 
 ## Native Windows build (b-line-win, 20 Dec 2026)
 
-Not part of nxtlvltech's B-Line. Based on B-Line v1.0.0 plus one later upstream commit.
+Not part of nxtlvltech's B-Line. Based on B-Line v1.4.1.
 
 - New `win/` folder: Windows stand-ins for the POSIX calls, a Schannel TLS client, a Windows image decoder, build and start
   scripts, tests. See [win/README.md](win/README.md).
@@ -29,6 +29,109 @@ Not part of nxtlvltech's B-Line. Based on B-Line v1.0.0 plus one later upstream 
   behaviour is meant to be unchanged, but this fork has not been compiled on Linux.
 - Upstream commit bd82075 (contributed by deriknel): faster prompt reading for Qwen4-35B-A3B on one card. Measured here at
   +12 to +14 % from 2K to 111K tokens, with identical greedy text and logprobs.
+- Muse-Glimmer 1.5 30B runs on Windows: its runtime is in the Windows build, with `win/serve-muse.ps1` and `win/prep-muse.py`.
+- `src/arch/muse/`: with `XEN_MUSE_QAT_FULL=1` the base pack may leave out the layer matrices, because the QAT pack has them.
+  1.6 GB of the 16 GB W4-g32 pack is then enough.
+
+## Muse-Glimmer-1.5-30B on Arc Pro B70: GPU preview (19 Dec 2026)
+
+The dense 30B model (`muse` arch) now runs on one Arc Pro B70 through the B-Line engine: W4 `ct_zp` g32 projections
+and head on the existing XMX kernels (our `muse-text-w4g32` pack, 16.11 GB), a new XMX attention wrapper for the
+gated GQA with the [Local, Local, Local, Global] x 13 pattern (sliding window 2048 + full NoPE global, RoPE local
+only), new small norm/SwiGLU/softcap kernels, bf16 KV, the checkpoint's chat template. See
+`docs/muse-gpu-preview.md` and `RELEASE-NOTES-muse-gpu-preview.md`.
+
+- `src/arch/muse`: `arch/engine_model/serve` (the `muse` engine model + server backend; registry wiring), the
+  `gqa_fa` windowed-layer call path (`gqa_attn_fa_muse`, G=16/D=128), `tools/muse-engine` (engine-path
+  parity/timing tool), `scripts/build-muse-gpu.sh` (standalone SYCL forward).
+- Measured on 1 x B70 (bf16 KV, chunk 256): **1,370-1,410 tok/s prefill at 4K, 1,302 at 32K; 23.7-25.3 tok/s decode**
+  at 4K/32K (28-29 short); parity vs the CPU w4g32 reference 24/24 greedy, 66/66 teacher-forced top-1, mean |dlogit|
+  0.027 (the W4A16 XMX floor).
+- Fixed: windowed layers ran whole groups and left the attention tail partial unset (NaN); they now call
+  `attn_fa<FL>` directly, full layers keep the tail split + merge.
+- Limits: one card only (no TP2), bf16 KV only (no int8/1M yet), no vision/DFlash-2/MTP/tool parser; w4g32 is a
+  plain RTN pack ("capital" -> Italy, identical on CPU and GPU); raw needle 853 tokens PASS, 5,533-token raw prompt
+  FAILS; pack not yet on HF.
+
+## NemoChonk on Arc Pro B60/B70: GPU preview (community port, 19 Dec 2026)
+
+NemoChonk-Nano-95B-A7B-Preview (`nemochonk` arch, build with `-DXENITHIUM_NEMOCHONK=ON`, off by default) runs on a
+pair of Arc Pro B70 or B60 cards: all 28 expert blocks on the cards (14 per B70) or the 20-block mixed layout, MXFP4
+experts via DPAS int8, Gated Delta Net and MQA attention on the XMX path, MTP and prefix cache. The implementation is
+**TanWeiXuan's community port** (`nemochonk-b60`, a B-Line branch based on v1.1.3; 88 commits), with 2 x B70
+measurements by **deriknel**; we merged it onto main (one conflict in `src/CMakeLists.txt`), fixed the two merge /
+device issues below, and measured it on our 2 x B70 pair. See `docs/nemo-gpu-preview.md` and
+`scripts/nemochonk/{README,RESULTS}.md`.
+
+- `src/arch/nemochonk`, `include/xenithium/arch/nemochonk`, `src/kernels` additions: the arch, host/worker, GDP
+  (linear attention), MQA attention, experts (DPAS int8 + MXFP4), router, wide residual, MTP, serve backend; registered
+  under `XENITHIUM_NEMOCHONK` (CMake option) so default builds are unchanged.
+- `scripts/nemochonk/`: pinned download + verify (TanWeiXuan's `nemo-nano-b60-int4-v1` release), `prepare.py`,
+  `bake_b70.py` (all 28 blocks on two B70s, +12.375 GiB), MTP sidecar preparation, bench jobs + lookup grader,
+  placement/prefix tests.
+- Two fixes from the merge: the tokenizer's `tekken` flag collided with the CPU preview's `o200k` pre-tokenizer (one
+  was renamed; raw-byte lookup for both), and the paired-card check accepts the PCI ids `0xe223` (B70) / `0xe211`
+  (B60) for runtimes that report the card by PCI id only.
+- Measured on our 2 x B70 pair (octo, 19 Dec): all-28 INT8 dense, FP16 KV: **998.7 tok/s prefill / 66.1 tok/s decode**
+  at 512+64; 837.8 / 62.5 at 4096+128; 810.9 / 62.5 at 7680; 762.0 / 58.7 at 32256+512; BF16 dense 904.9 / 46.2 at
+  512. Lookups 3/3 at 7,680 and 32,256. The community's 2 x B60 numbers are in `scripts/nemochonk/RESULTS.md`.
+- Tests: `xenithium-test-nemochonk-host`, `-gdp`, `-kv`, `-mtp` pass; `-experts` on the real all-28 weights passes;
+  `-prefix` with the MTP sidecar passes (depth 1/2/3); `xenithium-test-model` and `xenithium-test-tokenizer` pass;
+  `tests/install/test-docs.py` passes.
+- Limits: two cards only in this preview (no 1-card/4-card EP4 path yet); text only, one sequence per slot; the
+  checkpoint is the community INT4-g128 conversion; `XEN_NEMO_TP_HEAD=1` with `XEN_NEMO_MTP_GPU=1` was ~200x slow on
+  our pair (leave TP_HEAD off); INT8 dense is a quality-changing experiment (+1.50 %/+2.02 % BF16, +2.45 %/+1.65 %
+  INT8 perplexity vs an approximate MXFP4 GGUF reference on 89 code / 99 prose tokens). Licence: Mistral 5 Ecosystem
+  Open-Weight License, weights not re-hosted.
+
+## Muse-Glimmer-1.5-30B: CPU preview (unreleased, M1)
+
+An unofficial text-only CPU/host port of Meta's Muse-Glimmer-1.5-30B (`muse` arch): loader, tokenizer mode and
+F32 forward, with greedy decode and a standalone binary; **no Intel Arc kernels, no server path, no vision, no
+DFlash-2 drafter** yet. See `docs/muse-glimmer.md`.
+
+- `src/arch/muse`, `include/xenithium/arch/muse`: config (the 52-layer `[L,L,L,G]` pattern), checkpoint reader for
+  Meta's INT4 `fractional_q4` (group 256, fp16 scale/offset) and BF16 safetensors, and the host forward (gated
+  GQA, 2048 sliding-window local layers with RoPE + NoPE global layers, centered RMSNorm, SwiGLU, tanh-softcapped
+  lm_head). AVX2/FMA matvec kernels with runtime dispatch and a scalar fallback.
+- `src/text/tokenizer.cpp`: new GPT-4o/o200k pre-tokenizer mode for Muse-Glimmer's `tokenizer.json` (digit runs of
+  1-3, ` ?[^\s\p{L}\p{N}]+[\r\n/]*` punctuation runs, `ignore_merges`); golden `tests/data/tokenizer_golden_muse.json`
+  (859 cases, 64,793 tokens, 0 mismatches against the HF tokenizer) in `tests/test_tokenizer.cpp`.
+- `tools/muse-forward`: `xenithium-muse-forward` (standalone build script; also a CMake target on a full build),
+  `ref_dump_hf.py` (reference dumps from Hugging Face transformers) and `llama_dump.cpp` (llama.cpp Q4_K
+  reference dumper), `prompts.tsv`; `tests/muse_ref.py` (NumPy reference, tiny fixture, dump comparison);
+  `tests/test_muse_host.cpp` + `tests/data/muse` (tiny INT4/BF16 fixtures, golden).
+- Parity: BF16 checkpoint vs HF transformers F32 — 480/480 greedy tokens on 10 prompts, all-row mean |Δlogit|
+  7.6e-6; INT4 checkpoint vs llama.cpp Q4_K GGUF — 6/10 prompts 48/48, the rest top-2 near-ties (gaps
+  0.043–0.090), teacher-forced mean |Δ| 0.097. Details in `docs/muse-glimmer.md`.
+- Not verified on cards (none used); the sizing and quant plan for the Arc fast path are in the doc.
+
+## 1.1.0 (unreleased)
+
+DeepSeek-V4.1-Flash-1214 is built in: our compact quant on 4 Arc Pro B70 cards (every expert in VRAM, DeepSeek's Engram tables in RAM), installed with
+`scripts/bline-ctl.sh models install deepseek41-flash-1214-iq`, started with `XEN_MODEL_ENV=deepseek41-flash-1214-iq scripts/start-server.sh`, served through the same OpenAI API,
+`/ui` chat and agent as every other model, with parallel tool calls. See `docs/deepseek.md`. Nothing changes for the other models.
+
+- `src/arch/ds41`, `src/arch/deepseek41`, `src/kernels/ds41`, `tools/ds41_*`, `docs/ds41`: the DeepSeek-V4.1 engine tree (loader, 4-stage pipeline, CPU experts, Engram, indexer, fused hc, grouped MoE,
+  the compact IQ expert kernels behind `XEN_DS41_IQ_LIB`), brought over from the ds41 line; device code is default off or env-switched.
+- `tools/ds41_serve`: the engine process (`xenithium-ds41-1214-iq` for the compact quant, `xenithium-ds41-1214` for DeepSeek's own fp4 experts); CMake targets of the same names.
+- `RemoteGenEngine` (`src/core/remote_gen_engine.cpp`) + `Backend::make_engine`: B-Line's server fronts the engine process over loopback (`XEN_DS41_ENGINE`).
+- Tokenizer: loads DeepSeek's `tokenizer.json` (empty-Sequence normalizer, BOS / EOS / PAD in both vocab and added tokens, its own third Split pattern); ids equal the Hugging Face tokenizer's.
+- Chat format `dsv41`: control tokens only are spans of their own (as DeepSeek's `tokenize_prompt`); goldens from the 1214 encoder; parallel-call parser stress.
+- Installer and model menu: catalog entry `deepseek41-flash-1214-iq` (needs 4 cards on one PCIe root complex, 206 GiB RAM, about 328 GiB disk; said before anything is changed), `scripts/install-ds41.sh`,
+  `scripts/start-ds41.sh`. Our quant is placed from a local folder (`--quant-from`, after you download it from `nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ`) by `scripts/ds41-place.py`; DeepSeek's Engram files are linked from
+  your folder or fetched by sha256 from DeepSeek-AI's repository (never re-hosted). The launcher picks 4 cards on one root complex and refuses direct exchange across root
+  complexes (`XEN_DS41_P2P=host` by hand only). The preset carries the measured engine switch set (TP4 trunk, 4-way experts, peer exchange, lean memory, Q8 head, DSpark k=3).
+- `scripts/ds41-smoke.sh` / `ds41-smoke.py`: the installer's last step: starts engine + server, checks answers, streaming, a tool call, determinism and that drafting gives
+  exactly the plain tokens, then stops both. `scripts/ds41-release-doc.py`: the speed and settings tables of `docs/deepseek.md`, copied only from our test logs.
+- Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `src/server/messages.cpp`): stateless, over the chat path like
+  `/v1/responses`, so Anthropic-API coding tools (Claude Code, the `anthropic` SDKs) can use the served model with no proxy: text, images, tool use
+  (`tool_use` / `tool_result` blocks, `tool_choice` auto / any / tool / none), streaming events, thinking blocks (`thinking` enabled with a budget /
+  adaptive / disabled, `output_config.effort` mapped to the model's efforts). The key check also takes the `x-api-key` header. `max_tokens` past the
+  context room or the server's output cap is shortened to it (a stop at the context's end says `model_context_window_exceeded`); a prompt with no room
+  left is the API's "prompt is too long". Not served: prefill (a final assistant message), Anthropic-defined tools (web search, bash, text editor,
+  computer use), PDF documents, MCP connectors, message batches.
+- Host gates: 56 in 1.0.0, 81 now (the DeepSeek ones: tokenizer and chat prompt ids against the reference, parallel tool calls end to end, the bridge, the installer and launcher); what still has to run on cards is listed in `docs/deepseek-card-checks.md`.
 
 ## 1.0.0 (13 Dec 2026, Eastern)
 

@@ -13,6 +13,9 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/util/wsl.hpp"
+#include <cstdlib>
+#include <string_view>
 
 namespace xenithium::load {
 
@@ -392,8 +395,22 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
       }
     }
   }
+  const char *lp_env = std::getenv("XEN_LOW_PIN");
+  const bool low_pin = (lp_env && lp_env[0] != '\0') ? (std::string_view(lp_env) != "0") : util::wsl_mode();
+  constexpr size_t kBounceBytes = 32ull << 20;
+  std::vector<std::vector<uint8_t>> heap_stage;
   std::vector<uint8_t *> stage(static_cast<size_t>(C) * 2, nullptr);
-  for (auto &p : stage) p = static_cast<uint8_t *>(fab_.alloc_host(std::max<size_t>(max_group, kAlign)));
+  uint8_t *bounce = nullptr;
+  if (low_pin) {
+    heap_stage.resize(stage.size());
+    for (size_t si = 0; si < stage.size(); ++si) {
+      heap_stage[si].resize(std::max<size_t>(max_group, kAlign));
+      stage[si] = heap_stage[si].data();
+    }
+    if (max_group > 0) bounce = static_cast<uint8_t *>(fab_.alloc_host(std::min<size_t>(std::max<size_t>(max_group, kAlign), kBounceBytes)));
+  } else {
+    for (auto &p : stage) p = static_cast<uint8_t *>(fab_.alloc_host(std::max<size_t>(max_group, kAlign)));
+  }
 
   // ---- pipeline over groups ----
   model::BufferPool pool;
@@ -581,14 +598,19 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               // words as ct; scales to fp16 (bf16 sources must convert exactly); zero points from the [n/8][k/32] words
               const int64_t words = it2.cols / 8, gs = it2.cols / it2.G, src_gs = src_cols / it2.G, g0 = it2.col0 / it2.G;
               int64_t inexact = 0;
+              size_t i = 0;
+              int64_t rbase = 0;
+              while (i < it2.src_rows.size() && r0 >= rbase + (it2.src_rows[i].second - it2.src_rows[i].first)) {
+                rbase += it2.src_rows[i].second - it2.src_rows[i].first;
+                ++i;
+              }
               for (int64_t r = r0; r < r1; ++r) {
-                int64_t rr = r;
-                size_t i = 0;
-                while (rr >= it2.src_rows[i].second - it2.src_rows[i].first) {
-                  rr -= it2.src_rows[i].second - it2.src_rows[i].first;
+                while (i < it2.src_rows.size() && r >= rbase + (it2.src_rows[i].second - it2.src_rows[i].first)) {
+                  rbase += it2.src_rows[i].second - it2.src_rows[i].first;
                   ++i;
                 }
-                const size_t sr = static_cast<size_t>(it2.src_rows[i].first + rr);
+                if (i >= it2.src_rows.size()) throw std::logic_error("dense store: ct_zp slice row out of range");
+                const size_t sr = static_cast<size_t>(it2.src_rows[i].first + (r - rbase));
                 std::memcpy(&ctw[ii][static_cast<size_t>(r * words)], buf.data(*it2.src_t[i]) + (sr * (src_cols / 8) + it2.col0 / 8) * 4,
                             static_cast<size_t>(words) * 4);
                 const auto *ps = reinterpret_cast<const uint16_t *>(buf.data(*it2.src_s[i])) + sr * src_gs + g0;
@@ -773,8 +795,18 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           for (const Item &it : groups[g])
             if (it.card == c) bytes = std::max(bytes, it.off + it.bytes);
           if (!bytes) continue;
-          fab_.copy(c).copy_batch(chunked(blocks[g][static_cast<size_t>(c)], stage[static_cast<size_t>(c) * 2 + slot], bytes), false);
-          inflight[c] = slot;
+          if (low_pin) {
+            const uint8_t *src = stage[static_cast<size_t>(c) * 2 + slot];
+            uint8_t *dst_dev = blocks[g][static_cast<size_t>(c)];
+            for (size_t off = 0; off < bytes; off += kBounceBytes) {
+              const size_t n = std::min<size_t>(kBounceBytes, bytes - off);
+              std::memcpy(bounce, src + off, n);
+              fab_.copy(c).copy(dst_dev + off, bounce, n, true);
+            }
+          } else {
+            fab_.copy(c).copy_batch(chunked(blocks[g][static_cast<size_t>(c)], stage[static_cast<size_t>(c) * 2 + slot], bytes), false);
+            inflight[c] = slot;
+          }
         }
         stats_.h2d_wait_s += secs(t0);
       }
@@ -785,10 +817,18 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
     stats_.h2d_wait_s += secs(t0);
   } catch (...) {
     for (int c = 0; c < C; ++c) fab_.copy(c).wait();
-    for (auto *p : stage) fab_.release(p);
+    if (low_pin) {
+      if (bounce) fab_.release(bounce);
+    } else {
+      for (auto *p : stage) fab_.release(p);
+    }
     throw;
   }
-  for (auto *p : stage) fab_.release(p);
+  if (low_pin) {
+    if (bounce) fab_.release(bounce);
+  } else {
+    for (auto *p : stage) fab_.release(p);
+  }
   stats_.total_s = secs(t_all);
 }
 
