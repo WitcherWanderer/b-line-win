@@ -156,7 +156,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 
 ---
 
-## Hardware &amp; Platforms
+## Hardware & Platforms
 
 - **Recommended GPUs:** 1×, 2×, or 4× **Intel Arc Pro B70 / B65 (32 GB)** or **B60 (24 GB)** on Linux 7.0+ (`xe` driver), NEO `26.44`, oneAPI `2026.2+`.
 - **12–16 GB Cards (Experimental):** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)).
