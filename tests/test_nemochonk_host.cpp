@@ -473,16 +473,46 @@ static void check_dblaze_16row_gpusample() {
 
   // Check resolve_dflash_depth for --drafter-depth and --drafter-tree-wide (11..15 and clamp above 15).
   {
+    // Zero-flag NemoChonk MoE-optimal defaults: tree=7, wide=7, cut=0.25, depth=7 (avoids wide=15/cut=0.02 cliff)
+    serve::Options z;
+    check(arch::nemochonk::resolve_dflash_tree(z) == 7, "zero-flag default tree == 7");
+    check(arch::nemochonk::resolve_dflash_tree_wide(z) == 7, "zero-flag default tree_wide == 7");
+    check(arch::nemochonk::resolve_dflash_depth(z) == 7, "zero-flag default depth == 7");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "zero-flag default cut == 0.25");
+
+    // Explicit --drafter-tree 0 disables tree mode and keeps global chain cut default (0.02)
+    {
+      serve::Options c;
+      c.drafter_tree = 0;
+      c.drafter_tree_explicit = true;
+      check(arch::nemochonk::resolve_dflash_tree(c) == 0, "explicit --drafter-tree 0 disables tree");
+      check(std::fabs(arch::nemochonk::resolve_dflash_cut(c) - 0.02) < 1e-9, "chain mode keeps default cut 0.02");
+      c.drafter_cut = 0.0;
+      c.drafter_cut_explicit = true;
+      check(std::fabs(arch::nemochonk::resolve_dflash_cut(c)) < 1e-9, "explicit --drafter-cut 0.0 honored");
+    }
+
+    // Explicit CLI overrides must always win
     serve::Options o;
     o.drafter_depth = 0;
     o.drafter_tree_wide = 11;
+    o.drafter_tree_wide_explicit = true;
     check(arch::nemochonk::resolve_dflash_depth(o) == 11, "tree-wide 11 -> depth 11 (12 rows)");
     o.drafter_tree_wide = 15;
-    check(arch::nemochonk::resolve_dflash_depth(o) == 15, "tree-wide 15 -> depth 15 (16 rows)");
+    o.drafter_cut = 0.02;
+    o.drafter_cut_explicit = true;
+    check(arch::nemochonk::resolve_dflash_depth(o) == 15, "explicit tree-wide 15 -> depth 15 (16 rows)");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(o) - 0.02) < 1e-9, "explicit cut 0.02 honored");
+    o.drafter_cut = 0.0;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(o)) < 1e-9, "explicit cut 0.0 honored in tree mode");
     o.drafter_tree_wide = 24;
     check(arch::nemochonk::resolve_dflash_depth(o) == 15, "tree-wide >15 clamped to 15 (16 rows)");
     o.drafter_depth = 9;
     check(arch::nemochonk::resolve_dflash_depth(o) == 9, "explicit --drafter-depth wins over tree-wide");
+    check(arch::nemochonk::resolve_dflash_tree(o) == 0, "explicit --drafter-depth without --drafter-tree uses chain");
+    o.drafter_tree = 7;
+    o.drafter_tree_explicit = true;
+    check(arch::nemochonk::resolve_dflash_tree(o) == 7, "explicit --drafter-tree 7 honored alongside --drafter-depth");
     o.drafter_int4 = 1;
     check(arch::nemochonk::resolve_dflash_dense_bytes(o) == 4, "--drafter-int4 1 maps to dense_bytes=4 (INT4 RTN)");
     o.drafter_int4 = 0;

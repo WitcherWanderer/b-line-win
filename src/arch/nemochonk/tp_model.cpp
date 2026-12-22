@@ -6881,7 +6881,7 @@ public:
     const uint64_t card0_vram = fab_->device(0).get_info<sycl::info::device::global_mem_size>();
     const bool b70_b4096_ok = (card0_vram >= (28ull << 30)) &&
                               (C_ >= 4 || (num_slots_ == 1 && ctx_ <= 262144 && kv_mode_ != arch::nemochonk::KvMode::fp16));
-    const int def_batch = (C_ == 1) ? 128 : (b70_b4096_ok ? 4096 : (card0_vram >= (28ull << 30) ? 2048 : 512));
+    const int def_batch = (C_ == 1) ? 128 : (b70_b4096_ok ? 4096 : (card0_vram >= (28ull << 30) ? 2048 : (card0_vram >= (20ull << 30) ? 1024 : 512)));
     batch_ = env_int("XEN_NEMO_BATCH", def_batch, 1, 4096);
     const int max_dsa_tile = (ctx_ > 262144) ? 16 : ((card0_vram >= (28ull << 30) && dsa_xmx_) ? 256 : kDsaSeg);
     dsa_tile_ = std::min(batch_, max_dsa_tile);
