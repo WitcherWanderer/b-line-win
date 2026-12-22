@@ -110,7 +110,7 @@ cmake --build build --target bline-server xenithium-nemochonk xenithium-test-nem
 
 ## 4. Launch Commands (Zero Hidden Env Vars Required)
 
-In `v1.4.4`, Wide-Tree (`tree=7, tree_wide=7`, `cut=0.30` on `TP1`/`TP2` and `0.25` on `TP4`), on-load INT4 drafter + `HEAD_W4`, zero-atomic `TpGpuSampler`, XMX prefill (`MXFP4`, `IQ3_S`/`IQ2_S`, `DSA`, `GDP`), INT8 wire, and VRAM-safe auto prefill batching (`4096` / `2048` on B70, `1024` on B60) are all **enabled by default**.
+In `v1.4.4`, Wide-Tree (`TP1/TP2`: `tree=7, tree_wide=5, cut=0.08`; `TP4`: `tree=7, tree_wide=7, cut=0.25`), on-load INT4 drafter + `HEAD_W4`, 256-bin/1-DMA `TpGpuSampler`, fused small-row MXFP4 MoE + ESIMD streams/wht64/128-GRF DSA decode, XMX prefill (`MXFP4`, `IQ3_S`/`IQ2_S`, `DSA`, `GDP`), INT8 wire, and VRAM-safe auto prefill batching (`4096` / `2048` on B70, `1024` on B60) are all **enabled by default**.
 
 ### 4× Arc Pro B70 (`TP4`) with `DBlaze-2 V2` (`212.9 tok/s` solo `T=1.0`, `580 tok/s` @ `C=8`, `1M` Capable)
 ```bash
@@ -134,7 +134,7 @@ build/bline-server \
   --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
   --lookup 0 --graphs 1 --warmup 1
 ```
-*(Pass `--drafter-cut 0.25` to override the `TP2` `0.30` default; pass `--drafter-tree 0 --drafter-depth 5` to force chain mode; omit `--drafter-model` and pass `--mtp-depth 3` for built-in MTP-3; pass `--drafter 0` for plain decode.)*
+*(Pass `--drafter-cut 0.25 --drafter-tree-wide 7` to override the `TP2` `wide=5, cut=0.08` default; pass `--drafter-tree 0 --drafter-depth 5` to force chain mode; omit `--drafter-model` and pass `--mtp-depth 3` for built-in MTP-3; pass `--drafter 0` for plain decode.)*
 
 ### 2× Arc Pro B60 (`24 GB`) Mixed Pack (`115.7 tok/s` `T=1.0`, `128K` Prefill `2,921 tok/s` in `<= 22.8 GiB/card`)
 ```bash

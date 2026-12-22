@@ -880,6 +880,16 @@ k::DsTreeNoise ds_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseR
   }
   return {};
 }
+
+k::DfTreeNoise df_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseRec *rec) {
+  switch (mode) {
+    case DFlashOptions::TreeNoise::off: return {};
+    case DFlashOptions::TreeNoise::always: return {rec};
+    case DFlashOptions::TreeNoise::by_temperature:
+      return {rec, 1.0f / static_cast<float>(kTreeNoiseFromTemperature)};
+  }
+  return {};
+}
 }  // namespace
 
 // Every GPU operation of a pass (pass() fills the pinned words first). Recorded into graphs, or run directly with
@@ -1062,7 +1072,8 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       const int vmap_n = static_cast<int>(vocab_map_h_.size());
       if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
-                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n);  // DFlash 2's auto 1
+                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n,
+                   df_tree_noise(opt_.tree_noise, cd.noise));  // DFlash 2's auto 1 + DICE coupled tree noise
       else
         k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise, vocab_map_d_, vmap_n);
     }

@@ -2002,6 +2002,7 @@ sycl::queue *Model::card0_queue() {
   return impl->queues.empty() ? nullptr : &impl->queues[0];
 }
 bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  if (tp_impl) return tp_impl->verifies_trees(slots, rows);
   (void)slots; (void)rows;
   return false;
 }
