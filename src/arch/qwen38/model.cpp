@@ -496,6 +496,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // the W4A16 routed experts by 32-row block (moe_rows_gu.cpp)
         mr.blk = static_cast<int32_t *>(dev(z.blk * 4));
         mr.blk_n = static_cast<int32_t *>(dev(64));
+        mr.gu_pair = util::env_flag("XEN_MOE_GU_PAIR");  // back to the pair gate_up kernel at 512 columns (the same bits)
         mr.h = static_cast<bf16 *>(dev(z.h * 2));
         mr.y = static_cast<k::moe_bf16 *>(dev(z.y * 2));
         mr.sgu = static_cast<float *>(dev(z.sgu * 4));

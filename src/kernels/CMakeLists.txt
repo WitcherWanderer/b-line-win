@@ -18,7 +18,8 @@ xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
   XL      gdn_scan.cpp gdn_core16.cpp nemo_gdp_xmx.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp
+  # moe_rows_gu_split.cpp stays at 128 GRF: its 64-thread work-group is a whole Xe core's threads at 128 GRF (none at 256)
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_rows_gu_split.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp
   REF     moe_cpu.cpp)
 xenithium_kernel_family(residual
