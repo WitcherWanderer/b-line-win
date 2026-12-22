@@ -916,6 +916,7 @@ void Model::pf_group_attention(int lane, int layer) {
         rs.pos = opt_.gdn_scan ? static_cast<int>(mb.pos) : -1;
         k::GdnRowsScratch ms = sc;
         ms.yq += rel * ldy;  // the member's rows of the group's qkvz
+        if (ms.yq16) ms.yq16 += rel * ldy;
         ms.y += rel * VW;    // and of the gated rows the group's out stage reads
         if (R.gdn_owner) {   // the member's rows of the owners' a | b dots (stride nc_ * abn)
           ms.ab_in = K.pf.gx_ab + (static_cast<size_t>(mb.r0) * nc_ + static_cast<size_t>(c)) * abn;

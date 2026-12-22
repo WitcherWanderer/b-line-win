@@ -533,6 +533,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         const auto z = k::gdn_rows_sizes(gsh, gs_.w[c][gs_.layers.front()].qkvz.n, R);
         auto &g = K.pf.gdn;
         g.yq = static_cast<float *>(dev(z.yq * 4));
+        g.yq16 = reinterpret_cast<bf16 *>(g.yq);  // the int8 qkvz stores bf16 here (gdn_rows reads it rounded either way)
         g.ab = static_cast<float *>(dev(z.ab * 4));
         g.cv = static_cast<float *>(dev(z.cv * 4));
         g.qn = static_cast<float *>(dev(z.qk * 4));
