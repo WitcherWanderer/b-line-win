@@ -4228,9 +4228,17 @@ struct CardState {
 
   std::array<TpBlock, 40> blocks;
 
+  // Counting mode: alloc() adds up what it would take (in the driver's 64 KiB pages) and allocates nothing.
+  bool count_only = false;
+  size_t counted = 0;
+
   template <class T> T *alloc(size_t n) {
     if (n == 0)
       return nullptr;
+    if (count_only) {
+      counted += (n * sizeof(T) + 65535) / 65536 * 65536;
+      return nullptr;
+    }
     auto *p = sycl::aligned_alloc_device<T>(4096, n, *q);
     if (!p)
       throw std::bad_alloc();
@@ -6919,10 +6927,10 @@ public:
     const bool b70_b4096_ok = (card0_vram >= (28ull << 30)) &&
                               (C_ >= 4 || (num_slots_ == 1 && ctx_ <= 262144 && kv_mode_ != arch::nemochonk::KvMode::fp16));
     const int def_batch = (C_ == 1) ? 128 : (b70_b4096_ok ? 4096 : (card0_vram >= (28ull << 30) ? 2048 : (card0_vram >= (20ull << 30) ? 1024 : 512)));
+    // The most rows this card class runs; fit_batch below lowers it to the memory that is really free.
     batch_ = env_int("XEN_NEMO_BATCH", def_batch, 1, 4096);
+    const bool batch_pinned = std::getenv("XEN_NEMO_BATCH") != nullptr;
     const int max_dsa_tile = (ctx_ > 262144) ? 16 : ((card0_vram >= (28ull << 30) && dsa_xmx_) ? 256 : kDsaSeg);
-    dsa_tile_ = std::min(batch_, max_dsa_tile);
-    copy_max_rows_ = std::min(16, batch_);
 
     cs_.clear();
     for (int c = 0; c < C_; ++c)
@@ -6933,7 +6941,6 @@ public:
     const size_t gdp_ch = size_t(lh_gdp) * (4 * kGdpKey + 3 * kGdpVal);
     const size_t gdp_qkvg_n = gdp_ch + size_t(lh_gdp) * kGdpVal;
     const size_t gdp_ab_np = ((4 * lh_gdp + 15) / 16) * 16;
-    const size_t gdp_gram_n = size_t((batch_ + 3) / 4) * lh_gdp * (12 + 4) * 12;
 
     const bool pair_dir = (C_ == 4 && fab_->pair_direct_peer());
     for (int c = 0; c < C_; ++c) {
@@ -6942,8 +6949,6 @@ public:
       S.C = C_;
       S.ctx = ctx_;
       S.num_slots = num_slots_;
-      S.dsa_tile = dsa_tile_;
-      S.batch = batch_;
       S.vpc = vpc_;
       S.max_head_rows = max_head_rows_;
       S.kv_mode = kv_mode_;
@@ -6968,6 +6973,20 @@ public:
       build_tree_masks(nullptr, kMaxTreeVerifyRows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
       S.q->memcpy(S.tree_parent_d, tree_parent_h_.data(), kMaxTreeVerifyRows * sizeof(int32_t));
       S.q->memcpy(S.tree_mask_d, tree_mask_h_.data(), kMaxTreeVerifyRows * sizeof(uint32_t));
+      S.head_x_f32 = S.alloc<float>(size_t(max_head_rows_) * kDim);
+      S.head_x_bf16 = S.alloc<bf16>(size_t(max_head_rows_) * kDim);
+      S.logits_d = S.alloc<float>(size_t(max_head_rows_) * vpc_);
+      S.pick_scratch = S.alloc<int>(size_t(max_head_rows_) * (vpc_ / 256));
+      S.winners_d = S.alloc<Winner>(static_cast<size_t>(max_head_rows_));
+      S.winners_host = static_cast<Winner *>(fab_->alloc_host(size_t(max_head_rows_) * sizeof(Winner)));
+      ensure(S.winners_host != nullptr, "winners_host alloc_host failed");
+    }
+
+    // Everything on a card that grows with batch_. Runs twice: counting (fit_batch), then for real.
+    auto alloc_batch_scratch = [&](CardState &S) {
+      const size_t gdp_gram_n = size_t((batch_ + 3) / 4) * lh_gdp * (12 + 4) * 12;
+      S.dsa_tile = dsa_tile_;
+      S.batch = batch_;
       S.emb_d = S.alloc<bf16>(size_t(batch_) * kDim);
       S.streams = S.alloc<float>(size_t(batch_) * kDim * 3);
       S.x = S.alloc<float>(size_t(batch_) * kDim);
@@ -7039,15 +7058,68 @@ public:
       if (dsa_xmx_)
         S.dsa_bm = S.alloc<uint32_t>(size_t(dsa_tile_) * static_cast<size_t>((ctx_ + 15) / 16));
       S.dsa_sel = S.alloc<int32_t>(size_t(dsa_tile_) * (kDsaTop + 1));
+      if (dflash_)
+        S.df_ykv = S.alloc<float>(size_t(batch_) * 2 * size_t(dflash_->config().kv_heads / C_) * 128);
+    };
 
-      S.head_x_f32 = S.alloc<float>(size_t(max_head_rows_) * kDim);
-      S.head_x_bf16 = S.alloc<bf16>(size_t(max_head_rows_) * kDim);
-      S.logits_d = S.alloc<float>(size_t(max_head_rows_) * vpc_);
-      S.pick_scratch = S.alloc<int>(size_t(max_head_rows_) * (vpc_ / 256));
-      S.winners_d = S.alloc<Winner>(static_cast<size_t>(max_head_rows_));
-      S.winners_host = static_cast<Winner *>(fab_->alloc_host(size_t(max_head_rows_) * sizeof(Winner)));
-      ensure(S.winners_host != nullptr, "winners_host alloc_host failed");
-    }
+    // Largest batch whose scratch fits what the weights, the KV cache and the drafter left free on every card, less
+    // vram_reserve_gib and what still loads after it. Slots and context decide that as much as the card's size does.
+    auto fit_batch = [&] {
+      auto set_batch = [&](int rows) {
+        batch_ = rows;
+        dsa_tile_ = std::min(rows, max_dsa_tile);
+        copy_max_rows_ = std::min(16, rows);
+      };
+      set_batch(batch_);
+      constexpr double kMiB = 1048576.0;
+      std::vector<double> room(static_cast<size_t>(C_));
+      bool known = !batch_pinned;
+      for (int c = 0; c < C_ && known; ++c) {
+        const auto vs = l0::vram_state(loader_->info(fab_->rank_index(static_cast<size_t>(c))));
+        known = vs.ok;
+        double later = cfg.vram_reserve_gib * 1024.0 + (c == 0 ? cfg.card0_later_gib * 1024.0 : 0.0);
+        if (cfg.dflash_dir.empty() && !cfg.mtp.empty())  // the MTP sidecar: weights over the cards, its KV on each
+          later += 1.72 * 1024.0 / C_ +
+                   double(num_slots_) * ctx_ * double(arch::nemochonk::cache_bytes(kv_mode_)) / kMiB;
+        room[static_cast<size_t>(c)] = double(vs.free) / kMiB - later;
+      }
+      for (const int most = batch_; known;) {
+        bool fits = true;
+        double need = 0.0;
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
+          S.count_only = true;
+          S.counted = 0;
+          alloc_batch_scratch(S);
+          S.count_only = false;
+          need = double(S.counted) / kMiB;
+          if (dflash_ && C_ > 1)
+            need += double(kernels::pair_rows_wire_words(batch_, kDim, C_)) * 4.0 / kMiB;
+          fits = fits && need <= room[static_cast<size_t>(c)];
+        }
+        if (fits) {
+          if (batch_ < most)
+            std::fprintf(stderr, "NemoChonk: prompt batch %d instead of %d (%.0f MiB of buffers a card) to fit the free VRAM\n",
+                         batch_, most, need);
+          break;
+        }
+        // Starting anyway means an engine reset at the first large request, not an allocation error.
+        if (batch_ <= 128) {
+          char msg[256];
+          std::snprintf(msg, sizeof msg,
+                        "%d slots of %d tokens leave too little VRAM: the smallest prompt batch needs %.0f MiB a card, the "
+                        "tightest card has %.0f. Lower --slots or --context, or use --vision-cpu 1 (XEN_NEMO_BATCH=N skips "
+                        "this check)",
+                        num_slots_, ctx_, need, std::max(0.0, *std::min_element(room.begin(), room.end())));
+          ensure(false, msg);
+        }
+        set_batch(std::max(128, batch_ / 2));
+      }
+      for (auto &S : cs_)
+        alloc_batch_scratch(S);
+      emb_host_pinned_ = static_cast<uint16_t *>(fab_->alloc_host(size_t(batch_) * kDim * sizeof(uint16_t)));
+      ensure(emb_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
+    };
 
     if (C_ > 1) {
       for (int c = 0; c < C_; ++c) {
@@ -7080,9 +7152,8 @@ public:
     for (int i = 0; i < 40; ++i) { if (cs_[0].blocks[static_cast<size_t>(i)].is_dsa) ++n_dsa; else ++n_gdp; }
     ensure(n_dsa == 8 && n_gdp == 32, "expected exactly 8 DSA and 32 GDP blocks");
     ensure(emb_table_ != nullptr, "missing token_embd.weight");
-    emb_host_pinned_ = static_cast<uint16_t *>(fab_->alloc_host(size_t(batch_) * kDim * sizeof(uint16_t)));
     pos_host_pinned_ = static_cast<int32_t *>(fab_->alloc_host(4 * sizeof(int32_t)));
-    ensure(emb_host_pinned_ != nullptr && pos_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
+    ensure(pos_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
 
     cap_tap_of_.fill(-1);
     for (int j = 0; j < 5; ++j)
@@ -7115,7 +7186,7 @@ public:
       dop.vocab = 0; // share full 262,144 target lm_head (0 GiB duplicate VRAM)
       dop.slots = num_slots_;
       dop.rows = 16;
-      dop.prefill_rows = batch_;
+      dop.prefill_rows = batch_; // the ceiling: fit_batch runs once the drafter is on the cards
       dop.ctx_defer = cfg.dflash_defer;
       dop.conf_cut = cfg.dflash_cut;
       dflash_tree_on_ = (cfg.dflash_tree > 0);
@@ -7156,6 +7227,7 @@ public:
       }
 
       dflash_ = std::make_unique<arch::DFlash>(*fab_, cfg.dflash_dir, cfg.dir, tg, ctx_, dop);
+      fit_batch();
       if (C_ == 2) {
         if (wire_i8_) dflash_->set_wire_i8(true);
         else if (wire_bf16_) dflash_->set_wire_bf16(true);
@@ -7177,11 +7249,9 @@ public:
       }
 
       // Allocate DFlash prefill_ctx scratch & PairRowsWire mailboxes
-      const int df_hkv_local = dflash_->config().kv_heads / C_;
       const bool pair_dir_df = (C_ == 4 && fab_->pair_direct_peer());
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
-        S.df_ykv = S.alloc<float>(size_t(batch_) * 2 * size_t(df_hkv_local) * 128);
         if (C_ > 1) {
           S.df_pf_inbox = static_cast<uint32_t *>(
               fab_->alloc_mailbox(static_cast<size_t>(c), kernels::pair_rows_wire_words(batch_, kDim, C_) * 4));
@@ -7226,10 +7296,13 @@ public:
                    dflash_head_w4_ ? 1 : 0, dflash_tree_on_ ? dop.tree_cut : dop.conf_cut,
                    double(dflash_->card_bytes(0)) / (1024.0 * 1024.0));
     } else if (!cfg.mtp.empty()) {
+      fit_batch();
       load_mtp_sidecar(cfg.mtp, use_int8, use_int8_full);
       set_depth(cfg.mtp_depth > 0 ? cfg.mtp_depth : 3);
-    } else if (copy_lookup_) {
-      ensure_verify_tapes(4);
+    } else {
+      if (copy_lookup_)
+        ensure_verify_tapes(4);
+      fit_batch();
     }
 
     snaps_.resize(static_cast<size_t>(std::max(0, cfg.snapshots)));

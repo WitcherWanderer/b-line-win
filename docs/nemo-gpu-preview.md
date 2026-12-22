@@ -147,6 +147,8 @@ build/xenithium-server \
 ```
 *(Real 24 GB B60 hardware automatically selects `batch=1024`; when simulating B60 VRAM on 32 GB B70 cards, pass `XEN_NEMO_BATCH=1024` to enforce the exact `<= 22.76 GiB/card` cap.)*
 
+*(Those batch sizes are ceilings: the engine loads the weights, the KV slots and the drafter first, then takes the largest batch, halving down to 128, that fits the VRAM left on every card with room for the vision tower and `--reserve-gib` (at least 0.5 GiB). If 128 does not fit it stops with the numbers. `XEN_NEMO_BATCH=N` skips all of that.)*
+
 ### Full `1M` Context, Persistent Tier-2 KV Spill & Lossless Copy Lookup
 ```bash
 # Full 1M context (1,048,576 tokens) on 2x or 4x B70

@@ -37,7 +37,8 @@ class Model final : public core::StepModel {
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
         int depth = 0, arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::fp16, int chunk = 0, int slots = 1,
-        bool copy_lookup = false, int tp = 2, const DFlashParams &dflash = {});
+        bool copy_lookup = false, int tp = 2, const DFlashParams &dflash = {}, double vram_reserve_gib = 0.5,
+        double card0_later_gib = 0.0);
   // Backward-compatible overload for existing tests / tools passing bool v4 (+ optional tp).
   Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth, bool v4,
         int chunk = 0, int tp = 2)

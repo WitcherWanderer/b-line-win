@@ -1913,7 +1913,8 @@ struct Model::Impl {
 };
 
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash) {
+             arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash,
+             double vram_reserve_gib, double card0_later_gib) {
   const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
   const bool is_pack = std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors");
   const bool use_tp_fabric =
@@ -1931,6 +1932,8 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.chunk = chunk;
     cfg.slots = slots;
     cfg.copy_lookup = copy_lookup;
+    cfg.vram_reserve_gib = vram_reserve_gib;
+    cfg.card0_later_gib = card0_later_gib;
     cfg.dflash_dir = dflash.dir;
     cfg.dflash_depth = dflash.depth;
     cfg.dflash_dense_bytes = dflash.dense_bytes;

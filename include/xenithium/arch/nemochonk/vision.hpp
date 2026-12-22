@@ -39,6 +39,12 @@ struct PixtralConfig {
   int head_dim() const { return hidden / heads; }
   int patch_dim() const { return 3 * patch_size * patch_size; }
   int merge_factor() const { return patch_size * spatial_merge; }
+  // Card 0 scratch the encoder allocates at the first image of max_pixels and keeps (Impl::ensure_gpu_scratch).
+  int64_t scratch_bytes(int64_t max_pixels) const {
+    const int64_t patches = max_pixels / (patch_size * patch_size);
+    return patches * (int64_t(hidden) * (4 + 2 * 4 + 2 * 3 + 2) + int64_t(intermediate) * 2 * 2 + patch_dim() * 2 +
+                      text_hidden + head_dim() / 2 * 4 * 2);
+  }
 };
 
 struct PixtralStats {

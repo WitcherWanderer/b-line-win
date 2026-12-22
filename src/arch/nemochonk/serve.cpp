@@ -48,6 +48,15 @@ void check(const serve::Options &o) {
       throw serve::OptionError("NemoChonk DBlaze-2 drafter requires --lookup 0");
   }
 }
+int64_t vision_pixels(const serve::Options &o) {
+  return o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
+}
+// The vision tower's VRAM on card 0: weights, and the scratch of its largest image.
+double vision_gib(const serve::Options &o) {
+  if (o.vision == 0 || o.vision_cpu != 0)
+    return 0.0;
+  return 1.75 + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
+}
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
   std::unique_ptr<PixtralVisionStore> vision_store_;
@@ -72,7 +81,8 @@ public:
       : model_(o.model_dir, int(o.context), snapshots(o), o.graphs,
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
-               parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o)) {
+               parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
+               std::max(0.5, o.reserve_gib), vision_gib(o)) {
     if (!o.kv_spill_dir.empty()) {
       const uint64_t cap = o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.) : 0;
       std::string err;
@@ -88,7 +98,7 @@ public:
       auto enc = std::make_unique<PixtralVisionEncoder>(cpu_offload ? nullptr : model_.card0_queue(), pack_dir,
                                                         cpu_offload, o.threads);
       const PixtralStats vst = enc->stats();
-      const int64_t max_pix = o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
+      const int64_t max_pix = vision_pixels(o);
       vision_store_ = std::make_unique<PixtralVisionStore>(std::move(enc), model_.vocab(), max_pix, o.vision_images);
       media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_.set_vision_store(vision_store_.get());
@@ -184,7 +194,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     const double draft_w_gib =
         has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
-                    (o.vision != 0 && o.vision_cpu == 0 ? 1.75 : 0.0);
+                    vision_gib(o);
     p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
                (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
