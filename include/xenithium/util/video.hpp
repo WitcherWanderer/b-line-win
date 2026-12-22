@@ -47,7 +47,9 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
 // Decodes one still image of a format the native decoders do not read (WebP, GIF, BMP, TIFF, HEIC, ...): ffprobe reads
 // the dimensions first — an image past the pixel cap is refused before ffmpeg allocates for it — ffmpeg writes the
 // first frame as PNG and the native PNG decoder finishes it, so the pixels rules (alpha over white, the cap) are
-// the ones every PNG upload follows. false + err when the image cannot be read.
+// the ones every PNG upload follows. A tiled (grid) HEIF/AVIF whose streams carry no default is composed from
+// ffmpeg's Tile Grid stream group (xstack + crop) and rotated by the file's own irot; several undefaulted
+// streams without such a group are still refused. false + err when the image cannot be read.
 bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, double timeout_s, Image &out, std::string &err);
 
 // The media type of a data: URL ("video/mp4" from "data:video/mp4;base64..."); empty when not a data: URL.
