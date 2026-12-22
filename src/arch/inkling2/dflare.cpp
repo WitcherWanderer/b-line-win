@@ -7,7 +7,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -224,7 +226,26 @@ sycl::event k_add_rmsnorm_f32_bf16(sycl::queue &q, const float *delta, bf16 *res
   });
 }
 
-// Bidirectional block attention over context KV [0..ctx_len) + block KV [0..block) (bf16 KV cache).
+// Fill rows 1..block-1 of d_res with mask_embed in 1 launch (replaces 7 separate device memcpys!).
+sycl::event k_dflare_init_block(sycl::queue &q, const bf16 *mask_embed, bf16 *d_res, int block, int hidden) {
+  const int n_rows = block - 1;
+  if (n_rows <= 0) return {};
+  constexpr int kWG = 256;
+  const int64_t total = static_cast<int64_t>(n_rows) * hidden;
+  const size_t gsize = static_cast<size_t>((total + kWG - 1) / kWG) * kWG;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for(sycl::nd_range<1>(gsize, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int64_t idx = static_cast<int64_t>(it.get_global_id(0));
+      if (idx >= total) return;
+      const int r = 1 + static_cast<int>(idx / hidden);
+      const int c = static_cast<int>(idx % hidden);
+      d_res[static_cast<size_t>(r) * hidden + c] = mask_embed[c];
+    });
+  });
+}
+
+// Fast subgroup-16 Split-K bidirectional block attention over context KV [0..ctx_len) + block KV [0..block).
+// ZERO workgroup barriers inside the context KV loop (replaces 8 barriers/token SLM tree reduction!).
 sycl::event k_dflare_block_attn(sycl::queue &q, const bf16 *q_blk, const bf16 *k_blk, const bf16 *v_blk,
                                 const bf16 *k_ctx, const bf16 *v_ctx, bf16 *out,
                                 int block, int ctx_len, int ctx_cap, bool is_local, int win,
@@ -232,28 +253,128 @@ sycl::event k_dflare_block_attn(sycl::queue &q, const bf16 *q_blk, const bf16 *k
   const int gqa = heads / kv_heads;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const int total = block * heads;
+
+  if (head_dim == 128) {
+    constexpr int kSp = 8;  // 8 splits/WG = 128 threads = 8 subgroups per (row, head)
+    return q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<float, 1> sm_o(sycl::range<1>(kSp * 128), h);
+      sycl::local_accessor<float, 1> sm_m(sycl::range<1>(kSp), h);
+      sycl::local_accessor<float, 1> sm_l(sycl::range<1>(kSp), h);
+      h.parallel_for(
+          sycl::nd_range<1>(static_cast<size_t>(total) * (kSp * 16), kSp * 16),
+          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int g = static_cast<int>(it.get_group(0));
+            const int sp = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int r = g / heads;
+            const int hd = g % heads;
+            const int kh = hd / gqa;
+            const int d0 = lane * 8;
+            constexpr float kLog2E = 1.4426950408889634f;
+
+            const size_t qoff = (static_cast<size_t>(r) * heads + hd) * 128 + d0;
+            float qv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qv[j] = static_cast<float>(q_blk[qoff + j]) * scale;
+
+            const int k_start = is_local ? sycl::max(0, ctx_len - win) : 0;
+            const int k_span = sycl::max(0, ctx_len - k_start);
+            const int k0 = k_start + (k_span * sp) / kSp;
+            const int k1 = k_start + (k_span * (sp + 1)) / kSp;
+
+            float m_cur = -std::numeric_limits<float>::infinity();
+            float l_cur = 0.0f;
+            float acc[8] = {};
+
+            for (int kp = k0; kp < k1; ++kp) {
+              const int slot = is_local ? (kp % ctx_cap) : kp;
+              const size_t koff = (static_cast<size_t>(slot) * kv_heads + kh) * 128 + d0;
+              float dot = 0.0f;
+#pragma unroll
+              for (int j = 0; j < 8; ++j) dot += qv[j] * static_cast<float>(k_ctx[koff + j]);
+              const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+              const float m_new = sycl::fmax(m_cur, sc);
+              const float a = (m_cur > -1e29f) ? sycl::exp2((m_cur - m_new) * kLog2E) : 0.0f;
+              const float p = sycl::exp2((sc - m_new) * kLog2E);
+              l_cur = l_cur * a + p;
+              m_cur = m_new;
+#pragma unroll
+              for (int j = 0; j < 8; ++j) acc[j] = acc[j] * a + p * static_cast<float>(v_ctx[koff + j]);
+            }
+
+            // Subgroup 0 also covers the bidirectional block KV [0..block) (8 tokens)
+            if (sp == 0) {
+              for (int br = 0; br < block; ++br) {
+                const size_t koff = (static_cast<size_t>(br) * kv_heads + kh) * 128 + d0;
+                float dot = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dot += qv[j] * static_cast<float>(k_blk[koff + j]);
+                const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                const float m_new = sycl::fmax(m_cur, sc);
+                const float a = (m_cur > -1e29f) ? sycl::exp2((m_cur - m_new) * kLog2E) : 0.0f;
+                const float p = sycl::exp2((sc - m_new) * kLog2E);
+                l_cur = l_cur * a + p;
+                m_cur = m_new;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = acc[j] * a + p * static_cast<float>(v_blk[koff + j]);
+              }
+            }
+
+            const int base = sp * 128 + d0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sm_o[base + j] = acc[j];
+            if (lane == 0) {
+              sm_m[sp] = m_cur;
+              sm_l[sp] = l_cur;
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (sp == 0) {
+              float m_all = -std::numeric_limits<float>::infinity();
+#pragma unroll
+              for (int s = 0; s < kSp; ++s) m_all = sycl::fmax(m_all, sm_m[s]);
+              float l_all = 0.0f;
+              float o_all[8] = {};
+#pragma unroll
+              for (int s = 0; s < kSp; ++s) {
+                const float ls = sm_l[s];
+                if (ls > 0.0f) {
+                  const float w = sycl::exp2((sm_m[s] - m_all) * kLog2E);
+                  l_all += ls * w;
+                  const int sb = s * 128 + d0;
+#pragma unroll
+                  for (int j = 0; j < 8; ++j) o_all[j] += sm_o[sb + j] * w;
+                }
+              }
+              const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+              const size_t ooff = (static_cast<size_t>(r) * heads + hd) * 128 + d0;
+#pragma unroll
+              for (int j = 0; j < 8; ++j) out[ooff + j] = bf16(o_all[j] * inv_l);
+            }
+          });
+    });
+  }
+
   return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> sm(sycl::range<1>(128), h);
-    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total) * 128, 128), [=](sycl::nd_item<1> it) {
+    sycl::local_accessor<float, 1> sm(sycl::range<1>(head_dim), h);
+    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total) * head_dim, head_dim), [=](sycl::nd_item<1> it) {
       const int g = static_cast<int>(it.get_group(0));
       const int r = g / heads;
       const int hd = g % heads;
       const int kh = hd / gqa;
       const int d = static_cast<int>(it.get_local_id(0));
       const float qv = static_cast<float>(q_blk[(static_cast<size_t>(r) * heads + hd) * head_dim + d]) * scale;
-
       const int k_start = is_local ? sycl::max(0, ctx_len - win) : 0;
       float m_cur = -std::numeric_limits<float>::infinity();
       float l_cur = 0.0f;
       float acc = 0.0f;
-
-      // Context KV
       for (int kp = k_start; kp < ctx_len; ++kp) {
         const int slot = is_local ? (kp % ctx_cap) : kp;
         const size_t koff = (static_cast<size_t>(slot) * kv_heads + kh) * head_dim + d;
         sm[d] = qv * static_cast<float>(k_ctx[koff]);
         sycl::group_barrier(it.get_group());
-        for (int s = 64; s > 0; s >>= 1) {
+        for (int s = head_dim / 2; s > 0; s >>= 1) {
           if (d < s) sm[d] += sm[d + s];
           sycl::group_barrier(it.get_group());
         }
@@ -265,12 +386,11 @@ sycl::event k_dflare_block_attn(sycl::queue &q, const bf16 *q_blk, const bf16 *k
         m_cur = m_new;
         acc = acc * a + p * static_cast<float>(v_ctx[koff]);
       }
-      // Block self-attention (bidirectional over all `block` positions)
       for (int br = 0; br < block; ++br) {
         const size_t koff = (static_cast<size_t>(br) * kv_heads + kh) * head_dim + d;
         sm[d] = qv * static_cast<float>(k_blk[koff]);
         sycl::group_barrier(it.get_group());
-        for (int s = 64; s > 0; s >>= 1) {
+        for (int s = head_dim / 2; s > 0; s >>= 1) {
           if (d < s) sm[d] += sm[d + s];
           sycl::group_barrier(it.get_group());
         }
@@ -282,8 +402,7 @@ sycl::event k_dflare_block_attn(sycl::queue &q, const bf16 *q_blk, const bf16 *k
         m_cur = m_new;
         acc = acc * a + p * static_cast<float>(v_blk[koff]);
       }
-      const float o = (l_cur > 0.0f) ? (acc / l_cur) : 0.0f;
-      out[(static_cast<size_t>(r) * heads + hd) * head_dim + d] = bf16(o);
+      out[(static_cast<size_t>(r) * heads + hd) * head_dim + d] = bf16((l_cur > 0.0f) ? (acc / l_cur) : 0.0f);
     });
   });
 }
@@ -378,13 +497,20 @@ struct DFlare::Impl {
   float *d_rnn_ctx = nullptr;   // [7, 768]
   bf16 *d_state = nullptr;      // [256]
   bf16 *d_latent = nullptr;     // [256]
-  int32_t *d_pick = nullptr;    // [1]
+  int32_t *d_prev_tok = nullptr;   // [1]
+  int32_t *d_draft_out = nullptr;  // [8]
+  float *d_rnn_raw = nullptr;      // [3 * R]
+  float *d_am_val = nullptr;       // [256]
+  int32_t *d_am_idx = nullptr;     // [256]
+  bool prof_on = false;
+  int prof_printed = 0;
 
   std::vector<int> ctx_len;
 
   Impl(sycl::queue &qq, const Config &c, const std::string &mtp_path,
        const uint8_t *emb_q8, const bf16 *emb_norm,
        const std::vector<uint16_t> &unembed_bf16,
+       const kernels::DenseWeights &lm_head_shared,
        int n_slots, int m_ctx, bool /*int4_w*/, bool sl2)
       : q(qq), cfg(c), slots(n_slots), max_ctx(m_ctx), stream_l2(sl2), emb_q8_dev(emb_q8), embed_norm_dev(emb_norm) {
     MappedSt st(mtp_path);
@@ -468,10 +594,10 @@ struct DFlare::Impl {
         fb_f32[v] = static_cast<float>(bs);
         for (int r = 0; r < R; ++r) fw_bf16[static_cast<size_t>(v) * R + r] = kernels::bf16_bits(static_cast<float>(acc[r]));
       }
-      fold_w = pack_i8(fw_bf16.data(), V, R, false);
+      fold_w = pack_i8(fw_bf16.data(), V, R, stream_l2);
       fold_b = dev_alloc<float>(V);
       q.memcpy(fold_b, fb_f32.data(), static_cast<size_t>(V) * sizeof(float)).wait();
-      lm_head_ref = pack_i8(unembed_bf16.data(), V, H, false);
+      lm_head_ref = lm_head_shared;
     }
 
     layers.resize(mc.layers);
@@ -545,7 +671,13 @@ struct DFlare::Impl {
     d_rnn_ctx = dev_alloc<float>(7 * 3 * R);
     d_state = dev_alloc<bf16>(R);
     d_latent = dev_alloc<bf16>(R);
-    d_pick = dev_alloc<int32_t>(1);
+    d_prev_tok = dev_alloc<int32_t>(1);
+    d_draft_out = dev_alloc<int32_t>(8);
+    d_rnn_raw = dev_alloc<float>(3 * R);
+    d_am_val = dev_alloc<float>(256);
+    d_am_idx = dev_alloc<int32_t>(256);
+    const char *pv = std::getenv("XEN_DFLARE_PROF");
+    prof_on = (pv && std::atoi(pv) != 0);
   }
 
   ~Impl() {
@@ -557,8 +689,9 @@ struct DFlare::Impl {
 DFlare::DFlare(sycl::queue &q, const Config &cfg, const std::string &mtp_path,
                const uint8_t *emb_q8_dev, const bf16 *embed_norm_dev,
                const std::vector<uint16_t> &unembed_bf16_host,
+               const kernels::DenseWeights &lm_head_shared,
                int slots, int max_ctx, bool int4_weights, bool stream_l2)
-    : p_(std::make_unique<Impl>(q, cfg, mtp_path, emb_q8_dev, embed_norm_dev, unembed_bf16_host, slots, max_ctx, int4_weights, stream_l2)),
+    : p_(std::make_unique<Impl>(q, cfg, mtp_path, emb_q8_dev, embed_norm_dev, unembed_bf16_host, lm_head_shared, slots, max_ctx, int4_weights, stream_l2)),
       ready_(true),
       block_size_(cfg.mtp.block_size) {}
 
@@ -623,49 +756,62 @@ std::vector<int32_t> DFlare::draft(int slot, int32_t anchor_tok, int anchor_pos,
   const int R = mc.markov_rank;
   const int V = d.cfg.vocab;
   const int UV = d.cfg.unpadded_vocab;
+  const bool do_prof = d.prof_on && d.prof_printed < 4;
+  double t_layers = 0, t_lm = 0, t_rnn_pre = 0, t_loop = 0;
+  auto mark = [&](double &acc, auto &&fn) {
+    if (!do_prof) { fn(); return; }
+    d.q.wait();
+    auto a = std::chrono::steady_clock::now();
+    fn();
+    d.q.wait();
+    acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+  };
 
-  // 1. Embed block: row 0 = embed_norm(embed(anchor_tok)), rows 1..7 = mask_embed
-  d.q.memcpy(d.d_tok, &anchor_tok, sizeof(int32_t));
-  k_embed_q8_norm(d.q, d.d_tok, d.emb_q8_dev, d.embed_norm_dev, d.d_res, 1, H, d.cfg.rms_eps);
-  for (int r = 1; r < B; ++r) d.q.memcpy(d.d_res + static_cast<size_t>(r) * H, d.mask_embed, static_cast<size_t>(H) * sizeof(bf16));
+  // 1. Embed anchor row 0 + fill mask_embed into rows 1..B-1 + seed device d_prev_tok
+  mark(t_layers, [&] {
+    d.q.fill<int32_t>(d.d_tok, anchor_tok, 1);
+    d.q.fill<int32_t>(d.d_prev_tok, anchor_tok, 1);
+    k_embed_q8_norm(d.q, d.d_tok, d.emb_q8_dev, d.embed_norm_dev, d.d_res, 1, H, d.cfg.rms_eps);
+    k_dflare_init_block(d.q, d.mask_embed, d.d_res, B, H);
 
-  // 2. Run 3 draft transformer layers
-  k_rmsnorm_bf16(d.q, d.d_res, d.layers[0].input_norm, d.d_x, B, H, mc.rms_eps);
-  const int c_len = d.ctx_len[slot];
-  for (int l = 0; l < mc.layers; ++l) {
-    auto &dl = d.layers[l];
-    kernels::dense_gemm(d.q, B, d.d_x, dl.qkv, d.d_qkv_f);
-    k_dflare_qk_norm_rope(d.q, d.d_qkv_f, d.d_q_blk, d.d_k_blk, d.d_v_blk,
-                          dl.q_norm, dl.k_norm, B, mc.heads, mc.kv_heads, mc.head_dim,
-                          anchor_pos, mc.rope_theta, mc.rms_eps, true);
-    const int eff_ctx = dl.is_local ? c_len : std::min(c_len, dl.kv_cap);
-    k_dflare_block_attn(d.q, d.d_q_blk, d.d_k_blk, d.d_v_blk, dl.k_cache[slot], dl.v_cache[slot], d.d_attn_o,
-                        B, eff_ctx, dl.kv_cap, dl.is_local, mc.sliding_window, mc.heads, mc.kv_heads, mc.head_dim);
-    kernels::dense_gemm(d.q, B, d.d_attn_o, dl.o_proj, d.d_proj_f);
-    k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, dl.post_norm, d.d_x, B, H, mc.rms_eps);
-    kernels::dense_gemm(d.q, B, d.d_x, dl.gate_up, d.d_proj_f);
-    k_silu_mul_f32_to_bf16(d.q, d.d_proj_f, d.d_mlp_act, B, I);
-    kernels::dense_gemm(d.q, B, d.d_mlp_act, dl.down, d.d_proj_f);
-    const bf16 *next_nw = (l + 1 < mc.layers) ? d.layers[l + 1].input_norm : d.final_norm;
-    k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, next_nw, d.d_x, B, H, mc.rms_eps);
-  }
-  // d.d_x [B, H] now holds normalized draft hidden states for positions 0..7!
-  // Base logits for draft positions 1..D_steps (or 0..D_steps-1? In DSpark, hidden[1..7] predict tokens at pos+1..pos+7!)
-  kernels::dense_gemm(d.q, D_steps, d.d_x + H, d.lm_head_ref, d.d_base_logits);
+    // 2. Run 3 draft transformer layers
+    k_rmsnorm_bf16(d.q, d.d_res, d.layers[0].input_norm, d.d_x, B, H, mc.rms_eps);
+    const int c_len = d.ctx_len[slot];
+    for (int l = 0; l < mc.layers; ++l) {
+      auto &dl = d.layers[l];
+      kernels::dense_gemm(d.q, B, d.d_x, dl.qkv, d.d_qkv_f);
+      k_dflare_qk_norm_rope(d.q, d.d_qkv_f, d.d_q_blk, d.d_k_blk, d.d_v_blk,
+                            dl.q_norm, dl.k_norm, B, mc.heads, mc.kv_heads, mc.head_dim,
+                            anchor_pos, mc.rope_theta, mc.rms_eps, true);
+      const int eff_ctx = dl.is_local ? c_len : std::min(c_len, dl.kv_cap);
+      k_dflare_block_attn(d.q, d.d_q_blk, d.d_k_blk, d.d_v_blk, dl.k_cache[slot], dl.v_cache[slot], d.d_attn_o,
+                          B, eff_ctx, dl.kv_cap, dl.is_local, mc.sliding_window, mc.heads, mc.kv_heads, mc.head_dim);
+      kernels::dense_gemm(d.q, B, d.d_attn_o, dl.o_proj, d.d_proj_f);
+      k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, dl.post_norm, d.d_x, B, H, mc.rms_eps);
+      kernels::dense_gemm(d.q, B, d.d_x, dl.gate_up, d.d_proj_f);
+      k_silu_mul_f32_to_bf16(d.q, d.d_proj_f, d.d_mlp_act, B, I);
+      kernels::dense_gemm(d.q, B, d.d_mlp_act, dl.down, d.d_proj_f);
+      const bf16 *next_nw = (l + 1 < mc.layers) ? d.layers[l + 1].input_norm : d.final_norm;
+      k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, next_nw, d.d_x, B, H, mc.rms_eps);
+    }
+  });
 
-  // 3. MarkovHead: f_rnn = mix_rmsnorm(last_taps, fuse_alpha[3], markov_norm)
-  k_mix_rmsnorm(d.q, last_taps_dev, d.fuse_alpha + 3 * 4, d.markov_norm, d.d_f_rnn, 1, H, mc.rms_eps);
+  // Base logits for draft positions 1..D_steps using shared Model::lm_head
+  mark(t_lm, [&] {
+    kernels::dense_gemm(d.q, D_steps, d.d_x + H, d.lm_head_ref, d.d_base_logits);
+  });
 
-  // Precompute static RNN context [D_steps, 3*R] = rnn_proj_b + [hidden[step+1], f_rnn] @ rnn_proj_w[:, 2*R:]^T
-  {
+  // 3. MarkovHead: f_rnn = mix_rmsnorm(last_taps, fuse_alpha[3], markov_norm) + precompute static RNN ctx
+  const int W_in = 2 * R + 2 * H;
+  mark(t_rnn_pre, [&] {
+    k_mix_rmsnorm(d.q, last_taps_dev, d.fuse_alpha + 3 * 4, d.markov_norm, d.d_f_rnn, 1, H, mc.rms_eps);
     const bf16 *h_in = d.d_x + H;
     const bf16 *f_in = d.d_f_rnn;
     const bf16 *rw = d.rnn_proj_w;
     const float *rb = d.rnn_proj_b;
     float *rctx = d.d_rnn_ctx;
-    const int W_in = 2 * R + 2 * H;
     d.q.submit([&](sycl::handler &h) {
-      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(D_steps * 3 * R) * 16, 16), [=](sycl::nd_item<1> it) {
+      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(D_steps * 3 * R) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         const int g = static_cast<int>(it.get_group(0));
         const int st = g / (3 * R);
         const int o = g % (3 * R);
@@ -681,85 +827,135 @@ std::vector<int32_t> DFlare::draft(int slot, int32_t anchor_tok, int anchor_pos,
         if (lane == 0) rctx[g] = rb[o] + sum;
       });
     });
-  }
+    d.q.memset(d.d_state, 0, static_cast<size_t>(R) * sizeof(bf16));
+  });
 
-  // Zero initial RNN state [R]
-  d.q.memset(d.d_state, 0, static_cast<size_t>(R) * sizeof(bf16));
-  int32_t prev_tok = anchor_tok;
-  out.reserve(D_steps);
+  // 4. Fully GPU-resident Markov recurrence + multi-WG argmax loop: ZERO host syncs inside loop!
+  mark(t_loop, [&] {
+    for (int st = 0; st < D_steps; ++st) {
+      const bf16 *mw1_tbl = d.markov_w1;
+      const int32_t *prev_p = d.d_prev_tok;
+      const bf16 *rw = d.rnn_proj_w;
+      const float *rctx = d.d_rnn_ctx + static_cast<size_t>(st) * (3 * R);
+      bf16 *state = d.d_state;
+      bf16 *latent = d.d_latent;
+      float *rraw = d.d_rnn_raw;
 
-  const int W_in = 2 * R + 2 * H;
-  for (int st = 0; st < D_steps; ++st) {
-    // One Markov recurrence step -> updated d_state [R] & d_latent [R]
-    const bf16 *mw1 = d.markov_w1 + static_cast<size_t>(prev_tok) * R;
-    const bf16 *rw = d.rnn_proj_w;
-    const float *rctx = d.d_rnn_ctx + static_cast<size_t>(st) * (3 * R);
-    bf16 *state = d.d_state;
-    bf16 *latent = d.d_latent;
-    d.q.submit([&](sycl::handler &h) {
-      sycl::local_accessor<float, 1> raw(sycl::range<1>(768), h);
-      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(3 * R), 3 * R), [=](sycl::nd_item<1> it) {
-        const int o = static_cast<int>(it.get_local_id(0));
-        const bf16 *wrow = rw + static_cast<size_t>(o) * W_in;
-        float acc = rctx[o];
-        for (int k = 0; k < R; ++k) {
-          acc += static_cast<float>(state[k]) * static_cast<float>(wrow[k]) +
-                 static_cast<float>(mw1[k]) * static_cast<float>(wrow[R + k]);
-        }
-        raw[o] = static_cast<float>(bf16(acc));
-        sycl::group_barrier(it.get_group());
-        if (o < R) {
-          const float g = static_cast<float>(bf16(1.0f / (1.0f + sycl::exp(-raw[o]))));
-          const float c = static_cast<float>(bf16(sycl::tanh(raw[R + o])));
+      // Parallel subgroup-16 RNN projection (3*R subgroups -> ~0.005ms)
+      d.q.submit([&](sycl::handler &h) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(3 * R) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+          const int o = static_cast<int>(it.get_group(0));
+          const int lane = static_cast<int>(it.get_local_id(0));
+          const int32_t ptok = prev_p[0];
+          const bf16 *mw1 = mw1_tbl + static_cast<size_t>(ptok) * R;
+          const bf16 *wrow = rw + static_cast<size_t>(o) * W_in;
+          float acc = 0.0f;
+          for (int k = lane; k < R; k += 16) {
+            acc += static_cast<float>(state[k]) * static_cast<float>(wrow[k]) +
+                   static_cast<float>(mw1[k]) * static_cast<float>(wrow[R + k]);
+          }
+          const float sum = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+          if (lane == 0) rraw[o] = static_cast<float>(bf16(rctx[o] + sum));
+        });
+      });
+
+      // State + latent gate update (1 WG of R threads)
+      d.q.submit([&](sycl::handler &h) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(R), static_cast<size_t>(R)), [=](sycl::nd_item<1> it) {
+          const int o = static_cast<int>(it.get_local_id(0));
+          const float g = static_cast<float>(bf16(1.0f / (1.0f + sycl::exp(-rraw[o]))));
+          const float c = static_cast<float>(bf16(sycl::tanh(rraw[R + o])));
           const float s_old = static_cast<float>(state[o]);
           const float keep = static_cast<float>(bf16(g * s_old));
           const float upd = static_cast<float>(bf16(static_cast<float>(bf16(1.0f - g)) * c));
           state[o] = bf16(keep + upd);
-          latent[o] = bf16(sycl::tanh(raw[2 * R + o]));
-        }
+          latent[o] = bf16(sycl::tanh(rraw[2 * R + o]));
+        });
       });
-    });
 
-    // Vocab bias = latent @ fold_w^T -> greedy argmax of (base_logits[st] + bias + fold_b) over [0..UV)
-    kernels::dense_gemm(d.q, 1, d.d_latent, d.fold_w, d.d_bias_logits);
-    const float *bl = d.d_base_logits + static_cast<size_t>(st) * V;
-    const float *dl = d.d_bias_logits;
-    const float *fb = d.fold_b;
-    int32_t *dpick = d.d_pick;
-    d.q.submit([&](sycl::handler &h) {
+      // Vocab bias = latent @ fold_w^T
+      kernels::dense_gemm(d.q, 1, d.d_latent, d.fold_w, d.d_bias_logits);
+
+      // 2-stage multi-WG argmax of (base_logits[st] + bias + fold_b) over [0..UV)
+      const float *bl = d.d_base_logits + static_cast<size_t>(st) * V;
+      const float *dl = d.d_bias_logits;
+      const float *fb = d.fold_b;
+      float *amv = d.d_am_val;
+      int32_t *ami = d.d_am_idx;
+      int32_t *prev_dst = d.d_prev_tok;
+      int32_t *out_dst = d.d_draft_out + st;
+
+      constexpr int kWGs = 256;
       constexpr int kWG = 256;
-      sycl::local_accessor<float, 1> sv(sycl::range<1>(kWG), h);
-      sycl::local_accessor<int32_t, 1> si(sycl::range<1>(kWG), h);
-      h.parallel_for(sycl::nd_range<1>(kWG, kWG), [=](sycl::nd_item<1> it) {
-        const int tid = static_cast<int>(it.get_local_id(0));
-        float best = -std::numeric_limits<float>::infinity();
-        int32_t bid = 0;
-        for (int i = tid; i < UV; i += kWG) {
-          const float v = bl[i] + dl[i] + fb[i];
-          if (v > best || (v == best && i < bid)) {
-            best = v;
-            bid = i;
-          }
-        }
-        sv[tid] = best;
-        si[tid] = bid;
-        sycl::group_barrier(it.get_group());
-        for (int s = kWG / 2; s > 0; s >>= 1) {
-          if (tid < s) {
-            if (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid])) {
-              sv[tid] = sv[tid + s];
-              si[tid] = si[tid + s];
+      d.q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(kWG), h);
+        sycl::local_accessor<int32_t, 1> si(sycl::range<1>(kWG), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(kWGs) * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+          const int wg = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int stride = kWGs * kWG;
+          float best = -std::numeric_limits<float>::infinity();
+          int32_t bid = 0;
+          for (int i = wg * kWG + tid; i < UV; i += stride) {
+            const float v = bl[i] + dl[i] + fb[i];
+            if (v > best || (v == best && i < bid)) {
+              best = v;
+              bid = i;
             }
           }
+          sv[tid] = best;
+          si[tid] = bid;
           sycl::group_barrier(it.get_group());
-        }
-        if (tid == 0) dpick[0] = si[0];
+          for (int s = kWG / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+              if (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid])) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+              }
+            }
+            sycl::group_barrier(it.get_group());
+          }
+          if (tid == 0) {
+            amv[wg] = sv[0];
+            ami[wg] = si[0];
+          }
+        });
       });
-    });
-    int32_t tok = 0;
-    d.q.memcpy(&tok, d.d_pick, sizeof(int32_t)).wait();
-    out.push_back(tok);
-    prev_tok = tok;
+
+      d.q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(kWGs), h);
+        sycl::local_accessor<int32_t, 1> si(sycl::range<1>(kWGs), h);
+        h.parallel_for(sycl::nd_range<1>(kWGs, kWGs), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(it.get_local_id(0));
+          sv[tid] = amv[tid];
+          si[tid] = ami[tid];
+          sycl::group_barrier(it.get_group());
+          for (int s = kWGs / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+              if (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid])) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+              }
+            }
+            sycl::group_barrier(it.get_group());
+          }
+          if (tid == 0) {
+            prev_dst[0] = si[0];
+            out_dst[0] = si[0];
+          }
+        });
+      });
+    }
+  });
+
+  // Single 28-byte D2H copy for all D_steps proposed tokens!
+  out.resize(static_cast<size_t>(D_steps));
+  d.q.memcpy(out.data(), d.d_draft_out, static_cast<size_t>(D_steps) * sizeof(int32_t)).wait();
+
+  if (do_prof) {
+    ++d.prof_printed;
+    std::fprintf(stderr, "DFLARE_PROF[ctx=%d depth=%d]: sum=%.2fms | layers=%.2f lm=%.2f rnn_pre=%.2f markov_loop=%.2f\n",
+                 d.ctx_len[slot], D_steps, t_layers + t_lm + t_rnn_pre + t_loop, t_layers, t_lm, t_rnn_pre, t_loop);
   }
   return out;
 }

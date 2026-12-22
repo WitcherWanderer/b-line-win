@@ -44,10 +44,11 @@ ModelOptions make_opts(const serve::Options &o) {
   }
   mo.context = static_cast<int>(o.context);
   mo.slots = o.slots;
-  mo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
+  mo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 0;
   mo.kv_mode = (o.kv == "int4") ? 1 : 0;
   mo.drafter = o.drafter;
-  mo.drafter_depth = o.drafter_wide > 0 ? std::min(o.drafter_wide, 7) : 7;
+  const int req_d = (o.drafter_depth > 0) ? o.drafter_depth : ((o.drafter_wide_explicit && o.drafter_wide > 0) ? o.drafter_wide : 5);
+  mo.drafter_depth = std::clamp(req_d, 1, 7);
   mo.drafter_int4 = (o.drafter_int4 != 0);
   mo.copy_lookup = (o.copy_lookup != 0);
   mo.graphs = (o.graphs != 0);

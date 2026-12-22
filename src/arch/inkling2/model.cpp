@@ -301,6 +301,10 @@ struct Model::Impl {
     int pos = 0;
     int verify_rows = 0;
     int verify_pos0 = 0;
+    bf16 *sconv_hist_slab = nullptr;  // [visits * 4 * (2*KVD + 2*H)]
+    bf16 *sconv_snap_slab = nullptr;  // [visits * 4 * (2*KVD + 2*H)]
+    bf16 *sconv_ver_slab = nullptr;   // [visits * max_rows_cap * (2*KVD + 2*H)]
+    size_t sconv_hist_elems = 0;
     std::vector<VisitState> vs;  // 48 visits
   };
   std::vector<SlotState> slot_st;
@@ -413,7 +417,6 @@ struct Model::Impl {
     cfg = Config::parse(mc);
     kv_mode = (opt.kv_mode == 1) ? KvMode::int4 : KvMode::int8;
     dense_bf16 = env_flag("XEN_INKLING2_DENSE_BF16", false);
-    max_b = std::max(std::min(opt.prefill_chunk, 1024), max_rows_cap);
 
     // Pick SYCL GPU device
     auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
@@ -436,6 +439,10 @@ struct Model::Impl {
     stream_l2 = !is_igpu && env_flag("XEN_INKLING2_DENSE_STREAM", true);
     dev_info.name = dname;
     dev_info.memory_gb = static_cast<int>(std::lround(static_cast<double>(gmem) / 1073741824.0));
+    max_rows_cap = std::max(16, opt.slots);
+    const int auto_chunk = (gmem >= (20ull << 30)) ? 1024 : 512;
+    const int req_chunk = (opt.prefill_chunk > 0) ? opt.prefill_chunk : auto_chunk;
+    max_b = std::max(std::min(req_chunk, 1024), max_rows_cap);
 
     std::fprintf(stderr, "inkling2: loading %s on %s (%.2f GiB, %d EUs, kv=%s, l2_stream=%d, dense=%s)\n",
                  opt.model_dir.c_str(), dname.c_str(), double(gmem) / 1073741824.0, cus,
@@ -749,7 +756,7 @@ struct Model::Impl {
       else if (std::filesystem::exists(p2)) df_path = p2;
     }
     if (!df_path.empty() && opt.drafter != 0 && cfg.mtp.present) {
-      dflare = std::make_unique<DFlare>(q, cfg, df_path, emb_q8, embed_norm, unembed_bf16,
+      dflare = std::make_unique<DFlare>(q, cfg, df_path, emb_q8, embed_norm, unembed_bf16, lm_head,
                                         opt.slots, opt.context, opt.drafter_int4, stream_l2);
       std::fprintf(stderr, "inkling2: native DFlare drafter loaded (%s, depth=%d)\n",
                    df_path.c_str(), std::min(opt.drafter_depth, dflare->max_depth()));
@@ -820,11 +827,20 @@ struct Model::Impl {
                  double(want_kv_bytes) / 1073741824.0, double(local_fixed_bytes) / 1073741824.0,
                  double(want_kv_bytes - local_fixed_bytes) / 1073741824.0);
 
+    const size_t sconv_row_elems = static_cast<size_t>(2 * KVD + 2 * H);
+    const size_t sconv_visit_hist = 4 * sconv_row_elems;
+    const size_t sconv_visit_ver = static_cast<size_t>(max_rows_cap) * sconv_row_elems;
     slot_st.resize(opt.slots);
     for (int s = 0; s < opt.slots; ++s) {
-      slot_st[s].vs.resize(visits.size());
+      auto &ss = slot_st[s];
+      ss.sconv_hist_elems = visits.size() * sconv_visit_hist;
+      ss.sconv_hist_slab = dev_alloc<bf16>(ss.sconv_hist_elems);
+      ss.sconv_snap_slab = dev_alloc<bf16>(ss.sconv_hist_elems);
+      ss.sconv_ver_slab = dev_alloc<bf16>(visits.size() * sconv_visit_ver);
+      q.memset(ss.sconv_hist_slab, 0, ss.sconv_hist_elems * sizeof(bf16));
+      ss.vs.resize(visits.size());
       for (size_t v = 0; v < visits.size(); ++v) {
-        auto &vs = slot_st[s].vs[v];
+        auto &vs = ss.vs[v];
         vs.is_local = visits[v].is_local;
         vs.cap = vs.is_local ? cfg.sliding_window : opt.context;
         const size_t q_sz = static_cast<size_t>(vs.cap) * cfg.kv_heads * q_bytes_per_tok_head;
@@ -833,22 +849,21 @@ struct Model::Impl {
         vs.v_q = dev_alloc<uint8_t>(q_sz);
         vs.k_s = dev_alloc<sycl::half>(s_sz);
         vs.v_s = dev_alloc<sycl::half>(s_sz);
-        vs.k_hist = dev_alloc<bf16>(4 * KVD);
-        vs.v_hist = dev_alloc<bf16>(4 * KVD);
-        vs.attn_hist = dev_alloc<bf16>(4 * H);
-        vs.mlp_hist = dev_alloc<bf16>(4 * H);
-        vs.k_snap = dev_alloc<bf16>(4 * KVD);
-        vs.v_snap = dev_alloc<bf16>(4 * KVD);
-        vs.attn_snap = dev_alloc<bf16>(4 * H);
-        vs.mlp_snap = dev_alloc<bf16>(4 * H);
-        vs.k_ver = dev_alloc<bf16>(max_rows_cap * KVD);
-        vs.v_ver = dev_alloc<bf16>(max_rows_cap * KVD);
-        vs.attn_ver = dev_alloc<bf16>(max_rows_cap * H);
-        vs.mlp_ver = dev_alloc<bf16>(max_rows_cap * H);
-        q.memset(vs.k_hist, 0, 4 * KVD * sizeof(bf16));
-        q.memset(vs.v_hist, 0, 4 * KVD * sizeof(bf16));
-        q.memset(vs.attn_hist, 0, 4 * H * sizeof(bf16));
-        q.memset(vs.mlp_hist, 0, 4 * H * sizeof(bf16));
+        bf16 *hb = ss.sconv_hist_slab + v * sconv_visit_hist;
+        bf16 *sb = ss.sconv_snap_slab + v * sconv_visit_hist;
+        bf16 *vb = ss.sconv_ver_slab + v * sconv_visit_ver;
+        vs.k_hist = hb;
+        vs.v_hist = hb + 4 * KVD;
+        vs.attn_hist = hb + 8 * KVD;
+        vs.mlp_hist = hb + 8 * KVD + 4 * H;
+        vs.k_snap = sb;
+        vs.v_snap = sb + 4 * KVD;
+        vs.attn_snap = sb + 8 * KVD;
+        vs.mlp_snap = sb + 8 * KVD + 4 * H;
+        vs.k_ver = vb;
+        vs.v_ver = vb + static_cast<size_t>(max_rows_cap) * KVD;
+        vs.attn_ver = vb + static_cast<size_t>(max_rows_cap) * (2 * KVD);
+        vs.mlp_ver = vb + static_cast<size_t>(max_rows_cap) * (2 * KVD + H);
       }
     }
     q.wait();
@@ -888,19 +903,14 @@ struct Model::Impl {
   // Writes softcapped logits for the requested output rows into `logits_dst` (if compute_logits_rows > 0:
   // computes logits for the last `compute_logits_rows` rows of the chunk, e.g., 1 for prefill, `rows` for decode/verify).
   static int bucket_splits(int kv_len, bool is_local, int max_sp, int rows, int heads) {
-    if (rows > 16 || kv_len < 64) return 1;
-    int sp = 1;
-    if (is_local) {
-      sp = (kv_len >= 256) ? 16 : 8;
-    } else {
+    (void)heads;
+    if (rows > 16) return 1;
+    int sp = 16;  // Uniform 16 splits for all kv_len <= 1024 -> bit-exact rows=1 vs rows=4..16 parity!
+    if (!is_local) {
       if (kv_len >= 4096) sp = 64;
       else if (kv_len >= 2048) sp = 32;
-      else if (kv_len >= 1024) sp = 16;
-      else if (kv_len >= 256) sp = 8;
-      else sp = 4;
     }
     sp = std::min(sp, max_sp);
-    if (rows * heads * sp > 4096) sp = std::max(1, 4096 / std::max(1, rows * heads));
     return std::max(1, sp);
   }
 
@@ -966,10 +976,19 @@ struct Model::Impl {
         else if (v == 41) tap_idx = 2;
         if (tap_idx >= 0) {
           const bf16 *src = d_stack + static_cast<size_t>(num_blocks) * stack_stride;
-          for (int t = 0; t < rows; ++t) {
-            q.memcpy(d_taps + (static_cast<size_t>(t) * 4 + tap_idx) * H, src + static_cast<size_t>(t) * H,
-                     static_cast<size_t>(H) * sizeof(bf16));
-          }
+          bf16 *dst = d_taps;
+          const int64_t tot = static_cast<int64_t>(rows) * H;
+          constexpr int kWG = 256;
+          const size_t gsz = static_cast<size_t>((tot + kWG - 1) / kWG) * kWG;
+          q.submit([&](sycl::handler &h) {
+            h.parallel_for(sycl::nd_range<1>(gsz, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+              const int64_t idx = static_cast<int64_t>(it.get_global_id(0));
+              if (idx >= tot) return;
+              const int t = static_cast<int>(idx / H);
+              const int c = static_cast<int>(idx % H);
+              dst[(static_cast<size_t>(t) * 4 + tap_idx) * H + c] = src[idx];
+            });
+          });
         }
       }
 
@@ -1089,10 +1108,20 @@ struct Model::Impl {
                    attn_res_out_q, 1, final_norm, d_final_h, nullptr,
                    rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
         if (capture_taps) {
-          for (int t = 0; t < rows; ++t) {
-            q.memcpy(d_taps + (static_cast<size_t>(t) * 4 + 3) * H, d_final_h + static_cast<size_t>(t) * H,
-                     static_cast<size_t>(H) * sizeof(bf16));
-          }
+          const bf16 *src = d_final_h;
+          bf16 *dst = d_taps;
+          const int64_t tot = static_cast<int64_t>(rows) * H;
+          constexpr int kWG = 256;
+          const size_t gsz = static_cast<size_t>((tot + kWG - 1) / kWG) * kWG;
+          q.submit([&](sycl::handler &h) {
+            h.parallel_for(sycl::nd_range<1>(gsz, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+              const int64_t idx = static_cast<int64_t>(it.get_global_id(0));
+              if (idx >= tot) return;
+              const int t = static_cast<int>(idx / H);
+              const int c = static_cast<int>(idx % H);
+              dst[(static_cast<size_t>(t) * 4 + 3) * H + c] = src[idx];
+            });
+          });
         }
       } else {
         const int next_i = visits[v + 1].layer;
@@ -1143,8 +1172,7 @@ struct Model::Impl {
     const int glob_sp = bucket_splits(pos0 + rows, false, max_splits, rows, cfg.heads);
 
     if (graphs_on && rows <= max_rows_cap && (logits_dst == nullptr || logits_dst == d_logits)) {
-      const int32_t p_val = pos0;
-      q.memcpy(d_pos0, &p_val, sizeof(int32_t));
+      q.fill<int32_t>(d_pos0, pos0, 1);
       const GKey key{slot, rows, save_ver_sconv ? 1 : 0, capture_taps ? 1 : 0,
                      compute_logits_rows, parent_dev ? 1 : 0, loc_sp, glob_sp};
       auto it = graphs.find(key);
@@ -1412,33 +1440,70 @@ struct Model::Impl {
   }
 
   void snapshot_sconv(int slot) {
-    const int H = cfg.hidden;
-    const int KVD = cfg.kv_heads * cfg.head_dim;
-    for (auto &vs : slot_st[slot].vs) {
-      q.memcpy(vs.k_snap, vs.k_hist, 4 * KVD * sizeof(bf16));
-      q.memcpy(vs.v_snap, vs.v_hist, 4 * KVD * sizeof(bf16));
-      q.memcpy(vs.attn_snap, vs.attn_hist, 4 * H * sizeof(bf16));
-      q.memcpy(vs.mlp_snap, vs.mlp_hist, 4 * H * sizeof(bf16));
-    }
+    auto &ss = slot_st[slot];
+    q.memcpy(ss.sconv_snap_slab, ss.sconv_hist_slab, ss.sconv_hist_elems * sizeof(bf16));
   }
 
   void commit_sconv_prefix(int slot, int n_keep, int pos0) {
+    auto &ss = slot_st[slot];
     const int H = cfg.hidden;
     const int KVD = cfg.kv_heads * cfg.head_dim;
-    for (auto &vs : slot_st[slot].vs) {
-      q.memcpy(vs.k_hist, vs.k_snap, 4 * KVD * sizeof(bf16));
-      q.memcpy(vs.v_hist, vs.v_snap, 4 * KVD * sizeof(bf16));
-      q.memcpy(vs.attn_hist, vs.attn_snap, 4 * H * sizeof(bf16));
-      q.memcpy(vs.mlp_hist, vs.mlp_snap, 4 * H * sizeof(bf16));
-      const int start = std::max(0, n_keep - 4);
-      for (int t = start; t < n_keep; ++t) {
-        const size_t idx = static_cast<size_t>((pos0 + t) & 3);
-        q.memcpy(vs.k_hist + idx * KVD, vs.k_ver + static_cast<size_t>(t) * KVD, KVD * sizeof(bf16));
-        q.memcpy(vs.v_hist + idx * KVD, vs.v_ver + static_cast<size_t>(t) * KVD, KVD * sizeof(bf16));
-        q.memcpy(vs.attn_hist + idx * H, vs.attn_ver + static_cast<size_t>(t) * H, H * sizeof(bf16));
-        q.memcpy(vs.mlp_hist + idx * H, vs.mlp_ver + static_cast<size_t>(t) * H, H * sizeof(bf16));
-      }
-    }
+    const int mcap = max_rows_cap;
+    const int row_elems = 2 * KVD + 2 * H;
+    const size_t visit_hist = static_cast<size_t>(4) * row_elems;
+    const size_t visit_ver = static_cast<size_t>(mcap) * row_elems;
+    const int start = std::max(0, n_keep - 4);
+    int map_t[4] = {-1, -1, -1, -1};
+    for (int t = start; t < n_keep; ++t) map_t[(pos0 + t) & 3] = t;
+    const int mt0 = map_t[0], mt1 = map_t[1], mt2 = map_t[2], mt3 = map_t[3];
+
+    bf16 *hist_slab = ss.sconv_hist_slab;
+    const bf16 *snap_slab = ss.sconv_snap_slab;
+    const bf16 *ver_slab = ss.sconv_ver_slab;
+    const size_t total = ss.sconv_hist_elems;
+    constexpr int kWG = 256;
+    const size_t gsz = ((total + kWG - 1) / kWG) * kWG;
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(gsz, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const size_t v = idx / visit_hist;
+        const size_t rem = idx % visit_hist;
+        int ring = 0;
+        int col = 0;
+        size_t ver_off = 0;
+        const size_t b0 = static_cast<size_t>(4 * KVD);
+        const size_t b1 = static_cast<size_t>(8 * KVD);
+        const size_t b2 = b1 + static_cast<size_t>(4 * H);
+        if (rem < b0) {
+          ring = static_cast<int>(rem / KVD);
+          col = static_cast<int>(rem % KVD);
+          ver_off = 0;
+        } else if (rem < b1) {
+          const size_t r1 = rem - b0;
+          ring = static_cast<int>(r1 / KVD);
+          col = static_cast<int>(r1 % KVD);
+          ver_off = static_cast<size_t>(mcap) * KVD;
+        } else if (rem < b2) {
+          const size_t r2 = rem - b1;
+          ring = static_cast<int>(r2 / H);
+          col = static_cast<int>(r2 % H);
+          ver_off = static_cast<size_t>(mcap) * (2 * KVD);
+        } else {
+          const size_t r3 = rem - b2;
+          ring = static_cast<int>(r3 / H);
+          col = static_cast<int>(r3 % H);
+          ver_off = static_cast<size_t>(mcap) * (2 * KVD + H);
+        }
+        const int t = (ring == 0) ? mt0 : (ring == 1) ? mt1 : (ring == 2) ? mt2 : mt3;
+        if (t >= 0) {
+          const size_t stride_c = (rem < b1) ? static_cast<size_t>(KVD) : static_cast<size_t>(H);
+          hist_slab[idx] = ver_slab[v * visit_ver + ver_off + static_cast<size_t>(t) * stride_c + col];
+        } else {
+          hist_slab[idx] = snap_slab[idx];
+        }
+      });
+    });
   }
 };
 
@@ -1473,12 +1538,9 @@ void Model::begin(int slot) {
   auto &ss = m_->slot_st[slot];
   ss.pos = 0;
   ss.verify_rows = 0;
-  for (auto &vs : ss.vs) {
-    m_->q.memset(vs.k_hist, 0, 4 * KVD * sizeof(bf16));
-    m_->q.memset(vs.v_hist, 0, 4 * KVD * sizeof(bf16));
-    m_->q.memset(vs.attn_hist, 0, 4 * H * sizeof(bf16));
-    m_->q.memset(vs.mlp_hist, 0, 4 * H * sizeof(bf16));
-  }
+  (void)H;
+  (void)KVD;
+  m_->q.memset(ss.sconv_hist_slab, 0, ss.sconv_hist_elems * sizeof(bf16));
   if (m_->dflare) m_->dflare->reset_slot(slot);
 }
 

@@ -347,42 +347,92 @@ sycl::event k_sconv_static(sycl::queue &q, const bf16 *x, const bf16 *w, const b
   constexpr float kScale = 0.44721359549995793f;  // 5^-0.5
   constexpr int kWG = 128;
   const int n_grp = (C + kWG - 1) / kWG;
-  return q.submit([&](sycl::handler &h) {
-    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_grp) * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-      const int c = static_cast<int>(it.get_global_id(0));
-      if (c >= C) return;
-      const float w0 = static_cast<float>(w[c * 4 + 0]);
-      const float w1 = static_cast<float>(w[c * 4 + 1]);
-      const float w2 = static_cast<float>(w[c * 4 + 2]);
-      const float w3 = static_cast<float>(w[c * 4 + 3]);
 
-      const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
-      // Load 3 prior taps before pos0
-      float h3 = (pos0 >= 3) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 3) & 3) * C + c]) : 0.0f;
-      float h2 = (pos0 >= 2) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 2) & 3) * C + c]) : 0.0f;
-      float h1 = (pos0 >= 1) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 1) & 3) * C + c]) : 0.0f;
-
-      for (int t = 0; t < rows; ++t) {
-        const size_t off = static_cast<size_t>(t) * C + c;
-        const bf16 cur_b = x_f32 ? bf16(x_f32[off]) : x[off];
+  if (rows <= 1) {
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_grp) * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int c = static_cast<int>(it.get_global_id(0));
+        if (c >= C || rows <= 0) return;
+        const float w0 = static_cast<float>(w[c * 4 + 0]);
+        const float w1 = static_cast<float>(w[c * 4 + 1]);
+        const float w2 = static_cast<float>(w[c * 4 + 2]);
+        const float w3 = static_cast<float>(w[c * 4 + 3]);
+        const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
+        const float h3 = (pos0 >= 3) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 3) & 3) * C + c]) : 0.0f;
+        const float h2 = (pos0 >= 2) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 2) & 3) * C + c]) : 0.0f;
+        const float h1 = (pos0 >= 1) ? static_cast<float>(hist_in[static_cast<size_t>((pos0 - 1) & 3) * C + c]) : 0.0f;
+        const bf16 cur_b = x_f32 ? bf16(x_f32[c]) : x[c];
         const float cur = static_cast<float>(cur_b);
         const float conv = (w0 * h3 + w1 * h2 + w2 * h1 + w3 * cur + cur) * kScale;
         bf16 y_b = bf16(conv);
         if (addend) {
-          float acc = static_cast<float>(addend[off]);
-          if (res) acc = static_cast<float>(res[off]) + acc;
+          float acc = static_cast<float>(addend[c]);
+          if (res) acc = static_cast<float>(res[c]) + acc;
           y_b = bf16(acc + static_cast<float>(y_b));
         }
-        out[off] = y_b;
-        if (update_hist) {
-          hist_out[static_cast<size_t>((pos0 + t) & 3) * C + c] = cur_b;
+        out[c] = y_b;
+        if (update_hist) hist_out[static_cast<size_t>(pos0 & 3) * C + c] = cur_b;
+      });
+    });
+  }
+
+  // Parallel across ALL rows (W=4 FIR has ZERO recurrence!). Separate race-free 4-row hist epilogue.
+  auto ev = q.submit([&](sycl::handler &h) {
+    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * n_grp * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int g = static_cast<int>(it.get_group(0));
+      const int t = g / n_grp;
+      const int cg = g % n_grp;
+      const int c = cg * kWG + static_cast<int>(it.get_local_id(0));
+      if (c >= C) return;
+
+      const float w0 = static_cast<float>(w[c * 4 + 0]);
+      const float w1 = static_cast<float>(w[c * 4 + 1]);
+      const float w2 = static_cast<float>(w[c * 4 + 2]);
+      const float w3 = static_cast<float>(w[c * 4 + 3]);
+      const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
+
+      auto load_tap = [&](int lag) -> float {
+        const int idx = t - lag;
+        if (idx >= 0) {
+          const size_t off = static_cast<size_t>(idx) * C + c;
+          return static_cast<float>(x_f32 ? bf16(x_f32[off]) : x[off]);
         }
-        h3 = h2;
-        h2 = h1;
-        h1 = cur;
+        const int p = pos0 + idx;
+        return (p >= 0) ? static_cast<float>(hist_in[static_cast<size_t>(p & 3) * C + c]) : 0.0f;
+      };
+
+      const float cur = load_tap(0);
+      const float h1 = load_tap(1);
+      const float h2 = load_tap(2);
+      const float h3 = load_tap(3);
+      const float conv = (w0 * h3 + w1 * h2 + w2 * h1 + w3 * cur + cur) * kScale;
+      bf16 y_b = bf16(conv);
+      const size_t off = static_cast<size_t>(t) * C + c;
+      if (addend) {
+        float acc = static_cast<float>(addend[off]);
+        if (res) acc = static_cast<float>(res[off]) + acc;
+        y_b = bf16(acc + static_cast<float>(y_b));
       }
+      out[off] = y_b;
     });
   });
+
+  if (update_hist) {
+    const int n_tail = (rows < 4) ? rows : 4;
+    ev = q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_grp) * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int c = static_cast<int>(it.get_global_id(0));
+        if (c >= C) return;
+        const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
+        for (int k = 0; k < n_tail; ++k) {
+          const int t = rows - n_tail + k;
+          const size_t off = static_cast<size_t>(t) * C + c;
+          hist_out[static_cast<size_t>((pos0 + t) & 3) * C + c] = x_f32 ? bf16(x_f32[off]) : x[off];
+        }
+      });
+    });
+  }
+  return ev;
 }
 
 sycl::event k_attn_kv_sconv_norm(sycl::queue &q, const bf16 *k_in, const bf16 *v_in,
@@ -393,89 +443,229 @@ sycl::event k_attn_kv_sconv_norm(sycl::queue &q, const bf16 *k_in, const bf16 *v
                                  bf16 *k_out, bf16 *v_out,
                                  int rows, int kv_heads, int head_dim, int pos0_val,
                                  float qk_clip, float eps, bool update_hist, const int32_t *pos0_dev, const float *k_in_f32, const float *v_in_f32, int stride_f32, int k_col_off, int v_col_off) {
-  // One WG per (is_v, kv_head) of size head_dim (128). Loops sequentially over t=0..rows-1 in registers!
+  // Parallel across ALL (row, is_v, kv_head) using 1 subgroup-16 (8 dims/lane) -> ZERO workgroup barriers!
   // Static: oldest-first scaled by 5^-0.5; Dynamic: newest-first (static_w[l,c] + dyn[t,h,l]) scaled by 9^-0.5 = 1/3.
   const int C = kv_heads * head_dim;
   const bool is_dyn = (dyn_k != nullptr);
   const float scale = is_dyn ? (1.0f / 3.0f) : 0.44721359549995793f;
-  const int n_groups = 2 * kv_heads;
-  return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> smem(sycl::range<1>(128), h);
-    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_groups) * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-      const int gid = static_cast<int>(it.get_group(0));
-      const bool is_v = (gid >= kv_heads);
-      const int head = is_v ? (gid - kv_heads) : gid;
-      const int d = static_cast<int>(it.get_local_id(0));
-      const int c = head * head_dim + d;
+  const int n_heads2 = 2 * kv_heads;
+  const int total_sg = rows * n_heads2;
+  constexpr int kSgPerWg = 8;
+  const int n_wgs = (total_sg + kSgPerWg - 1) / kSgPerWg;
 
-      const bf16 *xin = is_v ? v_in : k_in;
-      const bf16 *wp = is_v ? wv : wk;
-      const float *dp = is_v ? dyn_v : dyn_k;
-      const bf16 *hin = is_v ? v_hist_in : k_hist_in;
-      bf16 *hout = is_v ? v_hist_out : k_hist_out;
-      bf16 *yout = is_v ? v_out : k_out;
+  auto ev = q.submit([&](sycl::handler &h) {
+    h.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(n_wgs) * (kSgPerWg * 16), kSgPerWg * 16),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+          auto sg = it.get_sub_group();
+          const int sg_id = static_cast<int>(it.get_group(0)) * kSgPerWg + static_cast<int>(sg.get_group_linear_id());
+          if (sg_id >= total_sg) return;
+          const int lane = static_cast<int>(sg.get_local_linear_id());
+          const int t = sg_id / n_heads2;
+          const int vh = sg_id % n_heads2;
+          const bool is_v = (vh >= kv_heads);
+          const int head = is_v ? (vh - kv_heads) : vh;
 
-      float sw0, sw1, sw2, sw3;
-      if (is_dyn) {
-        // static_w shape [4, C], newest tap first (l=0 is x[t], l=1 is x[t-1], l=2 is x[t-2], l=3 is x[t-3])
-        sw0 = static_cast<float>(wp[0 * C + c]);
-        sw1 = static_cast<float>(wp[1 * C + c]);
-        sw2 = static_cast<float>(wp[2 * C + c]);
-        sw3 = static_cast<float>(wp[3 * C + c]);
-      } else {
-        // weight shape [C, 4], oldest tap first
-        sw0 = static_cast<float>(wp[c * 4 + 0]);
-        sw1 = static_cast<float>(wp[c * 4 + 1]);
-        sw2 = static_cast<float>(wp[c * 4 + 2]);
-        sw3 = static_cast<float>(wp[c * 4 + 3]);
-      }
+          const bf16 *xin = is_v ? v_in : k_in;
+          const bf16 *wp = is_v ? wv : wk;
+          const float *dp = is_v ? dyn_v : dyn_k;
+          const bf16 *hin = is_v ? v_hist_in : k_hist_in;
+          bf16 *yout = is_v ? v_out : k_out;
+          const float *fsrc = is_v ? v_in_f32 : k_in_f32;
+          const int fcol = is_v ? v_col_off : k_col_off;
+          const int fstride = (stride_f32 > 0) ? stride_f32 : C;
+          const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
 
-      const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
-      float h3 = (pos0 >= 3) ? static_cast<float>(hin[static_cast<size_t>((pos0 - 3) & 3) * C + c]) : 0.0f;
-      float h2 = (pos0 >= 2) ? static_cast<float>(hin[static_cast<size_t>((pos0 - 2) & 3) * C + c]) : 0.0f;
-      float h1 = (pos0 >= 1) ? static_cast<float>(hin[static_cast<size_t>((pos0 - 1) & 3) * C + c]) : 0.0f;
+          float dt0 = 0.0f, dt1 = 0.0f, dt2 = 0.0f, dt3 = 0.0f;
+          if (is_dyn) {
+            const float *dt = dp + (static_cast<size_t>(t) * kv_heads + head) * 4;
+            dt0 = dt[0]; dt1 = dt[1]; dt2 = dt[2]; dt3 = dt[3];
+          }
 
-      for (int t = 0; t < rows; ++t) {
-        const size_t off = static_cast<size_t>(t) * C + c;
+          float yv[8];
+          float ssq = 0.0f;
+          const int d0 = lane * 8;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int c = head * head_dim + d0 + j;
+            auto load_tap = [&](int lag) -> float {
+              const int idx = t - lag;
+              if (idx >= 0) {
+                return static_cast<float>(fsrc ? bf16(fsrc[static_cast<size_t>(idx) * fstride + fcol + c])
+                                               : xin[static_cast<size_t>(idx) * C + c]);
+              }
+              const int p = pos0 + idx;
+              return (p >= 0) ? static_cast<float>(hin[static_cast<size_t>(p & 3) * C + c]) : 0.0f;
+            };
+            const float cur = load_tap(0);
+            const float h1 = load_tap(1);
+            const float h2 = load_tap(2);
+            const float h3 = load_tap(3);
+            float conv = 0.0f;
+            if (is_dyn) {
+              const float sw0 = static_cast<float>(wp[0 * C + c]);
+              const float sw1 = static_cast<float>(wp[1 * C + c]);
+              const float sw2 = static_cast<float>(wp[2 * C + c]);
+              const float sw3 = static_cast<float>(wp[3 * C + c]);
+              conv = ((sw0 + dt0) * cur + (sw1 + dt1) * h1 + (sw2 + dt2) * h2 + (sw3 + dt3) * h3 + cur) * scale;
+            } else {
+              const float sw0 = static_cast<float>(wp[c * 4 + 0]);
+              const float sw1 = static_cast<float>(wp[c * 4 + 1]);
+              const float sw2 = static_cast<float>(wp[c * 4 + 2]);
+              const float sw3 = static_cast<float>(wp[c * 4 + 3]);
+              conv = (sw0 * h3 + sw1 * h2 + sw2 * h1 + sw3 * cur + cur) * scale;
+            }
+            // Round conv output to bf16 before K-clip / V-norm (exact match to ops/sconv.py:794!)
+            const float y = static_cast<float>(bf16(conv));
+            yv[j] = y;
+            ssq += y * y;
+          }
+
+          const float tot_ssq = sycl::reduce_over_group(sg, ssq, sycl::plus<float>());
+          float mult = 1.0f;
+          if (is_v) {
+            mult = sycl::rsqrt(tot_ssq / static_cast<float>(head_dim) + eps);
+          } else {
+            const float nrm = (tot_ssq > 0.0f) ? sycl::sqrt(tot_ssq) : 0.0f;
+            mult = sycl::fmin(qk_clip / (nrm + eps), 1.0f);
+          }
+
+          const size_t out_base = static_cast<size_t>(t) * C + head * head_dim + d0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            yout[out_base + j] = bf16(yv[j] * mult);
+          }
+        });
+  });
+
+  if (update_hist) {
+    const int n_tail = (rows < 4) ? rows : 4;
+    const int n_cgrp = (C + 127) / 128;
+    ev = q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(2 * n_cgrp) * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int g = static_cast<int>(it.get_group(0));
+        const bool is_v = (g >= n_cgrp);
+        const int cg = is_v ? (g - n_cgrp) : g;
+        const int c = cg * 128 + static_cast<int>(it.get_local_id(0));
+        if (c >= C) return;
+        const bf16 *xin = is_v ? v_in : k_in;
+        bf16 *hout = is_v ? v_hist_out : k_hist_out;
         const float *fsrc = is_v ? v_in_f32 : k_in_f32;
         const int fcol = is_v ? v_col_off : k_col_off;
-        const bf16 cur_b = fsrc ? bf16(fsrc[static_cast<size_t>(t) * (stride_f32 > 0 ? stride_f32 : C) + fcol + c]) : xin[off];
-        const float cur = static_cast<float>(cur_b);
-        float conv = 0.0f;
-        if (is_dyn) {
-          const float *dt = dp + (static_cast<size_t>(t) * kv_heads + head) * 4;
-          conv = ((sw0 + dt[0]) * cur + (sw1 + dt[1]) * h1 + (sw2 + dt[2]) * h2 + (sw3 + dt[3]) * h3 + cur) * scale;
-        } else {
-          conv = (sw0 * h3 + sw1 * h2 + sw2 * h1 + sw3 * cur + cur) * scale;
-        }
-        // Round conv output to bf16 before K-clip / V-norm (exact match to ops/sconv.py:794!)
-        const float y = static_cast<float>(bf16(conv));
-        smem[d] = y * y;
-        sycl::group_barrier(it.get_group());
-        for (int s = 64; s > 0; s >>= 1) {
-          if (d < s) smem[d] += smem[d + s];
-          sycl::group_barrier(it.get_group());
-        }
-        const float ssq = smem[0];
-        float yf = y;
-        if (is_v) {
-          yf = y * sycl::rsqrt(ssq / static_cast<float>(head_dim) + eps);
-        } else {
-          const float nrm = (ssq > 0.0f) ? sycl::sqrt(ssq) : 0.0f;
-          const float sc = sycl::fmin(qk_clip / (nrm + eps), 1.0f);
-          yf = y * sc;
-        }
-        yout[off] = bf16(yf);
-        if (update_hist) {
+        const int fstride = (stride_f32 > 0) ? stride_f32 : C;
+        const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
+        for (int k = 0; k < n_tail; ++k) {
+          const int t = rows - n_tail + k;
+          const bf16 cur_b = fsrc ? bf16(fsrc[static_cast<size_t>(t) * fstride + fcol + c])
+                                  : xin[static_cast<size_t>(t) * C + c];
           hout[static_cast<size_t>((pos0 + t) & 3) * C + c] = cur_b;
         }
-        h3 = h2;
-        h2 = h1;
-        h1 = cur;
-      }
+      });
     });
+  }
+  return ev;
+}
+
+namespace {
+
+// Zero-spill ESIMD XMX dpas<8,8> Q/R prologue for prefill (rows >= 32, rel_extent == 1024, d_rel == 16):
+// 1 WG of 16 ESIMD threads per 8 (row, head) pairs:
+//   - threads 0..7 clip Q[m, 0..127] and R[m, 0..15] -> store R[8, 16] bf16 into 256 B SLM
+//   - all 16 threads compute 4 x 16 = 64 output cols of rel_logits via 4 xmx::dpas<8,8> + coalesced block_store!
+sycl::event launch_qr_prologue_xmx(sycl::queue &q, const float *q_in, const float *r_in,
+                                   const bf16 *q_scale, const bf16 *r_scale, const bf16 *rel_proj,
+                                   bf16 *q_out, bf16 *rel_out,
+                                   int rows, int heads, int rel_extent,
+                                   int pos0_val, float qk_clip, float rel_clip, float eps,
+                                   bool is_global, int n_floor, float alpha, const int32_t *pos0_dev, int q_stride) {
+  namespace xmx = sycl::ext::intel::esimd::xmx;
+  constexpr int kWG = 16;
+  const int total_rh = rows * heads;
+  const int n_mblk = (total_rh + 7) / 8;
+  const int qst = (q_stride > 0) ? q_stride : (heads * 128);
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(n_mblk) * kWG, kWG),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<256>();
+          const int mblk = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int pos0 = pos0_dev ? pos0_dev[0] : pos0_val;
+          const int rh0 = mblk * 8;
+
+          if (lid < 8) {
+            const int rh = rh0 + lid;
+            if (rh < total_rh) {
+              const int t = rh / heads;
+              const int hd = rh % heads;
+              float tau = 1.0f;
+              if (is_global) {
+                const float ratio = static_cast<float>(pos0 + t + 1) / static_cast<float>(n_floor);
+                if (ratio > 1.0f) tau = 1.0f + alpha * esimd::log(ratio);
+              }
+              const size_t qin_off = static_cast<size_t>(t) * qst + static_cast<size_t>(hd) * 128;
+              const size_t qout_off = static_cast<size_t>(rh) * 128;
+              esimd::simd<float, 64> q0 = esimd::block_load<float, 64>(q_in + qin_off) *
+                                          esimd::convert<float>(esimd::block_load<bf16, 64>(q_scale + hd * 128));
+              esimd::simd<float, 64> q1 = esimd::block_load<float, 64>(q_in + qin_off + 64) *
+                                          esimd::convert<float>(esimd::block_load<bf16, 64>(q_scale + hd * 128 + 64));
+              const float qssq = esimd::reduce<float>(q0 * q0 + q1 * q1, std::plus<>{});
+              const float qn = (qssq > 0.0f) ? esimd::sqrt(qssq) : 0.0f;
+              const float qsc_val = qk_clip / (qn + eps);
+              const float qsc = (qsc_val < 1.0f) ? qsc_val : 1.0f;
+              q0 *= qsc;
+              q1 *= qsc;
+              if (is_global) {
+                q0 = esimd::convert<float>(esimd::convert<bf16>(q0)) * tau;
+                q1 = esimd::convert<float>(esimd::convert<bf16>(q1)) * tau;
+              }
+              esimd::block_store<bf16, 64>(q_out + qout_off, esimd::convert<bf16>(q0));
+              esimd::block_store<bf16, 64>(q_out + qout_off + 64, esimd::convert<bf16>(q1));
+
+              esimd::simd<float, 16> rv = esimd::block_load<float, 16>(r_in + static_cast<size_t>(rh) * 16) *
+                                          esimd::convert<float>(esimd::block_load<bf16, 16>(r_scale + hd * 16));
+              const float rssq = esimd::reduce<float>(rv * rv, std::plus<>{});
+              const float rn = (rssq > 0.0f) ? esimd::sqrt(rssq) : 0.0f;
+              const float rsc_val = rel_clip / (rn + eps);
+              const float rsc = (rsc_val < 1.0f) ? rsc_val : 1.0f;
+              rv *= rsc;
+              if (is_global) rv = esimd::convert<float>(esimd::convert<bf16>(rv)) * tau;
+              esimd::slm_block_store<bf16, 16>(static_cast<uint32_t>(lid * 32), esimd::convert<bf16>(rv));
+            } else {
+              esimd::slm_block_store<bf16, 16>(static_cast<uint32_t>(lid * 32), esimd::simd<bf16, 16>(bf16(0.0f)));
+            }
+          }
+          esimd::barrier();
+
+          esimd::simd<bf16, 128> A = esimd::slm_block_load<bf16, 128>(0);
+          const int e_base = lid * 64;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            const int e0 = e_base + c * 16;
+            esimd::simd<bf16, 256> B;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              esimd::simd<bf16, 16> r0 = esimd::block_load<bf16, 16>(rel_proj + static_cast<size_t>(2 * k) * rel_extent + e0);
+              esimd::simd<bf16, 16> r1 = esimd::block_load<bf16, 16>(rel_proj + static_cast<size_t>(2 * k + 1) * rel_extent + e0);
+              B.select<16, 2>(k * 32) = r0;
+              B.select<16, 2>(k * 32 + 1) = r1;
+            }
+            esimd::simd<float, 128> C = xmx::dpas<8, 8, float, float, bf16, bf16>(esimd::simd<float, 128>(0.0f), B, A);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+              const int rh = rh0 + m;
+              if (rh < total_rh) {
+                esimd::block_store<bf16, 16>(rel_out + static_cast<size_t>(rh) * rel_extent + e0,
+                                             esimd::convert<bf16>(C.select<16, 1>(m * 16).read()));
+              }
+            }
+          }
+        });
   });
 }
+
+}  // namespace
 
 sycl::event k_attn_qr_prologue(sycl::queue &q, const float *q_in, const float *r_in,
                                const bf16 *q_scale, const bf16 *r_scale, const bf16 *rel_proj,
@@ -483,10 +673,12 @@ sycl::event k_attn_qr_prologue(sycl::queue &q, const float *q_in, const float *r
                                int rows, int heads, int head_dim, int d_rel, int rel_extent,
                                int pos0_val, float qk_clip, float rel_clip, float eps,
                                bool is_global, int n_floor, float alpha, const int32_t *pos0_dev, int q_stride) {
-  (void)head_dim; (void)d_rel;
-  // 8 WGs per (row, head) -> rows * 128 WGs (100% GPU occupancy even at rows=1!).
-  // WG slice s=0 also computes clipped Q (128 elems); ALL 8 slices compute 128 contiguous rel_logits cols!
   if (rows <= 0 || rel_extent <= 0) return {};
+  if (rows >= 32 && head_dim == 128 && d_rel == 16 && rel_extent == 1024) {
+    return launch_qr_prologue_xmx(q, q_in, r_in, q_scale, r_scale, rel_proj, q_out, rel_out,
+                                  rows, heads, rel_extent, pos0_val, qk_clip, rel_clip, eps,
+                                  is_global, n_floor, alpha, pos0_dev, q_stride);
+  }
   const int n_slices = (rel_extent + 127) / 128;
   const int total_wgs = rows * heads * n_slices;
   return q.submit([&](sycl::handler &h) {
@@ -510,7 +702,6 @@ sycl::event k_attn_qr_prologue(sycl::queue &q, const float *q_in, const float *r
             tau = 1.0f + alpha * sycl::log(ratio);
           }
 
-          // Slice 0 computes clipped Q (16 lanes x 8 elems via subgroup-16 reduce -> ZERO barriers!)
           if (sl == 0 && d < 16) {
             const size_t qin_off = static_cast<size_t>(t) * qst + static_cast<size_t>(hd) * 128 + lane * 8;
             const size_t qoff = (static_cast<size_t>(t) * heads + hd) * 128 + lane * 8;
@@ -532,7 +723,6 @@ sycl::event k_attn_qr_prologue(sycl::queue &q, const float *q_in, const float *r
             }
           }
 
-          // Every subgroup computes clipped r_buf[16] in registers via subgroup-16 (ZERO SLM, ZERO barriers!)
           const size_t roff = (static_cast<size_t>(t) * heads + hd) * 16;
           const float rv = r_in[roff + lane] * static_cast<float>(r_scale[hd * 16 + lane]);
           const float r_ssq = sycl::reduce_over_group(sg, rv * rv, sycl::plus<float>());
