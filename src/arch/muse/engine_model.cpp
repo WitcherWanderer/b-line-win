@@ -1895,13 +1895,14 @@ struct EngineModel::Impl {
   }
 
   void lane_init() {
-    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0;
+    // (host-staged: the lanes' flags would be polled in host RAM: the wait timed out there on 4x B60)
+    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0 && !fab.host_staged();
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
     lane_n = (e && *e) ? std::atoi(e) : (lane_elig ? (C == 2 ? 2 : 4) : 0);
     if (lane_n < 1) { lane_n = 0; return; }
     if (!lane_elig) {
       if (e && *e)
-        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN)\n");
+        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN, direct-peer cards)\n");
       lane_n = 0;
       return;
     }
@@ -2428,6 +2429,7 @@ struct EngineModel::Impl {
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
+        CardState &S = cs[static_cast<size_t>(c)];
         LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
