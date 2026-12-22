@@ -48,6 +48,8 @@ struct EngineOptions {
   std::string engram_graft_sha256;
   float engram_graft_alpha = 1.0f;
   float engram_graft_tau = 0.0f;
+  std::string qsa_model;        // opt-in distilled 13-global KVQSA indexer safetensors (empty = stock dense)
+  int qsa_topk = 512;           // selected 4-token blocks per global layer (64..2048)
 };
 
 struct EngineStats {

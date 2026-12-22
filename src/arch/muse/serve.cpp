@@ -32,7 +32,7 @@ int drafter_depth_of(const serve::Options &o) {
 bool muse_needs_col_split(const serve::Options &o) {
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
   return o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
-         !o.engram_graft.empty() || (o.drafter != 0 && !o.drafter_model.empty());
+         !o.engram_graft.empty() || !o.qsa_model.empty() || (o.drafter != 0 && !o.drafter_model.empty());
 }
 
 void check(const serve::Options &o) {
@@ -45,7 +45,7 @@ void check(const serve::Options &o) {
   const bool need_col = muse_needs_col_split(o);
   const bool tp2_row = o.tp == 2 && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
   if (tp2_row && need_col)
-    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, engram-graft, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
+    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, engram-graft, qsa-model, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
   if (o.slots < 1 || o.slots > 8) throw serve::OptionError("Muse serves --slots 1..8");
   if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP layer (use --drafter-model for the DFlash 2 drafter)");
   if (vision_on) {
@@ -117,6 +117,8 @@ class Backend final : public serve::Backend {
     eo.threads = o.threads;
     eo.kv = o.kv;
     eo.force_col_split = muse_needs_col_split(o);
+    eo.qsa_model = o.qsa_model;
+    eo.qsa_topk = o.qsa_topk;
     const Config cfg_m = Config::load(o.model_dir);
     eo.snapshots = snapshots_of(o, cfg_m);
     if (o.drafter != 0 && !o.drafter_model.empty()) {

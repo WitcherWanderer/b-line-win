@@ -430,6 +430,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
       {"--copy-lookup", "0|1", i32(o.copy_lookup)},
+      {"--qsa-model", "PATH", str(o.qsa_model)},
+      {"--qsa-topk", "64..2048", i32(o.qsa_topk)},
       {"--conf-rows", "0|1", i32(o.conf_rows)},
       // adapters
       {"--lora", "DIR", str(o.lora)},
@@ -647,6 +649,7 @@ int validate(const serve::Options &o) {
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.copy_lookup != 0 && o.copy_lookup != 1) return bad("--copy-lookup takes 0 or 1");
+  if (o.qsa_topk < 64 || o.qsa_topk > 2048) return bad("--qsa-topk takes 64..2048");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
@@ -836,6 +839,10 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
     if (!given("--copy-lookup"))
       if (const char *v = std::getenv("XEN_MUSE_COPY_LOOKUP"); v && v[0] != '\0') o.copy_lookup = bit(v);
+    if (!given("--qsa-model"))
+      if (const char *v = std::getenv("XEN_MUSE_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;
+    if (!given("--qsa-topk"))
+      if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
     if (!given("--vision"))
       if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') o.vision = bit(v);
     if (!given("--vision-cpu"))

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "engine_kernels.hpp"
+#include "kvqsa.hpp"
 #include "mix_kernels.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/arch/common/dflash.hpp"
@@ -238,6 +239,9 @@ struct EngineModel::Impl {
   std::vector<std::vector<float>> logits_shards;
   std::unique_ptr<arch::HeadCands> cands;
   std::unique_ptr<arch::TpGpuSampler> gpu_sampler;
+  std::unique_ptr<MuseKvQsa> kvqsa;
+  bool kv_host_global = false;
+  std::vector<std::pair<int, void *>> host_kv_ptrs;
   int fetch_arm = -1;
   int fetch_done = 0;
   using StepExec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
@@ -596,6 +600,8 @@ struct EngineModel::Impl {
       for (size_t b : df_card_bytes) mix_u64(static_cast<uint64_t>(b));
       mix_str(opts.drafter_dir);
     }
+    mix_u64(kvqsa ? 1ULL : 0ULL);
+    if (kvqsa) { mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks())); mix_str(opts.qsa_model); }
     mix_str(model_dir);
     uint64_t base_tag = h ? h : 1ULL;
     spill_tag = engram_graft::combine_spill_tag(
@@ -734,20 +740,20 @@ struct EngineModel::Impl {
   bool prof = std::getenv("XEN_MUSE_PROF") != nullptr;
   struct ProfAcc {
     double host_wait_ms = 0, embed_ms = 0, rms_ms = 0, prequant_ms = 0, qkvg_ms = 0, qkprep_ms = 0;
-    double attn_loc_ms = 0, attn_glob_ms = 0, gate_o_ms = 0, reduce_ms = 0, mlp_gu_ms = 0, swiglu_ms = 0;
+    double attn_loc_ms = 0, attn_glob_ms = 0, kvqsa_ms = 0, gate_o_ms = 0, reduce_ms = 0, mlp_gu_ms = 0, swiglu_ms = 0;
     double mlp_dn_ms = 0, post_ms = 0, head_ms = 0, dflash_ms = 0;
     double step_card_ms = 0;
     int steps = 0, rows_sum = 0;
     void print(const char *tag) const {
       if (!steps) return;
-      double tot = host_wait_ms + embed_ms + rms_ms + prequant_ms + qkvg_ms + qkprep_ms + attn_loc_ms + attn_glob_ms + gate_o_ms + reduce_ms + mlp_gu_ms + swiglu_ms + mlp_dn_ms + post_ms + head_ms + dflash_ms;
+      double tot = host_wait_ms + embed_ms + rms_ms + prequant_ms + qkvg_ms + qkprep_ms + attn_loc_ms + attn_glob_ms + kvqsa_ms + gate_o_ms + reduce_ms + mlp_gu_ms + swiglu_ms + mlp_dn_ms + post_ms + head_ms + dflash_ms;
       std::fprintf(stderr,
         "[MUSE_PROF %s] steps=%d avg_rows=%.2f sum_mod=%.3f ms/step | step_card=%.3f ms\n"
-        "  host_wait=%.3f embed=%.3f rms=%.3f prequant=%.3f qkvg=%.3f qkprep=%.3f attn_loc(39L)=%.3f attn_glob(13L)=%.3f\n"
+        "  host_wait=%.3f embed=%.3f rms=%.3f prequant=%.3f qkvg=%.3f qkprep=%.3f attn_loc(39L)=%.3f attn_glob(13L)=%.3f kvqsa(13L)=%.3f\n"
         "  gate_o=%.3f reduce(104)=%.3f post(104)=%.3f mlp_gu=%.3f swiglu=%.3f mlp_dn=%.3f head=%.3f dflash=%.3f\n",
         tag, steps, double(rows_sum) / steps, tot / steps, step_card_ms / steps,
         host_wait_ms / steps, embed_ms / steps, rms_ms / steps, prequant_ms / steps, qkvg_ms / steps, qkprep_ms / steps,
-        attn_loc_ms / steps, attn_glob_ms / steps, gate_o_ms / steps, reduce_ms / steps, post_ms / steps,
+        attn_loc_ms / steps, attn_glob_ms / steps, kvqsa_ms / steps, gate_o_ms / steps, reduce_ms / steps, post_ms / steps,
         mlp_gu_ms / steps, swiglu_ms / steps, mlp_dn_ms / steps, head_ms / steps, dflash_ms / steps);
     }
   };
@@ -851,8 +857,22 @@ struct EngineModel::Impl {
         for (int c = 0; c < C; ++c)
           kernels::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), rows_max, std::max({cfg.hidden, cfg.heads * cfg.head_dim, cfg.intermediate}));
     }
+    { const char *he = std::getenv("XEN_MUSE_KV_HOST"); kv_host_global = (he && std::string(he) == "1" && !row_split); }
     kv_alloc();
     scratch_alloc();
+    if (!opts.qsa_model.empty()) {
+      const char *me = std::getenv("XEN_MUSE_QSA_MIN_POS");
+      const int64_t min_sp = (me && me[0] != '\0') ? std::atoll(me) : 4096;
+      kvqsa = MuseKvQsa::load(opts.qsa_model, cfg, fab, max_ctx, num_slots, rows_max, opts.qsa_topk, min_sp);
+      if (!opts.quiet) {
+        std::fprintf(stderr, "muse: KVQSA active (%d global NoPE layers, top_k=%d blocks, min_pos=%lld, %.1f MiB/card, global_kv=%s, file=%s)\n",
+                     kvqsa->n_global(), kvqsa->top_k_blocks(), static_cast<long long>(kvqsa->min_sparse_pos()),
+                     static_cast<double>(kvqsa->vram_bytes_per_card()) / 1048576.0,
+                     kv_host_global ? "host-RAM" : "GPU-VRAM", opts.qsa_model.c_str());
+      }
+    } else if (kv_host_global && !opts.quiet) {
+      std::fprintf(stderr, "muse: global KV allocated in USM host-RAM (XEN_MUSE_KV_HOST=1, dense attention)\n");
+    }
     if (!row_split) {
       const int hkv_l = kv_heads_local();
       for (int c = 0; c < C; ++c) {
@@ -967,12 +987,12 @@ struct EngineModel::Impl {
   ~Impl() {
     step_graphs.clear();
     gpu_sampler.reset();
-    for (const auto &S : cs)
-      if (S.head.w) kernels::w4_clear_cached(S.head.w);
+    kvqsa.reset();
     for (int c = 0; c < static_cast<int>(cs.size()); ++c) {
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
       try { qc.wait(); } catch (...) {}
       auto &S = cs[static_cast<size_t>(c)];
+      if (S.head.w) kernels::w4_clear_cached(S.head.w);
       for (void *p : {static_cast<void *>(S.ids_h), static_cast<void *>(S.pos_h), static_cast<void *>(S.tree_rec_h),
                       static_cast<void *>(S.tree_depths_h), static_cast<void *>(S.tree_ancm_h), static_cast<void *>(S.path_h),
                       static_cast<void *>(S.seg_rec_h), static_cast<void *>(S.row_slots_h),
@@ -983,11 +1003,24 @@ struct EngineModel::Impl {
       S.spill_bounce = nullptr;
       S.spill_bounce_bytes = 0;
     }
+    for (const auto &hp : host_kv_ptrs) {
+      if (hp.second && hp.first >= 0 && hp.first < static_cast<int>(cs.size()))
+        sycl::free(hp.second, fab.compute(static_cast<size_t>(hp.first)));
+    }
+    host_kv_ptrs.clear();
   }
 
   template <class T>
   T *alloc(int c, size_t n) {
     return static_cast<T *>(fab.alloc(static_cast<size_t>(c), std::max<size_t>(n * sizeof(T), 4096)));
+  }
+  template <class T>
+  T *alloc_kv(int c, size_t n, bool host_mem) {
+    if (!host_mem) return alloc<T>(c, n);
+    T *p = sycl::malloc_host<T>(std::max<size_t>(n, 1), fab.compute(static_cast<size_t>(c)));
+    if (!p) fail("kv_alloc: sycl::malloc_host failed for global KV");
+    host_kv_ptrs.emplace_back(c, p);
+    return p;
   }
   W4E w4_of(int c, const char *key) const {
     const auto &dt = dense->at(c, key);
@@ -1639,24 +1672,25 @@ struct EngineModel::Impl {
         S.slot_pages[static_cast<size_t>(l)] = spg;
         S.kv_pages[static_cast<size_t>(l)] = pages;
         const size_t n = static_cast<size_t>(pages) * 64 * hkv_l * cfg.head_dim;
+        const bool hkv_host = (!local && kv_host_global);
         if (kv_i4) {  // int4 KV: packed 4-bit K/V codes (64 B/head) + 2 packed (bf16 s, bf16 z) uint32 per (token, KV head)
-          S.kv_k4[static_cast<size_t>(l)] = alloc<uint8_t>(c, n / 2);
-          S.kv_v4[static_cast<size_t>(l)] = alloc<uint8_t>(c, n / 2);
+          S.kv_k4[static_cast<size_t>(l)] = alloc_kv<uint8_t>(c, n / 2, hkv_host);
+          S.kv_v4[static_cast<size_t>(l)] = alloc_kv<uint8_t>(c, n / 2, hkv_host);
           const size_t sn = static_cast<size_t>(pages) * 64 * hkv_l;
-          S.kv_ks4[static_cast<size_t>(l)] = alloc<uint32_t>(c, sn * 2);
-          S.kv_vs4[static_cast<size_t>(l)] = alloc<uint32_t>(c, sn * 2);
+          S.kv_ks4[static_cast<size_t>(l)] = alloc_kv<uint32_t>(c, sn * 2, hkv_host);
+          S.kv_vs4[static_cast<size_t>(l)] = alloc_kv<uint32_t>(c, sn * 2, hkv_host);
         } else if (kv_i8) {  // TP1 / TP2 weight split int8 KV: K and V int8 codes + one fp32 scale per (token, KV head)
-          S.kv_k8[static_cast<size_t>(l)] = alloc<int8_t>(c, n);
-          S.kv_v8[static_cast<size_t>(l)] = alloc<int8_t>(c, n);
+          S.kv_k8[static_cast<size_t>(l)] = alloc_kv<int8_t>(c, n, hkv_host);
+          S.kv_v8[static_cast<size_t>(l)] = alloc_kv<int8_t>(c, n, hkv_host);
           const size_t sn = static_cast<size_t>(pages) * 64 * hkv_l;
-          S.kv_ks[static_cast<size_t>(l)] = alloc<float>(c, sn);
-          S.kv_vs[static_cast<size_t>(l)] = alloc<float>(c, sn);
+          S.kv_ks[static_cast<size_t>(l)] = alloc_kv<float>(c, sn, hkv_host);
+          S.kv_vs[static_cast<size_t>(l)] = alloc_kv<float>(c, sn, hkv_host);
         } else if (row_split) {  // the peer's attention reads these rows: peer-resident, exported (alloc_mailbox)
           S.kv_k[static_cast<size_t>(l)] = static_cast<bf16 *>(fab.alloc_mailbox(static_cast<size_t>(c), n * 2));
           S.kv_v[static_cast<size_t>(l)] = static_cast<bf16 *>(fab.alloc_mailbox(static_cast<size_t>(c), n * 2));
         } else {
-          S.kv_k[static_cast<size_t>(l)] = alloc<bf16>(c, n);
-          S.kv_v[static_cast<size_t>(l)] = alloc<bf16>(c, n);
+          S.kv_k[static_cast<size_t>(l)] = alloc_kv<bf16>(c, n, hkv_host);
+          S.kv_v[static_cast<size_t>(l)] = alloc_kv<bf16>(c, n, hkv_host);
         }
       }
       S.kv_k_full = S.kv_k;
@@ -2002,6 +2036,7 @@ struct EngineModel::Impl {
     bool decode_head = false;        // true = head + softcap + device argmax on all rows; false = last_row -> row_host
     bool multi_slot = false;         // true = use row_slots_d / row_pos_d / row_rope_pos_d + seg_rec_d
     bool is_tree = false;
+    bool is_verify = false;
     int slot0 = 0;                   // slot index when !multi_slot
     const int32_t *tokens = nullptr; // [n_segs * seg_m]
     const int *seg_slots = nullptr;       // [n_segs] (when multi_slot)
@@ -2034,7 +2069,7 @@ struct EngineModel::Impl {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     auto sync_q = [&](int c) { fab.compute(static_cast<size_t>(c)).wait(); };
     auto t_step0 = now(), t0 = t_step0;
-    const bool use_graph = sp.decode_head && graphs_on && rows <= wide_tree_rows && !rs && !do_p && !debug && !mix_on &&
+    const bool use_graph = sp.decode_head && graphs_on && !kvqsa && rows <= wide_tree_rows && !rs && !do_p && !debug && !mix_on &&
                            (!sp.img_spans || sp.img_spans->empty()) &&
                            (sp.multi_slot || pos0_single > 0);
     const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
@@ -2227,6 +2262,10 @@ struct EngineModel::Impl {
                 bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
                 dflash->capture(c, q, feat_of[static_cast<size_t>(l - 1)], S.res + static_cast<size_t>(r0) * D, m, fd + static_cast<size_t>(r0) * fcols);
               }
+              if (kvqsa) {
+                const int gi = kvqsa->global_index(l);
+                if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
+              }
               kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
                                             S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
               break;
@@ -2300,7 +2339,8 @@ struct EngineModel::Impl {
               const bool next_is_layer = (l + 1 < cfg.layers);
               const bf16 *next_norm = next_is_layer ? S.layers[static_cast<size_t>(l + 1)].in_norm : S.final_norm;
               const bool dq = next_is_layer;  // can_qat_qkvg(c, l + 1) holds for every layer on this path; no head prequant (no decode_head)
-              tail(c, i, r0, m, use, LaneTail{w.post_ffn, next_norm, next_is_layer, dq, !dq});
+              const bool keep_xn_w = next_is_layer && kvqsa && kvqsa->global_index(l + 1) >= 0;
+              tail(c, i, r0, m, use, LaneTail{w.post_ffn, next_norm, next_is_layer, dq, !dq || keep_xn_w});
               break;
             }
           }
@@ -2481,10 +2521,25 @@ struct EngineModel::Impl {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
             const bool wide_t = sp.is_tree && cnt > 16;
+            kernels::GqaTrainedPrefill qplan{};
+            const kernels::GqaTrainedPrefill *qplan_ptr = nullptr;
+            if (!local && kvqsa && !rs) {
+              const int gi = kvqsa->global_index(l);
+              if (gi >= 0) {
+                auto tq0 = now();
+                if (!sp.decode_head || cnt > MuseKvQsa::kMaxDecodeRows) {
+                  kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single, cnt, S.xn);
+                } else {
+                  qplan = kvqsa->decode_plan(c, q, gi, sp.slot0, S.pos_word_d, cnt, S.xn, sp.is_verify);
+                  qplan_ptr = &qplan;
+                }
+                if (do_p) { q.wait(); PA.kvqsa_ms += ms(tq0, now()); t0 = now(); }
+              }
+            }
             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
                                       (sp.is_tree && !wide_t) ? S.tree_rec_d : nullptr, nullptr, 0,
-                                      wide_t ? S.tree_ancm_d : nullptr, wide_t ? S.tree_depths_d : nullptr);
+                                      wide_t ? S.tree_ancm_d : nullptr, wide_t ? S.tree_depths_d : nullptr, qplan_ptr);
           }
         }
         if (tap0 && l == 0 && c == 0) {
@@ -2638,7 +2693,7 @@ struct EngineModel::Impl {
                 const bool dq = (graft_on && l == 0) ? false : (next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c));
                 if (next_is_layer) qat_ready_qkvg[static_cast<size_t>(c)] = dq;
                 else qat_ready_head[static_cast<size_t>(c)] = dq;
-                const bool keep_xn = (!next_is_layer && cap_on);
+                const bool keep_xn = (!next_is_layer && cap_on) || (next_is_layer && kvqsa && kvqsa->global_index(l + 1) >= 0);
                 return LaneTail{w.post_ffn, next_norm, next_centered, dq, !(dq && !keep_xn)};
               });
         } else
@@ -2650,7 +2705,7 @@ struct EngineModel::Impl {
           const bool do_qat = (graft_on && l == 0) ? false : (next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c));
           if (next_is_layer) qat_ready_qkvg[static_cast<size_t>(c)] = do_qat;
           else qat_ready_head[static_cast<size_t>(c)] = do_qat;
-          const bool keep_xn = (!next_is_layer && cap_on);
+          const bool keep_xn = (!next_is_layer && cap_on) || (next_is_layer && kvqsa && kvqsa->global_index(l + 1) >= 0);
           kernels::muse_pair_post_norm_rmsnorm_qat(
               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
               S.res, w.post_ffn, next_norm, D, cfg.post_norm_eps, cfg.rms_eps, cnt, next_centered,
@@ -3052,6 +3107,10 @@ void EngineModel::snap_fork(int dst, int src, int id) {
          ", snap_slot " + std::to_string(s.slot) + ", src " + std::to_string(src) + " at " +
          std::to_string(impl_->pos[static_cast<size_t>(src)]) + ")");
   impl_->copy_global_kv(dst, src, s.pos);
+  if (impl_->kvqsa) {
+    for (int c = 0; c < impl_->C; ++c)
+      impl_->kvqsa->copy_slot(c, impl_->fab.compute(static_cast<size_t>(c)), dst, src, s.pos);
+  }
   impl_->copy_rings(dst, s, false);
   impl_->pos[static_cast<size_t>(dst)] = s.pos;
   impl_->tree_parents_[static_cast<size_t>(dst)].clear();
@@ -3317,6 +3376,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   sp.decode_head = true;
   sp.multi_slot = (!long_chain && !wide_tree && impl_->num_slots > 1);
   sp.is_tree = is_tree;
+  sp.is_verify = true;
   sp.slot0 = impl_->verify_slots[0];
   sp.tokens = toks.data();
   sp.seg_slots = impl_->verify_slots.data();
@@ -3402,6 +3462,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     if (x.n < 1 || x.n > R || !x.next) fail("accept: rows/keep");
     // Block-16 DFlash-2 trees have depth <= 15 (enforced in verify()), so any accepted root-to-leaf path has x.n <= 16.
     if (wide_tree && x.n > 16) fail("accept: wide tree accepted path exceeds 16 rows");
+    bool off_chain_qsa = false;
     if (x.path) {
       bool off_chain = false;
       for (int r = 0; r < x.n; ++r) {
@@ -3433,7 +3494,15 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
                                    KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);
           }
         }
+        off_chain_qsa = true;
         for (int r = 0; r < ctx_R; ++r) feat_map[i * ctx_R + r] = i * R + x.path[std::min(r, x.n - 1)];
+      }
+    }
+    if (impl_->kvqsa && N == 1 && R <= MuseKvQsa::kMaxDecodeRows) {
+      for (int c = 0; c < impl_->C; ++c) {
+        auto &S = impl_->cs[static_cast<size_t>(c)];
+        sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+        impl_->kvqsa->commit_accepted(c, qc, slot, p0, off_chain_qsa ? (S.path_d + static_cast<size_t>(i) * 16) : nullptr, x.n);
       }
     }
     impl_->pos[static_cast<size_t>(slot)] = p0 + x.n;
