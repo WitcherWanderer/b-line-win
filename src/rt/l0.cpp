@@ -13,6 +13,7 @@
 #include <utility>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -551,7 +552,8 @@ double igpu_margin_gib() {
   if (!v || !*v) return 4.0;
   char *end = nullptr;
   const double g = std::strtod(v, &end);
-  if (end == v || *end || !(g >= 0)) throw std::runtime_error(std::string("XEN_IGPU_MARGIN_GIB=") + v + ": a number of GiB >= 0");
+  // as XEN_WSL_VRAM_MARGIN_GIB (util/wsl.hpp): not a finite number of GiB in [0, 1024] = the default
+  if (end == v || *end || !std::isfinite(g) || g < 0.0 || g > 1024.0) return 4.0;
   return g;
 }
 
