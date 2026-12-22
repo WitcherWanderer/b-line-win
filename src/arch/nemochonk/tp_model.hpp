@@ -31,6 +31,8 @@ struct TpConfig {
   int chunk = 0;
   int slots = 1;
   bool copy_lookup = false;
+  double vram_reserve_gib = 0.5;  // kept free per card when the prompt batch is sized
+  double card0_later_gib = 0.0;   // loads on card 0 after the model (the vision tower and its scratch)
   // Optional 5-layer dense DBlaze-2 / DFlash-2 drafter
   std::string dflash_dir;
   int dflash_depth = 0;          // 0 = checkpoint block_size - 1, or 1..15
