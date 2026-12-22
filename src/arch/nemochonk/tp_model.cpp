@@ -3812,14 +3812,15 @@ SYCL_ESIMD_FUNCTION inline void iq_pack4_vnni(esimd::simd<uint32_t, 128> &B32, i
   B32.template select<16, 1>((d0 + 1) * 16) = (f2 >> 16) | (f3 & 0xFFFF0000u);
 }
 
-template <bool Up, bool IsIq3s>
+template <bool Up, int IqFmt>
 void k_ep_prefill_iq_xmx(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid32, const uint64_t *grid64,
-                         const int *bins, int rows, int ne, const float *latent, const bf16 *hidden_in,
-                         bf16 *hidden_out, float *val_out) {
+                         const uint8_t *ksigns, const int *bins, int rows, int ne, const float *latent,
+                         const bf16 *hidden_in, bf16 *hidden_out, float *val_out) {
+  static_assert(IqFmt == 1 || IqFmt == 3 || IqFmt == 4, "IqFmt must be 1 (IQ2_XXS), 3 (IQ2_S), or 4 (IQ3_S)");
   constexpr int n = Up ? kExpHidden : kLatent;
   constexpr int k = Up ? kLatent : kExpHidden;
   constexpr int nb = k / 256;
-  constexpr int kBlkBytes = IsIq3s ? 110 : 82;
+  constexpr int kBlkBytes = (IqFmt == 4) ? 110 : ((IqFmt == 3) ? 82 : 66);
   constexpr size_t kRowBytes = size_t(nb) * kBlkBytes;
   constexpr size_t kExpBytes = size_t(n) * kRowBytes;
   constexpr int tiles = n / 16; // 256 for Up, 48 for Down (both divisible by Wg=8)
@@ -3878,20 +3879,27 @@ void k_ep_prefill_iq_xmx(sycl::queue &q, const uint8_t *iq_blocks, const uint32_
             const esimd::simd<float, 16> d_vec = esimd::simd<float, 16>(
                 esimd::gather<sycl::half, 16>(reinterpret_cast<const sycl::half *>(exp_ptr), blk_off));
             esimd::simd<uint32_t, 16> sc_lo(0u), sc_hi(0u);
-            if constexpr (IsIq3s) {
+            if constexpr (IqFmt == 4) {
               sc_lo = g16(106);
               sc_hi = g16(108);
             }
 
             for (int ib = 0; ib < 8; ++ib) {
-              const esimd::simd<uint32_t, 16> qhb = g8(66 + ib);
+              esimd::simd<uint32_t, 16> qhb(0u), a0_xxs(0u), a1_xxs(0u);
               esimd::simd<float, 16> db0, db1;
-              if constexpr (IsIq3s) {
+              if constexpr (IqFmt == 1) {
+                a0_xxs = g16(2 + ib * 8 + 0) | (g16(2 + ib * 8 + 2) << 16);
+                a1_xxs = g16(2 + ib * 8 + 4) | (g16(2 + ib * 8 + 6) << 16);
+                db0 = (d_vec * (esimd::simd<float, 16>(a1_xxs >> 28) + 0.5f)) * 0.25f;
+                db1 = db0;
+              } else if constexpr (IqFmt == 4) {
+                qhb = g8(66 + ib);
                 const esimd::simd<uint32_t, 16> sc_word = (ib < 4) ? sc_lo : sc_hi;
                 const esimd::simd<uint32_t, 16> sc_nib = (sc_word >> (4 * (ib & 3))) & 0xfu;
                 db0 = d_vec * (esimd::simd<float, 16>(sc_nib) * 2.f + 1.f);
                 db1 = db0;
               } else {
+                qhb = g8(66 + ib);
                 const esimd::simd<uint32_t, 16> sc = g8(74 + ib);
                 db0 = (d_vec * (esimd::simd<float, 16>(sc & 0xfu) + 0.5f)) * 0.25f;
                 db1 = (d_vec * (esimd::simd<float, 16>(sc >> 4) + 0.5f)) * 0.25f;
@@ -3900,7 +3908,28 @@ void k_ep_prefill_iq_xmx(sycl::queue &q, const uint8_t *iq_blocks, const uint32_
 #pragma unroll
               for (int h = 0; h < 2; ++h) {
                 esimd::simd<uint32_t, 128> B32;
-                if constexpr (IsIq3s) {
+                if constexpr (IqFmt == 1) {
+                  const int l0 = 2 * h;
+                  const int l1 = 2 * h + 1;
+                  const esimd::simd<uint32_t, 16> idx0 = (a0_xxs >> (8 * l0)) & 0xffu;
+                  const esimd::simd<uint32_t, 16> idx1 = (a0_xxs >> (8 * l1)) & 0xffu;
+                  const esimd::simd<uint32_t, 16> s0_idx = (a1_xxs >> (7 * l0)) & 127u;
+                  const esimd::simd<uint32_t, 16> s1_idx = (a1_xxs >> (7 * l1)) & 127u;
+                  const esimd::simd<uint32_t, 16> sg0 =
+                      esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(ksigns, s0_idx));
+                  const esimd::simd<uint32_t, 16> sg1 =
+                      esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(ksigns, s1_idx));
+
+                  esimd::simd<uint64_t, 16> g0 = esimd::gather<uint64_t, 16>(grid64, idx0 * 8u);
+                  auto gv0 = g0.template bit_cast_view<uint32_t>();
+                  iq_pack4_vnni(B32, 0, gv0.template select<16, 2>(0).read(), sg0, 0);
+                  iq_pack4_vnni(B32, 2, gv0.template select<16, 2>(1).read(), sg0, 4);
+
+                  esimd::simd<uint64_t, 16> g1 = esimd::gather<uint64_t, 16>(grid64, idx1 * 8u);
+                  auto gv1 = g1.template bit_cast_view<uint32_t>();
+                  iq_pack4_vnni(B32, 4, gv1.template select<16, 2>(0).read(), sg1, 0);
+                  iq_pack4_vnni(B32, 6, gv1.template select<16, 2>(1).read(), sg1, 4);
+                } else if constexpr (IqFmt == 4) {
                   const int l0 = 2 * h;
                   const int l1 = 2 * h + 1;
                   const esimd::simd<uint32_t, 16> sg16 = g16(74 + ib * 4 + 2 * h);
@@ -5416,17 +5445,22 @@ class TpModel final : public TpStepModel {
       if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
       k_ep_mxfp4_prefill_a8_down(q, b.exp_down, S.exp_bins, S.exp_routes, rows, ne, hid_q8, S.exp_hid_sc, S.exp_val);
     } else {
-      const bool up_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_up.iq_fmt == 3 || b.exp_up.iq_fmt == 4);
-      const bool dn_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_down.iq_fmt == 3 || b.exp_down.iq_fmt == 4);
+      const bool up_iq_xmx = iq_xmx_on_ && rows >= 32 &&
+                             (b.exp_up.iq_fmt == 1 || b.exp_up.iq_fmt == 3 || b.exp_up.iq_fmt == 4);
+      const bool dn_iq_xmx = iq_xmx_on_ && rows >= 32 &&
+                             (b.exp_down.iq_fmt == 1 || b.exp_down.iq_fmt == 3 || b.exp_down.iq_fmt == 4);
       if (up_iq_xmx) {
         k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
         if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-        if (b.exp_up.iq_fmt == 3) {
-          k_ep_prefill_iq_xmx<true, false>(q, b.exp_up.iq_blocks, nullptr, S.iq2s_grid_d, S.exp_bins, rows, ne, S.z,
-                                           nullptr, S.exp_hid, nullptr);
+        if (b.exp_up.iq_fmt == 1) {
+          k_ep_prefill_iq_xmx<true, 1>(q, b.exp_up.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins, rows,
+                                       ne, S.z, nullptr, S.exp_hid, nullptr);
+        } else if (b.exp_up.iq_fmt == 3) {
+          k_ep_prefill_iq_xmx<true, 3>(q, b.exp_up.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
+                                       S.z, nullptr, S.exp_hid, nullptr);
         } else {
-          k_ep_prefill_iq_xmx<true, true>(q, b.exp_up.iq_blocks, S.iq3s_grid_d, nullptr, S.exp_bins, rows, ne, S.z,
-                                          nullptr, S.exp_hid, nullptr);
+          k_ep_prefill_iq_xmx<true, 4>(q, b.exp_up.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
+                                       S.z, nullptr, S.exp_hid, nullptr);
         }
       } else {
         k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
@@ -5449,12 +5483,15 @@ class TpModel final : public TpStepModel {
       if (dn_iq_xmx) {
         if (!up_iq_xmx)
           k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (b.exp_down.iq_fmt == 3) {
-          k_ep_prefill_iq_xmx<false, false>(q, b.exp_down.iq_blocks, nullptr, S.iq2s_grid_d, S.exp_bins, rows, ne,
-                                            nullptr, S.exp_hid, nullptr, S.exp_val);
+        if (b.exp_down.iq_fmt == 1) {
+          k_ep_prefill_iq_xmx<false, 1>(q, b.exp_down.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins,
+                                        rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+        } else if (b.exp_down.iq_fmt == 3) {
+          k_ep_prefill_iq_xmx<false, 3>(q, b.exp_down.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
+                                        nullptr, S.exp_hid, nullptr, S.exp_val);
         } else {
-          k_ep_prefill_iq_xmx<false, true>(q, b.exp_down.iq_blocks, S.iq3s_grid_d, nullptr, S.exp_bins, rows, ne,
-                                           nullptr, S.exp_hid, nullptr, S.exp_val);
+          k_ep_prefill_iq_xmx<false, 4>(q, b.exp_down.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
+                                        nullptr, S.exp_hid, nullptr, S.exp_val);
         }
       } else {
         if (up_iq_xmx)
