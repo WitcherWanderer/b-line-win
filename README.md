@@ -48,7 +48,7 @@ Full `v1.4.3` stack: **Adaptive Wide-Tree** (`tw7`, tree-aware 32L GDP + 8L DSA 
 | **4× Arc Pro B70 `TP4`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Wide-Tree `tw7`** (`cut=0.25, dint4=1`) | `15.0–15.7 GiB` | **`212.9`** / `197.5` *(real `tw7` `208.0`; **`+54.9%`** vs `v1.4.2` `137.5`)* | **`226.9–237.2`** *(Copy ON `242.3`)* |
 | **2× Arc Pro B70 `TP2`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Wide-Tree `tw7`** (`cut=0.30, dint4=1`) | `27.5–27.7 GiB` | **`158.4–159.9`** / `147.4` *(**`+36.8%`** vs `v1.4.2` `116.9`)* | **`183.5–185.5`** *(Copy ON `163.0` `T=1.0`)* |
 | **2× Arc Pro B60 `24 GB`** (`Mixed Pack`, `KL 0.0568`, `128K --kv int4`)* | **Wide-Tree `tw7`** (`iq_xmx=1, batch=1024`) | `22.76 GiB` | **`115.7`** / `106.7` *(**`+28.7%`** vs `v1.4.2` `89.9`)* | **`123.9`** / `114.0` *(+24.4% vs `v1.4.2`)* |
-| **1× Arc Pro B70 `TP1`** (`IQ2_S` `28.5 GiB`, `36K --kv int4`, exp.) | `IQ2_S` XMX (`iq_xmx=1`) | `30.48 GiB` | **`57.8`** *(4K prefill `458 tok/s`, `1.85×`)* | **`61.2`** *(`5/5` exact)* |
+| **1× Arc Pro B70 `TP1`** (`IQ2_S+IQ2_XXS` `28.5 GiB`, `36K --kv int4`, exp.) | `IQ2_S`/`IQ2_XXS` XMX (`iq_xmx=1`) | `30.48 GiB` | **`63.3`** *(4K prefill **`1,143 tok/s`**, **`4.63×`**; 32K `1,127`)* | **`66.6`** *(`5/5` exact)* |
 
 *\*`2× B60` Mixed Pack (`41.38 GiB`) measured on 2× B70 confirming `<= 22.76 GiB/card` (`<= 23.0 GiB/card`) for both Wide-Tree decode and `128K` prefill (`4K` **`3,557`**, `32K` **`3,235`**, `128K` **`2,921 tok/s`** = `5.3×` vs `v1.4.2`).*
 
