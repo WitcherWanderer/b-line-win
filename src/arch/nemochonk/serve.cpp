@@ -90,7 +90,7 @@ public:
       const PixtralStats vst = enc->stats();
       const int64_t max_pix = o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
       vision_store_ = std::make_unique<PixtralVisionStore>(std::move(enc), model_.vocab(), max_pix, o.vision_images);
-      media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_.set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,

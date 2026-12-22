@@ -124,7 +124,7 @@ class Backend final : public serve::Backend {
       auto enc = std::make_unique<MuseVisionEncoder>(cpu_offload ? nullptr : fab_.get(), pack_dir, cpu_offload, o.threads);
       const VisionStats vst = enc->stats();
       vision_store_ = std::make_unique<MuseVisionStore>(std::move(enc), model_->vocab(), o.vision_max_pixels, o.vision_images);
-      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_->set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,
