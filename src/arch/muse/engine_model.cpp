@@ -1574,23 +1574,17 @@ struct EngineModel::Impl {
       tg.lm.push_back(std::move(lm));
     }
     dflash = std::make_unique<arch::DFlash>(fab, opts.drafter_dir, ck.dir(), tg, max_ctx, dop);
+    const auto [base_i8, base_bf16] = muse_wire_defaults();
     if (C == 2) {
-      const char *dwi = std::getenv("XEN_MUSE_DFLASH_WIRE_I8");
-      const char *wi = std::getenv("XEN_MUSE_WIRE_I8");
-      const bool i8_on = dwi ? (std::atoi(dwi) != 0) : (wi && std::string(wi) == "1");
+      const bool i8_on = wire_env_on("XEN_MUSE_DFLASH_WIRE_I8", base_i8);
       if (i8_on) {
         dflash->set_wire_i8(true);
       } else {
-        const char *dwb = std::getenv("XEN_MUSE_DFLASH_WIRE_BF16");
-        const char *wb = std::getenv("XEN_MUSE_WIRE_BF16");
-        const bool on = dwb ? (std::atoi(dwb) != 0) : (wb && std::string(wb) == "1");
+        const bool on = wire_env_on("XEN_MUSE_DFLASH_WIRE_BF16", base_bf16 && !base_i8);
         if (on) dflash->set_wire_bf16(true);
       }
     } else if (C == 4) {
-      const char *dwb = std::getenv("XEN_MUSE_DFLASH_WIRE_BF16");
-      const char *wb = std::getenv("XEN_MUSE_WIRE_BF16");
-      const char *wi = std::getenv("XEN_MUSE_WIRE_I8");
-      const bool on = dwb ? (std::atoi(dwb) != 0) : ((wb && std::string(wb) == "1") || (wi && std::string(wi) == "1"));
+      const bool on = wire_env_on("XEN_MUSE_DFLASH_WIRE_BF16", base_bf16);
       if (on) dflash->set_wire_bf16(true);
     }
     feat_of.assign(static_cast<size_t>(cfg.layers), -1);
@@ -1823,7 +1817,6 @@ struct EngineModel::Impl {
         const int i = t - 1; int r0, m; rng(i, r0, m);
         if (m > 0)
           for (int c = 0; c < C; ++c) {
-            CardState &S = cs[static_cast<size_t>(c)];
             LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, lane_err(c));
@@ -1855,6 +1848,20 @@ struct EngineModel::Impl {
     }
   }
 
+  static bool wire_env_on(const char *name, bool def_val) {
+    const char *e = std::getenv(name);
+    if (!e || !*e) return def_val;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  }
+
+  std::pair<bool, bool> muse_wire_defaults() const {
+    if (row_split) return {false, false};
+    const bool wb_explicit = wire_env_on("XEN_MUSE_WIRE_BF16", false);
+    const bool i8_on = wire_env_on("XEN_MUSE_WIRE_I8", !wb_explicit);
+    const bool bf16_on = i8_on || wb_explicit;
+    return {i8_on, bf16_on};
+  }
+
   // The two/four-card sum's mailbox (rows_max rows x D columns; TP2 pair or TP4 WireQuad).
   void wire_init() {  // TP2/TP4 column split = the o / down sum wire (rows_max x D); TP2 row split = KV barrier wire (1 x 64)
     const int wn = row_split ? 64 : cfg.hidden;
@@ -1871,10 +1878,8 @@ struct EngineModel::Impl {
       S.dummy_f = alloc<float>(c, 64);
       S.dummy_b = alloc<bf16>(c, 64);
     }
-    const char *wi = std::getenv("XEN_MUSE_WIRE_I8");
-    const char *wb = std::getenv("XEN_MUSE_WIRE_BF16");
-    const bool i8_on = wi && std::string(wi) == "1";
-    const bool bf16_on = i8_on || (wb && std::string(wb) == "1");
+    const auto [i8_on, bf16_on] = muse_wire_defaults();
+    if (i8_on) std::fprintf(stderr, "muse: decode wire INT8-g32 ON (TP%d, XEN_MUSE_WIRE_I8=0 disables)\n", C);
     for (int c = 0; c < C; ++c) {
       CardState &S = cs[static_cast<size_t>(c)];
       S.wire.inbox = S.inbox;
@@ -2161,7 +2166,6 @@ struct EngineModel::Impl {
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
-        CardState &S = cs[static_cast<size_t>(c)];
         LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
