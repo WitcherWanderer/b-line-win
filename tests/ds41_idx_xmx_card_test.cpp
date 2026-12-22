@@ -174,8 +174,8 @@ int main(int argc, char **argv) {
     char arg0[] = "dispatch";
     char *av[] = {argv[0], arg0, nullptr};
     execv("/proc/self/exe", av);
-    std::printf("FAIL: exec for the dispatch check failed\n");
-    std::fflush(stdout);
+    static const char msg[] = "FAIL: exec for the dispatch check failed\n";  // async-signal-safe after fork
+    (void)!write(STDOUT_FILENO, msg, sizeof msg - 1);
     _exit(1);
   }
   int status = 0;
