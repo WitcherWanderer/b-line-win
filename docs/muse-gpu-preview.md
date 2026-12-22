@@ -76,6 +76,7 @@ export XEN_MUSE_WIRE_I8=1
   --port 8000 --served-model-name muse
 ```
 
+- **TP4 prefill overlap (opt-in):** `--prefill-chunk 2048` plus `XEN_MUSE_PF_LANES=8` moves the int8 all-reduce payload onto the copy engines, software-pipelined over row lanes. `XEN_MUSE_PF_WAVE=4` additionally runs the chunk as 4 row lanes through every layer so one lanes exchange overlaps the others GEMM and attention. Needs TP4, the int8 wire (`XEN_MUSE_WIRE_I8=1`) and `XEN_MUSE_QAT_ONEDNN=1`; otherwise it falls back to the in-kernel mailbox. Measured on 4x Arc Pro B60 behind a PCIe Gen4 switch: pp4096 2,737 -> 3,700 (lanes) -> 4,209 tok/s (wave); decode unchanged. `WAVE=1` is bit-identical to the lane path; with 2 or more lanes the GEMM row slices change oneDNN accumulation order, so logprobs differ by up to ~0.04 while greedy text matched on the parity prompts. Both default off.
 - **Add Vision:** Append `--vision 1 --vision-model /path/to/muse_vision_q8g128.safetensors` (GPU Card 0, `+1.99 GiB`; ensure `/usr/lib/x86_64-linux-gnu` precedes oneAPI in `LD_LIBRARY_PATH` and `OCL_ICD_VENDORS=/etc/OpenCL/vendors`), OR `--vision-cpu 1 --vision-model ...` (`+0.000 GiB` GPU VRAM).
 - **Add Copy Lookup (for code editing / doc quoting):** Append `--copy-lookup 1` (`0.00 GiB` VRAM; kept `0` on standard benchmarks).
 - **Non-P2P Chipset PCIe Slot Tip (from `#57`):** On motherboards where Card 1 sits on a chipset slot (`XEN_P2P_MODE=host`), two independent `1× B70` servers outperform host-mode `TP2`, and `--drafter-tree-wide 15` beats `23` in host mode.
