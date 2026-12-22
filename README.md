@@ -24,7 +24,7 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 **Open source, local, and built for real-world throughput.** Run frontier open-weight models on 1×, 2×, or 4× Intel Arc Pro B70 / B65 / B60 cards — with full **OpenAI Chat Completions (`/v1/chat/completions`)**, **OpenAI Responses (`/v1/responses`)**, and **Anthropic Messages (`/v1/messages` + `/v1/messages/count_tokens`)** APIs, built-in Web UI, and strict, reproducible **[Release & Benchmark Conditions](docs/RELEASE-CONDITIONS.md)** (`temp=1.0` model-card headlines, full vocab, copy lookup OFF, `FAULT_DELTA = 0`).
 
 <p align="center">
-  <a href="docs/nemo-gpu-preview.md"><img src="docs/images/nemo-b70-hero.png" alt="NemoChonk-Nano-95B-A7B v1.4.3 on Intel Arc Pro B70 &amp; B60 — 212.9 tok/s on 4x B70 (+55%), 159.9 tok/s on 2x B70 (+37%), 115.7 tok/s on 2x B60 (+29%) at T=1.0, plus 5.3x–8.8x XMX prefill" width="100%"></a>
+  <a href="docs/nemo-gpu-preview.md"><img src="docs/images/nemo-b70-hero.png" alt="NemoChonk-Nano-95B-A7B v1.4.4 on Intel Arc Pro B70 &amp; B60 — 238.0 tok/s on 4x B70 (+73%), 176.4 tok/s on 2x B70 (+51%), 119.6 tok/s on 2x B60 (+33%) at T=1.0, plus 5-for-5 XMX prefill over xe-serve (7,128 to 5,075 tok/s)" width="100%"></a>
 </p>
 
 <p align="center">
@@ -38,28 +38,28 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
-<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral — <code>212.9 / 159.9 tok/s</code> (4× / 2× B70), <code>115.7 tok/s</code> (2× B60), <code>5.3×–8.8×</code> XMX Prefill, <code>1M</code> ctx + Pixtral Vision (<code>v1.4.3</code>)</summary>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral — <code>238.0 / 176.4 tok/s</code> (4× / 2× B70), <code>119.6 tok/s</code> (2× B60), <code>7,128 → 5,075 tok/s</code> XMX Prefill, <code>1M</code> NIAH 4/4 (<code>v1.4.4</code>)</summary>
 <br>
 
-Full `v1.4.3` stack: **Adaptive Wide-Tree** (`tw7`, tree-aware 32L GDP + 8L DSA verify + `1→N→1` automatic multi-slot fallback, zero-flag MoE defaults), **zero-atomic `TpGpuSampler`** (`-1.5 ms/step`), on-load **INT4 drafter + `HEAD_W4`** (`-0.58 ms/step`, target `lm_head` untouched), **wide XMX prefill** (`5.3×–8.8×` faster; `3,330 tok/s` at `256K` on `2× B70` = **`+74.2%` faster than `xe-serve`**; CSR-binned `IQ3_S`/`IQ2_S` XMX prefill on `2× B60`), native bit-exact `MXFP4 + Q8_0` pack (`51.3 GiB`, `KL = 0.00467`), Pareto-leading **`2× B60` Mixed Pack** (`41.38 GiB`, `KL = 0.05681` beating Unsloth `UD-IQ3_XXS`, `<= 22.8 GiB/card` at `128K --kv int4`), **`1M` NIAH `4/4 PASS`**, `PR #70` HEIC/HEIF/AVIF + animated WebP vision, `PR #75` Muse TP4 overlap, `PR #79` 16-bit E2M1 widen, `PR #82` persistent Tier-2 KV spill (`3/3` cold-restart restore), `PR #83` decode-once FP8 indexer, and 30-layer Pixtral Vision (`--vision 1` / `--vision-cpu 1`, crediting `@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@nicois`).
+Full `v1.4.4` stack: **6-kernel XMX prefill** beating `xe-serve` **5-for-5 from `4K` to `256K`** on `2× B70` (`7,128` 4K, `6,254` 32K, `5,812` 64K, `5,440` 128K, **`5,075` 256K = `2.65×`!**; **`2,013 tok/s` at `1M` NIAH `4/4 PASS`**, saving `-5.1 min` TTFT), **fused small-row MXFP4 MoE + ESIMD streams/`wht64` + graph-safe 128-GRF DSA + 256-bin/1-DMA `TpGpuSampler`** pushing **zero-flag `build/bline-server`** to **`238.0 tok/s`** on `4× B70` (`+73.1%` vs `v1.4.2`, `+11.8%` vs `v1.4.3`), **`176.4 tok/s`** on `2× B70` (`+50.9%` vs `v1.4.2`, beating `xe-serve` `172.2` peak out of the box!), and **`119.6 tok/s`** on `2× B60` Mixed Pack (auto pack-aware IQ `cut=0.25`), first-class **`bline-server` &amp; `bline-bench`** aliases (`-> xenithium-server`/`xenithium-bench`), plus community PRs **`#70`** (`@nicois` HEIC/AVIF/WebP), **`#84–#87`** (`@glorysdj` Intel Panther Lake `Arc B390` iGPU), **`#89`** (`@gregnetau` deep-context GQA), and **`#90`** (`@deriknel` live free-VRAM `fit_batch`).
 
-| Setup (`xenithium-server`, 10 Held-Out 5-Domain Prompts, Copy Lookup OFF) | Mode | Peak VRAM / Card | **Model-Card `T=1.0, p=0.95` Decode / Wall `tok/s`** | *Greedy `T=0.0` (Separate)* |
+| Setup (`build/bline-server`, Zero-Flag, 10 Held-Out 5-Domain Prompts, Copy Lookup OFF) | Mode | Peak VRAM / Card | **Model-Card `T=1.0, p=0.95` Decode / Wall `tok/s`** | *Greedy `T=0.0` (Separate)* |
 |---|---|---:|---:|---:|
-| **4× Arc Pro B70 `TP4`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Wide-Tree `tw7`** (`cut=0.25, dint4=1`) | `15.0–15.7 GiB` | **`212.9`** / `197.5` *(real `tw7` `208.0`; **`+54.9%`** vs `v1.4.2` `137.5`)* | **`226.9–237.2`** *(Copy ON `242.3`)* |
-| **2× Arc Pro B70 `TP2`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Wide-Tree `tw7`** (`cut=0.30, dint4=1`) | `27.5–27.7 GiB` | **`158.4–159.9`** / `147.4` *(**`+36.8%`** vs `v1.4.2` `116.9`)* | **`183.5–185.5`** *(Copy ON `163.0` `T=1.0`)* |
-| **2× Arc Pro B60 `24 GB`** (`Mixed Pack`, `KL 0.0568`, `128K --kv int4`)* | **Wide-Tree `tw7`** (`iq_xmx=1, batch=1024`) | `22.76 GiB` | **`115.7`** / `106.7` *(**`+28.7%`** vs `v1.4.2` `89.9`)* | **`123.9`** / `114.0` *(+24.4% vs `v1.4.2`)* |
-| **1× Arc Pro B70 `TP1`** (`IQ2_S+IQ2_XXS` `28.5 GiB`, `36K --kv int4`, exp.) | `IQ2_S`/`IQ2_XXS` XMX (`iq_xmx=1`) | `30.48 GiB` | **`63.3`** *(4K prefill **`1,143 tok/s`**, **`4.63×`**; 32K `1,127`)* | **`66.6`** *(`5/5` exact)* |
+| **4× Arc Pro B70 `TP4`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Zero-Flag Wide-Tree** (`tw7, cut=0.25`) | `15.21 GiB` | **`238.0`** / `231.3` *(med `248.3`; **`+73.1%`** vs `v1.4.2`, **`+11.8%`** vs `v1.4.3`; Plain `184.2`)* | **`264.2`** / `256.3` *(med `268.9`)* |
+| **2× Arc Pro B70 `TP2`** (`MXFP4 + Q8_0`, `1M` ctx `--kv int4`) | **Zero-Flag Wide-Tree** (`tw5, cut=0.08, t=1.5`) | `27.69–27.90 GiB` | **`176.4`** / `172.0` *(3-run mean; **`+50.9%`** vs `v1.4.2`, beats `xe-serve` `172.2` OOTB; Plain `134.4`)* | **`186.2–187.0`** *(med **`195.2`**)* |
+| **2× Arc Pro B60 `24 GB`** (`Mixed Pack`, `KL 0.0568`, `128K --kv int4`)* | **Zero-Flag Auto IQ** (`tw5, cut=0.25`) | `21.95–23.20 GiB`* | **`119.6`** / `117.2` *(med `123.5`; **`+33.0%`** vs `v1.4.2`, **`+3.3%`** vs `v1.4.3`)* | **`126.3`** / `123.7` |
+| **1× Arc Pro B70 `TP1`** (`IQ2_S+IQ2_XXS` `28.5 GiB`, `32K --kv int4`, exp.) | Plain (`iq_xmx=1`, `4K` **`1,344 tok/s`** = **`5.44×`**) | `28.99 GiB` | **`61.9`** *(`PROMPTS_5`, `16.21 ms/step`)* | **`62.1`** *(`16.16 ms/step`)* |
 
-*\*`2× B60` Mixed Pack (`41.38 GiB`) measured on 2× B70 confirming `<= 22.76 GiB/card` (`<= 23.0 GiB/card`) for both Wide-Tree decode and `128K` prefill (`4K` **`3,557`**, `32K` **`3,235`**, `128K` **`2,921 tok/s`** = `5.3×` vs `v1.4.2`).*
+*\*`2× B60` Mixed Pack (`41.38 GiB`) verified on `2× B70` with `XEN_NEMO_BATCH=1024` (`21.95 GiB/card` 4K prefill `4,450 tok/s`, `22.03 GiB/card` 128K prefill `3,596 tok/s`, `22.999` READY / `23.202 GiB` peak post-6-graphs under pinned batch + `head_w4=1`; real 24 GB B60 runs unpinned PR `#90` `fit_batch` enforcing the `0.5 GiB` reserve `<= 22.8 GiB/card`).*
 
 <p align="center">
   <a href="docs/nemo-gpu-preview.md"><img src="docs/images/nemo-quant-pareto.png" alt="NemoChonk-Nano-95B-A7B Quantization Quality vs Size Pareto Frontier — B-Line MXFP4+Q8 (KL 0.00467) and 2x B60 Mixed Pack (KL 0.05681)" width="100%"></a>
 </p>
 
-- **Prefill &amp; `1M` Context (`2× B70`, `--kv int4`):** `4K` **`4,508`** · `32K` **`4,052`** · `64K` **`3,829`** · `128K` **`3,615`** · **`256K` `3,330 tok/s`** (**`+74.2%` faster than `xe-serve` `1,912`**); `4× B70`: `4K` **`4,775`**, `128K` **`3,819 tok/s`**; **`1M` NIAH `4/4 PASS` (`1,245 tok/s` at `1M`)**.
-- **Concurrency (`--slots 8 --graphs 1`, `ctx=16K`, `T=1.0`, Copy OFF):** **`4× B70`** `C=2` **`349.7`** (`200/u`), `C=4` **`470.5`** (`147/u`), `C=8` **`580.0 tok/s`** (`98/u`; Greedy **`626.0`**); **`2× B70`** `C=2` **`235.1`** wall (`324.6` dec), `C=4` **`284.0`** wall (`430.4` dec), `C=8` **`349.3`** wall (`586.1` sum-of-streams dec; Greedy **`381.4`** wall) — zero leaked slots, clean `C=8 → C=1` Wide-Tree resume.
+- **5-for-5 Prefill &amp; `1M` NIAH (`2× B70`, `--kv int4`):** `4K` **`7,128`** · `32K` **`6,254`** · `64K` **`5,812`** · `128K` **`5,440`** · **`256K` `5,075 tok/s`** (**`2.65×`** vs `xe-serve` `1,912`); **`4× B70` peer quad:** `4K` **`6,369`** → `128K` **`5,059`** → `256K` **`4,691 tok/s`**; **`1M` NIAH `4/4 PASS` at `2,013 tok/s`** (`28.84 GiB/card`, `1.62×` faster, `-5.1 min` TTFT).
+- **Concurrency (`--slots 8 --graphs 1`, `ctx=16K`, `T=1.0`, Copy OFF, Zero-Flag):** **`4× B70`** `C=4` **`394.4`** wall (`488.1` sum-dec), `C=8` **`491.1`** wall (**`682.1`** sum-dec, `85.3/u`; Greedy **`500.0`** wall / **`708.3`** sum-dec); **`2× B70`** `C=2` **`272.0`** wall (`295.1` dec), `C=4` **`323.6`** wall (`388.0` dec), `C=8` **`387.6`** wall (`526.5` sum-dec; Greedy **`402.3`** wall) — Issue `#72` `1→4→1` drain PASS, `10/10` `LL10` exact lossless on both `4× B70` (`340.1 tok/s`), `2× B70` (`299.7 tok/s`), and `2× B60` Mixed (`194.6 tok/s`).
 - **Vision &amp; Spill:** 30-layer Pixtral Vision OCR **`1.09 s`** GPU (`+1.71 GiB` Card 0 only, `84 ms` warm encode) or **`2.73 s`** CPU (`+0.000 GiB` VRAM); PR `#82` `--kv-spill-dir` **`3/3` byte-exact** cold-restart restore; `FAULT_DELTA = 0`.
-- **Links:** [NemoChonk `v1.4.3` GPU Guide](docs/nemo-gpu-preview.md) · [CPU Preview](docs/nemo-cpu-preview.md) · [`MXFP4 + Q8_0` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) · [`2× B60` Mixed Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed) · [`DBlaze-2 V2` Drafter](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2) · [`Vision Q8` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
+- **Links:** [NemoChonk `v1.4.4` GPU Guide](docs/nemo-gpu-preview.md) · [CPU Preview](docs/nemo-cpu-preview.md) · [`MXFP4 + Q8_0` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) · [`2× B60` Mixed Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed) · [`DBlaze-2 V2` Drafter](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2) · [`Vision Q8` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
 
 </details>
 
@@ -162,7 +162,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 ## Hardware & Platforms
 
 - **Recommended GPUs:** 1×, 2×, or 4× **Intel Arc Pro B70 / B65 (32 GB)** or **B60 (24 GB)** on Linux 7.0+ (`xe` driver), NEO `26.44`, oneAPI `2026.2+`.
-- **12–16 GB Cards (Experimental):** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)).
+- **12–16 GB Cards &amp; Intel Core Ultra iGPUs:** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)), plus **Intel Panther Lake `Arc B390` iGPU** support (`PRs #84–#87` by `@glorysdj`, [docs/ptl-b390.md](docs/ptl-b390.md)).
 - **Ubuntu 24.04 &amp; Windows 11 (WSL2):** Run via Docker ([docs/docker.md](docs/docker.md), [docs/wsl.md](docs/wsl.md)) — the container bundles its own oneAPI runtime and does not touch host oneAPI.
 - **Community Replications:** Independently verified by community builders across 1×/2×/4× B70, B65, B60, Proxmox passthrough, and Threadripper/Ryzen hosts — see [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication) and [`#57`](https://github.com/nxtlvlyt/b-line/issues/57).
 
@@ -173,7 +173,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | Guide | What it covers |
 |---|---|
 | [RELEASE-CONDITIONS.md](docs/RELEASE-CONDITIONS.md) | Sampling, lossless verification, zero-contamination, disclosure &amp; `FAULT_DELTA = 0` rules |
-| [nemo-gpu-preview.md](docs/nemo-gpu-preview.md) | NemoChonk-Nano-95B-A7B `v1.4.3` (`TP2`/`TP4`/`2× B60`, Wide-Tree, XMX prefill, `1M` KV, Vision) |
+| [nemo-gpu-preview.md](docs/nemo-gpu-preview.md) | NemoChonk-Nano-95B-A7B `v1.4.4` (`TP4`/`TP2`/`2× B60`/`1× B70`, 6-kernel XMX prefill, Wide-Tree, `1M` NIAH, Vision) |
 | [muse-gpu-preview.md](docs/muse-gpu-preview.md) | Muse-Glimmer 1.5 `v1.4.1` build, `TP1`/`TP2`/`TP4`, Vision, 4-bit KV &amp; launch commands |
 | [install.md](docs/install.md) | Installer flags, day-2 updates, rollback &amp; safety checks ([SECURITY.md](SECURITY.md)) |
 | [connect.md](docs/connect.md) | OpenAI (`/v1/chat/completions`, `/v1/responses`) &amp; Anthropic (`/v1/messages`) API + coding tools |
@@ -189,4 +189,4 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 **B-Line** is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
 B-Line is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`); upstream copyright and modification notices are preserved in [NOTICE](NOTICE). Not endorsed by Niluthon or any model creator.
 
-Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@nicois`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).
+Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@glorysdj`, `@nicois`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).
