@@ -17,6 +17,30 @@ B-Line's cross-model Engram grafting engine (`src/engram_graft/`) and adapter we
 3. **Native ESIMD XMX BF16 DPAS Projection + Sparse Gate:** Fused FP8 E4M3/UE8M0 dequantization + RMSNorm feeds stacked `[W_key; W_val]` BF16 XMX `dpas` GEMM, followed by a calibrated sparse gate (`max(0, sigmoid(z) - tau)`) injected into Layer 1's residual stream (`alpha * gamma * g_tilde * v`).
 4. **Tier-2 KV Spill-Tag Isolation:** Active graft settings are mixed into `combine_spill_tag()` so ungrafted KV spill files are never mixed with grafted sessions.
 
+## 1-Command Manifest Setup (`scripts/make-engram-json.py`)
+
+Use `scripts/make-engram-json.py` to generate and validate a Layer-1-only `engram-L1.json` manifest (O(1) safetensors header inspection — zero copying of the 101 GiB table!), verify adapter SHA-256 / Apache-2.0 clean-room metadata / dimensions / `alpha` / tokenizer hash, and print ready-to-run `bline-server` and `run_engram_pytorch.py` commands:
+
+```bash
+# 1) Existing local DeepSeek-V4.1 Layer-1 shard + adapter validation
+python3 scripts/make-engram-json.py \
+  --tables-dir /path/to/deepseek-v4.1-engram-dir \
+  --adapter /path/to/muse_engram_l1_graft_v3.safetensors \
+  --alpha 1.0
+
+# 2) Custom docs/code/JSONL folder -> compact custom Layer-1 table + manifest
+python3 scripts/make-engram-json.py \
+  --docs-dir /path/to/my-docs \
+  --tables-dir /path/to/custom-engram-out \
+  --adapter /path/to/engram_l1_graft.safetensors
+
+# 3) Verify an existing manifest + adapter without rewriting
+python3 scripts/make-engram-json.py \
+  --tables-dir /path/to/deepseek-v4.1-engram-dir \
+  --adapter /path/to/muse_engram_l1_graft_v3.safetensors \
+  --verify-only
+```
+
 ## CLI Flags (`bline-server`)
 
 | Flag | Default | Description |

@@ -7105,7 +7105,7 @@ class TpModel final : public TpStepModel {
           engram_graft_->apply_prefill_tiled(h_devs, rows);
         }
       }
-      const bool pre_read_done = (i > 0) && !(graft_on && i == 1);
+      const bool pre_read_done = (i > layer_lo) && !(graft_on && i == 1);
       for (int c = 0; c < C_; ++c) {
         if (smap)
           submit_card_block_multi(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
@@ -7117,9 +7117,9 @@ class TpModel final : public TpStepModel {
       const bool has_ffn = cs_[0].blocks[static_cast<size_t>(i)].has_ffn;
       const bool is_moe = cs_[0].blocks[static_cast<size_t>(i)].is_moe;
       const bool has_next = (i + 1 < 40);
-      const bool fuse_next = has_next && !(graft_on && i == 0);
-      const bool next_is_moe = has_next && cs_[0].blocks[static_cast<size_t>(i + 1)].is_moe;
-      const bool fuse_head_here = (!has_next && run_head && head_row_off < 0 && rows <= max_head_rows_);
+      const bool fuse_next = has_next && (i + 1 < layer_hi) && !(graft_on && i == 0);
+      const bool next_is_moe = fuse_next && cs_[0].blocks[static_cast<size_t>(i + 1)].is_moe;
+      const bool fuse_head_here = (!has_next && i + 1 == layer_hi && run_head && head_row_off < 0 && rows <= max_head_rows_);
       const bool do_overlap_moe =
           (has_ffn && is_moe && prefill && !graph_mode && bulk_ar_on_ && overlap_ar_on_ && C_ == 2 && wire_i8_ &&
            rows >= 256 && rows <= bulk_max_rows_ && cs_[0].blocks[static_cast<size_t>(i)].exp_up.iq_fmt != 1 &&
@@ -7264,7 +7264,7 @@ class TpModel final : public TpStepModel {
             k_add_moe_and_write_streams(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed, rows);
           else
             k_write_streams_bf16(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, rows);
-          if (capture_mtp_h && !has_next)
+          if (capture_mtp_h && !has_next && i + 1 == layer_hi)
             k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
       }
@@ -10507,6 +10507,7 @@ public:
     const uint64_t base_tag = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
     spill_tag_ = engram_graft::combine_spill_tag(
         base_tag, engram_graft_sha256_, engram_graft_alpha_, engram_graft_tau_);
+    if (!spill_tag_) spill_tag_ = 1ULL;
     if (!spill_ram_on_)
       spill_scan();
     spill_on_ = true;
