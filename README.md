@@ -58,7 +58,7 @@ Full `v1.4.4` stack: **6-kernel XMX prefill** beating `xe-serve` **5-for-5 from 
 
 - **5-for-5 Prefill &amp; `1M` NIAH (`2× B70`, `--kv int4`):** `4K` **`7,128`** · `32K` **`6,254`** · `64K` **`5,812`** · `128K` **`5,440`** · **`256K` `5,075 tok/s`** (**`2.65×`** vs `xe-serve` `1,912`); **`4× B70` peer quad:** `4K` **`6,369`** → `128K` **`5,059`** → `256K` **`4,691 tok/s`**; **`1M` NIAH `4/4 PASS` at `2,013 tok/s`** (`28.84 GiB/card`, `1.62×` faster, `-5.1 min` TTFT).
 - **Concurrency (`--slots 8 --graphs 1`, `ctx=16K`, `T=1.0`, Copy OFF, Zero-Flag):** **`4× B70`** `C=4` **`394.4`** wall (`488.1` sum-dec), `C=8` **`491.1`** wall (**`682.1`** sum-dec, `85.3/u`; Greedy **`500.0`** wall / **`708.3`** sum-dec); **`2× B70`** `C=2` **`272.0`** wall (`295.1` dec), `C=4` **`323.6`** wall (`388.0` dec), `C=8` **`387.6`** wall (`526.5` sum-dec; Greedy **`402.3`** wall) — Issue `#72` `1→4→1` drain PASS, `10/10` `LL10` exact lossless on both `4× B70` (`340.1 tok/s`), `2× B70` (`299.7 tok/s`), and `2× B60` Mixed (`194.6 tok/s`).
-- **Vision &amp; Spill:** 30-layer Pixtral Vision OCR **`1.09 s`** GPU (`+1.71 GiB` Card 0 only, `84 ms` warm encode) or **`2.73 s`** CPU (`+0.000 GiB` VRAM); PR `#82` `--kv-spill-dir` **`3/3` byte-exact** cold-restart restore; `FAULT_DELTA = 0`.
+- **v1.4.5 Wave-3 &amp; Vision (`#59`):** Stacked `GDP_STATE_ESIMD=2` + fused `b.attn_kv` pushes zero-flag `C=1` `T=1.0, p=0.95, top_k=0` Copy OFF to **`239.5 tok/s`** (`4× B70`) and **`181.4 tok/s`** (`2× B70`), plus `4× B70` `C=8` multi-slot (`--slots 8, ctx 64K`) **`523.72 tok/s`** agg (`74.15/user`), preserving `2× B60` Mixed Pack IQ `cut=0.25` headroom (`<= 22.8 GiB/card`); 30-layer Pixtral Vision OCR **`1.09 s`** GPU (`+1.71 GiB` Card 0 only, `84 ms` warm encode) or **`2.73 s`** CPU (`+0.000 GiB` VRAM), now with multimodal `role="tool"` image support (`#59`); PR `#82` `--kv-spill-dir` **`3/3` byte-exact** cold-restart restore; `FAULT_DELTA = 0`.
 - **Links:** [NemoChonk `v1.4.4` GPU Guide](docs/nemo-gpu-preview.md) · [CPU Preview](docs/nemo-cpu-preview.md) · [`MXFP4 + Q8_0` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) · [`2× B60` Mixed Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed) · [`DBlaze-2 V2` Drafter](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2) · [`Vision Q8` Pack](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
 
 </details>
@@ -76,7 +76,7 @@ Full `v1.4.1` stack: official Meta INT4 QAT `g256` XMX repack (`scripts/muse/bui
 | **4× Arc Pro B70 TP4** (`tw15`) | **DBlaze-P7** | **308.0 / 317.9 tok/s** *(decode)* | **392.0 / 399.4 tok/s** *(decode)* |
 
 - **Concurrency &amp; 4-Bit KV (`2× B70`, `temp=1.0`):** `8× 8K` = **`507.8 tok/s`** (`62.5/user`); `8× 128K` = **`323.1 tok/s`** (`39.9/user`, `128K` KV = `965 MB` `int8` / `526 MB` `int4`); **`8× 1M`** live in `48.42 GiB` (`1M` KV = `3.69 GiB` `int4` vs `6.76 GiB` `int8`).
-- **Vision &amp; Copy Lookup:** GPU Vision `63–85 ms` (`+1.99 GiB` Card 0 only) or CPU Vision (`+0.000 GiB` VRAM), `0.0%` text decode regression. Paired `OFF vs ON` code editing with `--copy-lookup 1`: `517.7 → 1,165.5 tok/s` (`temp=1.0`), `611.2 → 1,781.5 tok/s` (`temp=0.0`).
+- **v1.4.5 Zero-Flag, Vision (`#77`) &amp; Copy Lookup:** Zero-flag `DBlaze-P8` defaults (`depth=15, draft_vocab=0`) + on-device `TpGpuSampler` (`k=0`) lift zero-flag `T=1.0, p=0.95, top_k=0` (`10×512`, Copy OFF) to **`155.1 tok/s`** (`2× B70`, **`+37.5%`** vs `v1.4.4`) and **`193.1 tok/s`** (`4× B70`, **`2.39×`** vs Plain; Greedy `175.3 / 231.2`, `10/10 LL10`). GPU Vision `63–85 ms` (`+1.99 GiB` Card 0 only) or CPU Vision (`+0.000 GiB` VRAM), `0.0%` text decode regression, with multimodal `role="tool"` images verified (`#77`). Paired `OFF vs ON` code editing with `--copy-lookup 1`: `517.7 → 1,165.5 tok/s` (`temp=1.0`), `611.2 → 1,781.5 tok/s` (`temp=0.0`).
 - **Links:** [Muse GPU Guide](docs/muse-gpu-preview.md) · [Hugging Face Collection (8 repos)](https://huggingface.co/collections/nxtlvltech/muse-glimmer-15-30b-for-intel-arc-pro-b70-b-line-6b280d38faec90e5a11d77ab)
 
 </details>
@@ -93,6 +93,7 @@ Full `v1.4.1` stack: official Meta INT4 QAT `g256` XMX repack (`scripts/muse/bui
 | 16 users concurrent total | **1,122 tok/s** | **773 tok/s** |
 | Longest prompt tested | **1M tokens** | **192K tokens** |
 
+- **`v1.4.5` Full Stack (`bline-server`, `--kv int8 --prefix-cache 0`, Copy OFF):** Integer XMX `u8×s8` QSA prefill (`2.85×` faster `128K` attention) + 256B ESIMD `HC` mixers + Level-Zero BCS 3-stage `INT8-g32` prefill AllReduce + `INT8-g32` decode wires + shared `TpGpuSampler` + PR `#93` (`@glorysdj` BF16 `qkvz` prompt GDN) deliver **`9,101 / 8,803 / 8,493 tok/s`** (`4K / 32K / 128K`, **`+32.6%–34.3%`**) on `2× B70` and **`8,269 / 7,475 tok/s`** (`4K / 128K`, **`+46.0%`**) on `1× B70`, plus `2× B70` `DBlaze-FT` **`300.7 tok/s`** (`T=1.0, p=0.95, top_k=20`, `10×512`) and **`285.6 tok/s`** (`top_k=0`, **`+67.3%`** vs `v1.4.4`; Greedy `T=0.0` separate `334.4`, `10/10 LL10`; Code-Edit Greedy `--copy-lookup 1` **`576.4 tok/s`**, `3/3` bit-exact).
 - Supports **8-bit experts** (`--bits 8`, KL `0.0272` vs `0.0445`), experimental **12 / 16 GB small-card mode** (`--small-cards`), and optional agent/tool-tuned **`DBlaze-FT`** drafter (`+15–17%` on agent &amp; tool workloads).
 - **Links:** [Qwen4 Guide](docs/qwen4-35b-a3b.md) · [Small Cards (12/16 GB)](docs/SMALLCARD.md) · [Hugging Face Collection (`1,500+` downloads)](https://huggingface.co/collections/nxtlvltech/qwen4-and-qwen38-for-intel-arc-pro-b70-b-line-6b284d95f4db6fa5d5a64c7c)
 
@@ -162,7 +163,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 ## Hardware & Platforms
 
 - **Recommended GPUs:** 1×, 2×, or 4× **Intel Arc Pro B70 / B65 (32 GB)** or **B60 (24 GB)** on Linux 7.0+ (`xe` driver), NEO `26.44`, oneAPI `2026.2+`.
-- **12–16 GB Cards &amp; Intel Core Ultra iGPUs:** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)), plus **Intel Panther Lake `Arc B390` iGPU** support (`PRs #84–#87` by `@glorysdj`, [docs/ptl-b390.md](docs/ptl-b390.md)).
+- **12–16 GB Cards &amp; Intel Core Ultra iGPUs:** Arc B580 / Pro B50 via `scripts/install.sh --small-cards` ([docs/SMALLCARD.md](docs/SMALLCARD.md)), plus **Intel Panther Lake `Arc B390` iGPU** support (`PRs #84–#87` &amp; `#93` by `@glorysdj`, [docs/ptl-b390.md](docs/ptl-b390.md)).
 - **Ubuntu 24.04 &amp; Windows 11 (WSL2):** Run via Docker ([docs/docker.md](docs/docker.md), [docs/wsl.md](docs/wsl.md)) — the container bundles its own oneAPI runtime and does not touch host oneAPI.
 - **Community Replications:** Independently verified by community builders across 1×/2×/4× B70, B65, B60, Proxmox passthrough, and Threadripper/Ryzen hosts — see [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication) and [`#57`](https://github.com/nxtlvlyt/b-line/issues/57).
 
