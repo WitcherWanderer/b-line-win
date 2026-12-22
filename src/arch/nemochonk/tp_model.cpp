@@ -498,9 +498,54 @@ sycl::event k_unpack_emb(sycl::queue &q, const bf16 *emb, float *streams, int ro
   });
 }
 
+class NemoReadStreamsEsimdK;
+class NemoReadStreamsDualEsimdK;
+
 // Reads streams -> RMSNorm -> writes both f32 (optional) and bf16 (always)
 sycl::event k_read_streams_rms_bf16(sycl::queue &q, const float *streams, const float *hc_read, const float *norm_w,
                                     float *out_f32, bf16 *out_bf16, int rows) {
+  static const bool read_esimd = []() {
+    const char *e = std::getenv("XEN_NEMO_READ_STREAMS_ESIMD");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (read_esimd) {
+    constexpr int kWg = 24;
+    return q.parallel_for<NemoReadStreamsEsimdK>(
+        sycl::nd_range<1>(size_t(rows) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<128>();
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int row = static_cast<int>(it.get_group(0));
+          const int j0 = tid * 128;
+          const size_t sbase = static_cast<size_t>(row) * 3u * kDim + static_cast<size_t>(j0);
+          const size_t off = static_cast<size_t>(row) * kDim + static_cast<size_t>(j0);
+          const float w0 = hc_read[0], w1 = hc_read[1], w2 = hc_read[2];
+          const esimd::simd<float, 64> v0 = esimd::block_load<float, 64>(streams + sbase) * w0 +
+                                            esimd::block_load<float, 64>(streams + sbase + kDim) * w1 +
+                                            esimd::block_load<float, 64>(streams + sbase + 2 * kDim) * w2;
+          const esimd::simd<float, 64> v1 = esimd::block_load<float, 64>(streams + sbase + 64) * w0 +
+                                            esimd::block_load<float, 64>(streams + sbase + kDim + 64) * w1 +
+                                            esimd::block_load<float, 64>(streams + sbase + 2 * kDim + 64) * w2;
+          const float ss = esimd::reduce<float>(v0 * v0 + v1 * v1, std::plus<>{});
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)), esimd::simd<float, 1>(ss));
+          if (tid < 8)
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((kWg + tid) * 4)), esimd::simd<float, 1>(0.f));
+          esimd::barrier();
+          const float tot = esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{});
+          const float inv = esimd::rsqrt(esimd::simd<float, 1>(tot / float(kDim) + kEps))[0];
+          const esimd::simd<float, 64> y0 = v0 * inv * esimd::block_load<float, 64>(norm_w + j0);
+          const esimd::simd<float, 64> y1 = v1 * inv * esimd::block_load<float, 64>(norm_w + j0 + 64);
+          if (out_f32) {
+            esimd::block_store<float, 64>(out_f32 + off, y0);
+            esimd::block_store<float, 64>(out_f32 + off + 64, y1);
+          }
+          if (out_bf16) {
+            esimd::simd<bf16, 128> ob;
+            ob.template select<64, 1>(0) = esimd::simd<bf16, 64>(y0);
+            ob.template select<64, 1>(64) = esimd::simd<bf16, 64>(y1);
+            esimd::block_store<bf16, 128>(out_bf16 + off, ob);
+          }
+        });
+  }
   return q.parallel_for(sycl::nd_range<1>(size_t(rows) * 256, 256), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
     const int row = static_cast<int>(it.get_group_linear_id());
@@ -534,6 +579,62 @@ sycl::event k_read_streams_rms_bf16(sycl::queue &q, const float *streams, const 
 sycl::event k_read_streams_dual(sycl::queue &q, const float *streams, const float *hc_moe_r, const float *moe_norm,
                                 const float *hc_attn_r, const float *attn_norm, float *skip_f32, bf16 *skip_bf16,
                                 float *x_f32, bf16 *x_bf16, int rows) {
+  static const bool read_esimd = []() {
+    const char *e = std::getenv("XEN_NEMO_READ_STREAMS_ESIMD");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (read_esimd) {
+    constexpr int kWg = 24;
+    return q.parallel_for<NemoReadStreamsDualEsimdK>(
+        sycl::nd_range<1>(size_t(rows) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<256>();
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int row = static_cast<int>(it.get_group(0));
+          const int j0 = tid * 128;
+          const size_t sbase = static_cast<size_t>(row) * 3u * kDim + static_cast<size_t>(j0);
+          const size_t off = static_cast<size_t>(row) * kDim + static_cast<size_t>(j0);
+          const float m0 = hc_moe_r[0], m1 = hc_moe_r[1], m2 = hc_moe_r[2];
+          const float a0 = hc_attn_r[0], a1 = hc_attn_r[1], a2 = hc_attn_r[2];
+          const esimd::simd<float, 64> s00 = esimd::block_load<float, 64>(streams + sbase);
+          const esimd::simd<float, 64> s01 = esimd::block_load<float, 64>(streams + sbase + 64);
+          const esimd::simd<float, 64> s10 = esimd::block_load<float, 64>(streams + sbase + kDim);
+          const esimd::simd<float, 64> s11 = esimd::block_load<float, 64>(streams + sbase + kDim + 64);
+          const esimd::simd<float, 64> s20 = esimd::block_load<float, 64>(streams + sbase + 2 * kDim);
+          const esimd::simd<float, 64> s21 = esimd::block_load<float, 64>(streams + sbase + 2 * kDim + 64);
+          const esimd::simd<float, 64> vm0 = s00 * m0 + s10 * m1 + s20 * m2;
+          const esimd::simd<float, 64> vm1 = s01 * m0 + s11 * m1 + s21 * m2;
+          const esimd::simd<float, 64> va0 = s00 * a0 + s10 * a1 + s20 * a2;
+          const esimd::simd<float, 64> va1 = s01 * a0 + s11 * a1 + s21 * a2;
+          const float ssm = esimd::reduce<float>(vm0 * vm0 + vm1 * vm1, std::plus<>{});
+          const float ssa = esimd::reduce<float>(va0 * va0 + va1 * va1, std::plus<>{});
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)), esimd::simd<float, 1>(ssm));
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(128u + static_cast<uint32_t>(tid * 4)), esimd::simd<float, 1>(ssa));
+          if (tid < 8) {
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((kWg + tid) * 4)), esimd::simd<float, 1>(0.f));
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(128u + static_cast<uint32_t>((kWg + tid) * 4)), esimd::simd<float, 1>(0.f));
+          }
+          esimd::barrier();
+          const float inv_m = esimd::rsqrt(esimd::simd<float, 1>(
+              esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{}) / float(kDim) + kEps))[0];
+          const float inv_a = esimd::rsqrt(esimd::simd<float, 1>(
+              esimd::reduce<float>(esimd::slm_block_load<float, 32>(128u), std::plus<>{}) / float(kDim) + kEps))[0];
+          const esimd::simd<float, 64> ym0 = vm0 * inv_m * esimd::block_load<float, 64>(moe_norm + j0);
+          const esimd::simd<float, 64> ym1 = vm1 * inv_m * esimd::block_load<float, 64>(moe_norm + j0 + 64);
+          const esimd::simd<float, 64> ya0 = va0 * inv_a * esimd::block_load<float, 64>(attn_norm + j0);
+          const esimd::simd<float, 64> ya1 = va1 * inv_a * esimd::block_load<float, 64>(attn_norm + j0 + 64);
+          esimd::block_store<float, 64>(skip_f32 + off, ym0);
+          esimd::block_store<float, 64>(skip_f32 + off + 64, ym1);
+          esimd::simd<bf16, 128> mb, ab;
+          mb.template select<64, 1>(0) = esimd::simd<bf16, 64>(ym0);
+          mb.template select<64, 1>(64) = esimd::simd<bf16, 64>(ym1);
+          esimd::block_store<bf16, 128>(skip_bf16 + off, mb);
+          esimd::block_store<float, 64>(x_f32 + off, ya0);
+          esimd::block_store<float, 64>(x_f32 + off + 64, ya1);
+          ab.template select<64, 1>(0) = esimd::simd<bf16, 64>(ya0);
+          ab.template select<64, 1>(64) = esimd::simd<bf16, 64>(ya1);
+          esimd::block_store<bf16, 128>(x_bf16 + off, ab);
+        });
+  }
   return q.parallel_for(sycl::nd_range<1>(size_t(rows) * 256, 256), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
     const int row = static_cast<int>(it.get_group_linear_id());
@@ -594,7 +695,11 @@ sycl::event k_write_streams_bf16_and_read_bf16(sycl::queue &q, float *streams, c
     const char *e = std::getenv("XEN_NEMO_STREAMS_ESIMD");
     return !e || std::atoi(e) != 0;
   }();
-  if (esimd_st && rows >= 32) {
+  static const int esimd_min_rows = []() {
+    const char *e = std::getenv("XEN_NEMO_STREAMS_ESIMD_MIN_ROWS");
+    return e ? std::max(1, std::atoi(e)) : 1;
+  }();
+  if (esimd_st && rows >= esimd_min_rows) {
     constexpr int kWg = 24;  // 24 x 128 = 3072 (kDim) -> 256-byte coalesced LSC block loads & stores!
     return q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<128>();
@@ -699,7 +804,11 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
     const char *e = std::getenv("XEN_NEMO_STREAMS_ESIMD");
     return !e || std::atoi(e) != 0;
   }();
-  if (esimd_st && rows >= 32) {
+  static const int esimd_min_rows = []() {
+    const char *e = std::getenv("XEN_NEMO_STREAMS_ESIMD_MIN_ROWS");
+    return e ? std::max(1, std::atoi(e)) : 1;
+  }();
+  if (esimd_st && rows >= esimd_min_rows) {
     constexpr int kWg = 24;  // 24 x 128 = 3072 (kDim)
     return q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<256>();
@@ -1573,6 +1682,71 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
   const size_t hist_sz = 3 * size_t(ch);
   const size_t state_sz = size_t(v_w) * kGdpKey;
 
+  static const bool gdp_v_fuse = []() {
+    const char *e = std::getenv("XEN_NEMO_GDP_VERIFY_FUSE");
+    return !e || std::atoi(e) != 0;
+  }();
+  static const int gdp_st_mode = []() {
+    const char *e = std::getenv("XEN_NEMO_GDP_STATE_ESIMD");
+    return e ? std::atoi(e) : 0;  // 0=scalar (10/10 bit-exact LL10), 1=2-col fused ESIMD+RMSNorm, 2=1-col ESIMD
+  }();
+
+  if (gdp_v_fuse) {
+    // Fused Kernels 1+2+3 (conv1d+hist_tape + in-register Q/K L2 norm + decay/beta) -> -64 launches/barriers per step!
+    static_assert(kGdpKey == 128 && (ch % 128 == 0), "fused GDP verify prep assumes kGdpKey==128 and ch%128==0");
+    constexpr int kQkGroups = (1 + kGdpUpdates) * LH;
+    constexpr int kChGroups = ch / 128;
+    q.parallel_for(sycl::nd_range<1>(size_t(kChGroups + 1) * 128u, 128u), [=](sycl::nd_item<1> it) {
+      const int g = static_cast<int>(it.get_group_linear_id());
+      const int lane = static_cast<int>(it.get_local_linear_id());
+      if (g == kChGroups) {
+        const int tot = rows * LH;
+        for (int idx = lane; idx < tot; idx += 128) {
+          const int r = idx / LH, hh = idx % LH;
+          const float u = ab_in[size_t(r) * ab_stride + hh] + dt[hh];
+          const float sp = sycl::fmax(u, 0.f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+          decay[size_t(r) * LH + hh] = sycl::exp(a[hh] * sp);
+          for (int upd = 0; upd < kGdpUpdates; ++upd)
+            beta[(size_t(r) * kGdpUpdates + upd) * LH + hh] = dev_sigmoid(ab_in[size_t(r) * ab_stride + LH + upd * LH + hh]);
+        }
+        return;
+      }
+      const int i = g * 128 + lane;
+      float h0 = history[i], h1 = history[ch + i], h2 = history[2 * ch + i];
+      const float *cw = conv_w + size_t(i) * 4;
+      const auto grp = it.get_group();
+      const bool do_l2 = (g < kQkGroups);
+      for (int r = 0; r < rows; ++r) {
+        if (tree_parent && r > 0) {
+          const int pr = tree_parent[r];
+          if (pr != r - 1) {
+            const float *ph = hist_tape + size_t(pr) * hist_sz;
+            h0 = ph[i];
+            h1 = ph[ch + i];
+            h2 = ph[2 * ch + i];
+          }
+        }
+        const float cur = qkvg[size_t(r) * stride_qkvg + i];
+        const float sv = h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + cur * cw[3];
+        float out_v = sv * dev_sigmoid(sv);
+        if (do_l2) {
+          const float ss = sycl::reduce_over_group(grp, out_v * out_v, sycl::plus<float>());
+          out_v *= sycl::rsqrt(ss + kEps);
+        }
+        cout[size_t(r) * ch + i] = out_v;
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+        float *ht = hist_tape + size_t(r) * hist_sz;
+        ht[i] = h0;
+        ht[ch + i] = h1;
+        ht[2 * ch + i] = h2;
+      }
+      history[i] = h0;
+      history[ch + i] = h1;
+      history[2 * ch + i] = h2;
+    });
+  } else {
   // Conv + save each post-row history into hist_tape[r]
   q.parallel_for(sycl::range<1>(ch), [=](sycl::id<1> id) {
     const int i = static_cast<int>(id[0]);
@@ -1627,7 +1801,134 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
     for (int upd = 0; upd < kGdpUpdates; ++upd)
       beta[(size_t(r) * kGdpUpdates + upd) * LH + hh] = dev_sigmoid(ab_in[size_t(r) * ab_stride + LH + upd * LH + hh]);
   });
+  }
 
+  if (gdp_st_mode == 1) {
+    // Fused 2-col-per-thread ESIMD state recurrence + state_tape + in-SLM per-head RMSNorm -> result_bf16!
+    // 1 WG = 1 head (32 ESIMD threads x 2 cols = 64 value cols): halves kp/qp loads & eliminates all 32 Kernel-5 launches!
+    static_assert(kGdpVal == 64 && kGdpKey == 128, "fused GDP state+norm assumes kGdpVal==64, kGdpKey==128");
+    constexpr int kWg = 32;
+    q.parallel_for(sycl::nd_range<1>(size_t(LH) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<256>();  // 64 floats = 256B for per-head v^2 reduction (double-free: barrier before & after)
+      const int h = static_cast<int>(it.get_group(0));
+      const int lid = static_cast<int>(it.get_local_id(0));
+      const int col0 = h * kGdpVal + lid * 2;
+      const int col1 = col0 + 1;
+      float *sp0 = state + size_t(col0) * kGdpKey;
+      float *sp1 = state + size_t(col1) * kGdpKey;
+      esimd::simd<float, 64> a0_lo = esimd::block_load<float, 64>(sp0);
+      esimd::simd<float, 64> a0_hi = esimd::block_load<float, 64>(sp0 + 64);
+      esimd::simd<float, 64> a1_lo = esimd::block_load<float, 64>(sp1);
+      esimd::simd<float, 64> a1_hi = esimd::block_load<float, 64>(sp1 + 64);
+      const float nw0 = norm[col0];
+      const float nw1 = norm[col1];
+      for (int r = 0; r < rows; ++r) {
+        if (tree_parent && r > 0) {
+          const int pr = tree_parent[r];
+          if (pr != r - 1) {
+            const float *ps0 = state_tape + size_t(pr) * state_sz + size_t(col0) * kGdpKey;
+            const float *ps1 = state_tape + size_t(pr) * state_sz + size_t(col1) * kGdpKey;
+            a0_lo = esimd::block_load<float, 64>(ps0);
+            a0_hi = esimd::block_load<float, 64>(ps0 + 64);
+            a1_lo = esimd::block_load<float, 64>(ps1);
+            a1_hi = esimd::block_load<float, 64>(ps1 + 64);
+          }
+        }
+        const float dec = decay[size_t(r) * LH + h];
+        a0_lo *= dec; a0_hi *= dec;
+        a1_lo *= dec; a1_hi *= dec;
+        const float *row_c = cout + size_t(r) * ch;
+#pragma unroll
+        for (int u = 0; u < kGdpUpdates; ++u) {
+          const float *kp = row_c + q_w + u * q_w + h * kGdpKey;
+          const esimd::simd<float, 64> k0 = esimd::block_load<float, 64>(kp);
+          const esimd::simd<float, 64> k1 = esimd::block_load<float, 64>(kp + 64);
+          const float bu = beta[(size_t(r) * kGdpUpdates + u) * LH + h];
+          const float dot0 = esimd::reduce<float>(a0_lo * k0 + a0_hi * k1, std::plus<>{});
+          const float dot1 = esimd::reduce<float>(a1_lo * k0 + a1_hi * k1, std::plus<>{});
+          const float d0 = (row_c[v_off + u * v_w + col0] - dot0) * bu;
+          const float d1 = (row_c[v_off + u * v_w + col1] - dot1) * bu;
+          a0_lo += d0 * k0; a0_hi += d0 * k1;
+          a1_lo += d1 * k0; a1_hi += d1 * k1;
+        }
+        const float *qp = row_c + h * kGdpKey;
+        const esimd::simd<float, 64> q0 = esimd::block_load<float, 64>(qp);
+        const esimd::simd<float, 64> q1 = esimd::block_load<float, 64>(qp + 64);
+        const float out0 = esimd::reduce<float>(a0_lo * q0 + a0_hi * q1, std::plus<>{});
+        const float out1 = esimd::reduce<float>(a1_lo * q0 + a1_hi * q1, std::plus<>{});
+        const float g0 = qkvg[size_t(r) * stride_qkvg + ch + col0];
+        const float g1 = qkvg[size_t(r) * stride_qkvg + ch + col1];
+        const float s0 = 1.f / (1.f + esimd::exp(esimd::simd<float, 1>(-g0))[0]);
+        const float s1 = 1.f / (1.f + esimd::exp(esimd::simd<float, 1>(-g1))[0]);
+        const float v0 = (out0 * 0.08838834764831845f) * (g0 * s0);
+        const float v1 = (out1 * 0.08838834764831845f) * (g1 * s1);
+        esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(lid * 8)), esimd::simd<float, 1>(v0 * v0));
+        esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(lid * 8 + 4)), esimd::simd<float, 1>(v1 * v1));
+        esimd::barrier();
+        const float ss = esimd::reduce<float>(esimd::slm_block_load<float, 64>(0), std::plus<>{});
+        const float inv = esimd::rsqrt(esimd::simd<float, 1>(ss / float(kGdpVal) + 1e-5f))[0];
+        result_bf16[size_t(r) * v_w + col0] = bf16(v0 * inv * nw0);
+        result_bf16[size_t(r) * v_w + col1] = bf16(v1 * inv * nw1);
+        float *st0 = state_tape + size_t(r) * state_sz + size_t(col0) * kGdpKey;
+        float *st1 = state_tape + size_t(r) * state_sz + size_t(col1) * kGdpKey;
+        esimd::block_store<float, 64>(st0, a0_lo);
+        esimd::block_store<float, 64>(st0 + 64, a0_hi);
+        esimd::block_store<float, 64>(st1, a1_lo);
+        esimd::block_store<float, 64>(st1 + 64, a1_hi);
+        if (r + 1 < rows) esimd::barrier();
+      }
+      esimd::block_store<float, 64>(sp0, a0_lo);
+      esimd::block_store<float, 64>(sp0 + 64, a0_hi);
+      esimd::block_store<float, 64>(sp1, a1_lo);
+      esimd::block_store<float, 64>(sp1 + 64, a1_hi);
+    });
+    return;
+  } else if (gdp_st_mode == 2) {
+    constexpr int kWg = 16;
+    q.parallel_for(sycl::nd_range<1>(size_t(v_w), kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      const int col = static_cast<int>(it.get_global_id(0));
+      const int h = col / kGdpVal;
+      float *sp = state + size_t(col) * kGdpKey;
+      esimd::simd<float, 64> acc0 = esimd::block_load<float, 64>(sp);
+      esimd::simd<float, 64> acc1 = esimd::block_load<float, 64>(sp + 64);
+      for (int r = 0; r < rows; ++r) {
+        if (tree_parent && r > 0) {
+          const int pr = tree_parent[r];
+          if (pr != r - 1) {
+            const float *ps = state_tape + size_t(pr) * state_sz + size_t(col) * kGdpKey;
+            acc0 = esimd::block_load<float, 64>(ps);
+            acc1 = esimd::block_load<float, 64>(ps + 64);
+          }
+        }
+        const float dec = decay[size_t(r) * LH + h];
+        acc0 *= dec;
+        acc1 *= dec;
+        const float *row_c = cout + size_t(r) * ch;
+#pragma unroll
+        for (int u = 0; u < kGdpUpdates; ++u) {
+          const float *kp = row_c + q_w + u * q_w + h * kGdpKey;
+          const esimd::simd<float, 64> k0 = esimd::block_load<float, 64>(kp);
+          const esimd::simd<float, 64> k1 = esimd::block_load<float, 64>(kp + 64);
+          const float dot = esimd::reduce<float>(acc0 * k0 + acc1 * k1, std::plus<>{});
+          const float delta = (row_c[v_off + u * v_w + col] - dot) * beta[(size_t(r) * kGdpUpdates + u) * LH + h];
+          acc0 += delta * k0;
+          acc1 += delta * k1;
+        }
+        const float *qp = row_c + h * kGdpKey;
+        const esimd::simd<float, 64> q0 = esimd::block_load<float, 64>(qp);
+        const esimd::simd<float, 64> q1 = esimd::block_load<float, 64>(qp + 64);
+        const float out = esimd::reduce<float>(acc0 * q0 + acc1 * q1, std::plus<>{});
+        const float gv = qkvg[size_t(r) * stride_qkvg + ch + col];
+        const float sig = 1.f / (1.f + esimd::exp(esimd::simd<float, 1>(-gv))[0]);
+        result[size_t(r) * v_w + col] = (out * 0.08838834764831845f) * (gv * sig);
+        float *st = state_tape + size_t(r) * state_sz + size_t(col) * kGdpKey;
+        esimd::block_store<float, 64>(st, acc0);
+        esimd::block_store<float, 64>(st + 64, acc1);
+      }
+      esimd::block_store<float, 64>(sp, acc0);
+      esimd::block_store<float, 64>(sp + 64, acc1);
+    });
+  } else {
   constexpr int lanes = 16, span = kGdpKey / lanes;
   q.parallel_for(sycl::nd_range<1>(size_t(v_w) * lanes, 128),
                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(lanes)]] {
@@ -1687,6 +1988,7 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
                    for (int k = 0; k < span; ++k)
                      sp[k * lanes] = acc[k];
                  });
+  }
 
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * v_w, kGdpVal), [=](sycl::nd_item<1> it) {
     const size_t i = it.get_global_linear_id();
@@ -1952,8 +2254,68 @@ struct TpInt4KV {
   }
 };
 
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 64> wht64_esimd(esimd::simd<float, 64> v) {
+  {
+    const auto a = v.template select<32, 2>(0).read();
+    const auto b = v.template select<32, 2>(1).read();
+    v.template select<32, 2>(0) = a + b;
+    v.template select<32, 2>(1) = a - b;
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const auto a = v.template select<16, 4>(j).read();
+    const auto b = v.template select<16, 4>(j + 2).read();
+    v.template select<16, 4>(j) = a + b;
+    v.template select<16, 4>(j + 2) = a - b;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const auto a = v.template select<8, 8>(j).read();
+    const auto b = v.template select<8, 8>(j + 4).read();
+    v.template select<8, 8>(j) = a + b;
+    v.template select<8, 8>(j + 4) = a - b;
+  }
+#pragma unroll
+  for (int i = 0; i < 64; i += 16) {
+    const auto a = v.template select<8, 1>(i).read();
+    const auto b = v.template select<8, 1>(i + 8).read();
+    v.template select<8, 1>(i) = a + b;
+    v.template select<8, 1>(i + 8) = a - b;
+  }
+#pragma unroll
+  for (int i = 0; i < 64; i += 32) {
+    const auto a = v.template select<16, 1>(i).read();
+    const auto b = v.template select<16, 1>(i + 16).read();
+    v.template select<16, 1>(i) = a + b;
+    v.template select<16, 1>(i + 16) = a - b;
+  }
+  {
+    const auto a = v.template select<32, 1>(0).read();
+    const auto b = v.template select<32, 1>(32).read();
+    v.template select<32, 1>(0) = a + b;
+    v.template select<32, 1>(32) = a - b;
+  }
+  return v * 0.125f;
+}
+
+class NemoWht64EsimdK;
+class NemoInt4KvAppendEsimdK;
+
 // In-place WHT-64 rotation on [n_vecs, 256] float buffer (4 independent 64-dim blocks per vector)
 void k_wht64_vecs(sycl::queue &q, float *vecs, int n_vecs) {
+  static const bool wht_esimd = []() {
+    const char *e = std::getenv("XEN_NEMO_DSA_WHT_ESIMD");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (wht_esimd) {
+    q.parallel_for<NemoWht64EsimdK>(sycl::nd_range<1>(size_t(n_vecs) * 4u, 4u),
+                                    [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                                      float *p = vecs + static_cast<size_t>(it.get_global_id(0)) * 64u;
+                                      const esimd::simd<float, 64> v = wht64_esimd(esimd::block_load<float, 64>(p));
+                                      esimd::block_store<float, 64>(p, v);
+                                    });
+    return;
+  }
   q.parallel_for(sycl::range<1>(size_t(n_vecs) * 4), [=](sycl::id<1> idx) {
     float *p = vecs + idx[0] * 64;
     float tmp[64];
@@ -1965,6 +2327,40 @@ void k_wht64_vecs(sycl::queue &q, float *vecs, int n_vecs) {
 
 void k_int4_kv_append_d(sycl::queue &q, TpInt4KV out, const float *key, const float *value, const int32_t *pos_d,
                         int pos_imm, int rows) {
+  static const bool wht_esimd = []() {
+    const char *e = std::getenv("XEN_NEMO_DSA_WHT_ESIMD");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (wht_esimd) {
+    q.parallel_for<NemoInt4KvAppendEsimdK>(
+        sycl::nd_range<1>(size_t(rows) * 4u, 4u), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int row = static_cast<int>(it.get_group(0));
+          const int grp = static_cast<int>(it.get_local_id(0));
+          const size_t p = out.base_off + size_t((pos_d ? *pos_d : pos_imm) + row);
+          const esimd::simd<float, 64> kv =
+              wht64_esimd(esimd::block_load<float, 64>(key + size_t(row) * kDsaDim + grp * 64));
+          const esimd::simd<float, 64> vp = esimd::block_load<float, 64>(value + size_t(row) * kDsaDim + grp * 64);
+          const float km = esimd::hmax<float>(esimd::abs(kv));
+          const float vm = esimd::hmax<float>(esimd::abs(vp));
+          const bf16 ksc(km > 0.f ? esimd::div_ieee(km, 7.f) : 0.f);
+          const bf16 vsc(vm > 0.f ? esimd::div_ieee(vm, 7.f) : 0.f);
+          out.ks[p * 4 + grp] = ksc;
+          out.vs[p * 4 + grp] = vsc;
+          const float ki = float(ksc) > 0.f ? esimd::div_ieee(1.f, float(ksc)) : 0.f;
+          const float vi = float(vsc) > 0.f ? esimd::div_ieee(1.f, float(vsc)) : 0.f;
+          esimd::simd<float, 64> kq = esimd::max(esimd::min(esimd::rnde<float, 64>(kv * ki), 7.f), -7.f);
+          esimd::simd<float, 64> vq = esimd::max(esimd::min(esimd::rnde<float, 64>(vp * vi), 7.f), -7.f);
+          esimd::simd<int, 64> ki32 = esimd::convert<int>(kq);
+          esimd::simd<int, 64> vi32 = esimd::convert<int>(vq);
+          const esimd::simd<uint8_t, 32> klo = esimd::convert<uint8_t>(ki32.template select<32, 2>(0).read() & 15);
+          const esimd::simd<uint8_t, 32> khi = esimd::convert<uint8_t>(ki32.template select<32, 2>(1).read() & 15);
+          const esimd::simd<uint8_t, 32> vlo = esimd::convert<uint8_t>(vi32.template select<32, 2>(0).read() & 15);
+          const esimd::simd<uint8_t, 32> vhi = esimd::convert<uint8_t>(vi32.template select<32, 2>(1).read() & 15);
+          esimd::block_store<uint8_t, 32>(out.keys + p * 128 + grp * 32, klo | (khi << uint8_t(4)));
+          esimd::block_store<uint8_t, 32>(out.values + p * 128 + grp * 32, vlo | (vhi << uint8_t(4)));
+        });
+    return;
+  }
   // 4 work-items per row, each handles one 64-element group (WHT-64 on K + signed 4-bit [-7..7] quant on K & V)
   q.parallel_for(sycl::range<1>(size_t(rows) * 4), [=](sycl::id<1> idx) {
     namespace math = sycl::ext::intel::math;
@@ -2213,6 +2609,18 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                      const int count = selected ? kDsaTop : (pos + tr + 1);
                      const int n = sycl::max(0, sycl::min(count - start, kDsaSeg));
                      const int i = static_cast<int>(it.get_local_linear_id());
+                     if (n == 0) {
+                       if (segments > 1 && i == 0) {
+#pragma unroll
+                         for (int hh = 0; hh < Heads; ++hh) {
+                           const int slot = (head + hh) * segments + (g % segments);
+                           float *partial = partials + size_t(slot) * kDsaPartial;
+                           partial[kDsaDim] = -std::numeric_limits<float>::infinity();
+                           partial[kDsaDim + 1] = 0.f;
+                         }
+                       }
+                       return;
+                     }
                      const auto group = it.get_group();
                      const auto sg = it.get_sub_group();
                      const int lane = static_cast<int>(sg.get_local_linear_id());
@@ -4940,6 +5348,8 @@ class TpModel final : public TpStepModel {
   bool mxfp4_fallback_ = true;
   bool router_bf16_ = false;
   bool prof_ = false;
+  bool dec_prof_ = false;
+  bool in_graph_ = false;
   bool wire_i8_ = true;
   bool wire_bf16_ = true;
   bool bulk_ar_on_ = false;
@@ -5391,7 +5801,7 @@ class TpModel final : public TpStepModel {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const size_t base_off = size_t(slot) * ctx_;
-    const bool tp_prof = prof_ && prefill && !graph_mode && (S.rank == 0);
+    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
     double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
     run_mat_bf16(S, b.attn_q, S.x_bf16, S.dsa_q, rows, prefill);
     run_mat_bf16(S, b.attn_k, S.x_bf16, S.dsa_k, rows, prefill);
@@ -5422,6 +5832,27 @@ class TpModel final : public TpStepModel {
     auto dispatch_attend = [&](const float *qptr, const int32_t *sel, const int32_t *pos_ptr, int pos_val, int segs,
                                int n_rows, bf16 *res_ptr, const uint32_t *tm, int row_off) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+        static const bool use_dsa_dec_esimd = env_flag("XEN_NEMO_DSA_DEC_ESIMD", true);
+        static const bool use_dsa_dec_bf16 = env_flag("XEN_NEMO_DSA_DEC_BF16", false);
+        static const int dsa_dec_nsplit_env = env_int("XEN_NEMO_DSA_DEC_NSPLIT", 0, 0, kDsaTop / kDsaSeg);
+        if (use_dsa_dec_esimd && !prefill) {
+          kernels::nemo_dsa::KvView kv_view{};
+          kv_view.base_off = base_off;
+          kv_view.kind = kernels::nemo_dsa::KvKind::int4;
+          kv_view.keys = b.int4_kv.keys;
+          kv_view.values = b.int4_kv.values;
+          kv_view.ks = b.int4_kv.ks;
+          kv_view.vs = b.int4_kv.vs;
+          const int def_ns = sel ? 16 : 8;
+          const int ns = (segs > 1) ? (dsa_dec_nsplit_env > 0 ? dsa_dec_nsplit_env : def_ns) : 1;
+          if (use_dsa_dec_bf16)
+            kernels::nemo_dsa::attend_i4_bf16_decode_128(q, qptr, kv_view, sel, pos_ptr, pos_val, lh, n_rows, ns,
+                                                         S.dsa_partials, res_ptr, tm, row_off);
+          else
+            kernels::nemo_dsa::attend_i4_s8_decode_128(q, qptr, kv_view, sel, pos_ptr, pos_val, lh, n_rows, ns,
+                                                       S.dsa_partials, res_ptr, tm, row_off);
+          return;
+        }
         auto kv = b.int4_kv.slice(base_off);
         if (C_ == 1) {
           k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
@@ -5476,8 +5907,14 @@ class TpModel final : public TpStepModel {
     auto run_scores = [&](const float *iq, const float *hw, const int32_t *pos_ptr, int pos_val, int bmax, int n_rows,
                           const uint32_t *tm, int row_off) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-        k_index_scores_fp8_d(q, iq, b.index_keys_fp8 + base_off * kIdxDim, hw, S.dsa_ranks, pos_ptr, pos_val, bmax,
-                             n_rows, ctx_, tm, row_off);
+        static const bool use_idx_dec_128 = env_flag("XEN_NEMO_DSA_IDX_DEC_128", true);
+        if (use_idx_dec_128 && !prefill && n_rows <= 16) {
+          kernels::nemo_dsa::index_scores_fp8_dec_128(q, iq, b.index_keys_fp8 + base_off * kIdxDim, hw, S.dsa_ranks,
+                                                      pos_ptr, pos_val, bmax, n_rows, ctx_, tm, row_off);
+        } else {
+          k_index_scores_fp8_d(q, iq, b.index_keys_fp8 + base_off * kIdxDim, hw, S.dsa_ranks, pos_ptr, pos_val, bmax,
+                               n_rows, ctx_, tm, row_off);
+        }
       } else {
         k_index_scores_d(q, iq, b.index_keys + base_off * kIdxDim, hw, S.dsa_ranks, pos_ptr, pos_val, bmax, n_rows,
                          ctx_, tm, row_off);
@@ -5511,6 +5948,7 @@ class TpModel final : public TpStepModel {
         dispatch_attend(S.dsa_q + size_t(r) * lh * kDsaDim, sparse ? S.dsa_sel : nullptr, nullptr, pos, segs, 1,
                         S.dsa_res_bf16 + size_t(r) * lh * kDsaDim, sparse ? nullptr : tmask_d, r);
       }
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_sdpa += t1 - pt0; pt0 = t1; }
     } else if (prefill && dsa_xmx_) {
       if (pos + rows > kDsaTop) {
         run_idx_q();
@@ -5764,7 +6202,7 @@ class TpModel final : public TpStepModel {
     }
 
     if (!b.is_dsa) {
-      const bool tp_prof = prof_ && prefill && !graph_mode && (S.rank == 0);
+      const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
       double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       run_mat_bf16(S, b.gdp_qkvg, S.x_bf16, S.gdp_qkvg, rows, prefill);
       run_mat_bf16(S, b.ssm_ab, S.x_bf16, S.gdp_ab, rows, prefill);
@@ -5859,7 +6297,7 @@ class TpModel final : public TpStepModel {
     const int ne = kExperts / C_;
     const int e0 = S.rank * ne;
 
-    const bool tp_prof = prof_ && prefill && (S.rank == 0);
+    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
     if (!b.is_moe) {
       double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       const int hid_n = kDenseHidden / C_;
@@ -6022,7 +6460,7 @@ class TpModel final : public TpStepModel {
     auto &q = *S.q;
     const int ne = kExperts / C_;
     const int e0 = S.rank * ne;
-    const bool tp_prof = prof_ && prefill && (S.rank == 0);
+    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
     double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
 
     if (router_bf16_) {
@@ -6128,7 +6566,7 @@ class TpModel final : public TpStepModel {
   // Stage B: Shared expert reads ONLY S.x_bf16 (updated after ar_attn!) -> outputs S.y_shexp[rows, kDim].
   void submit_card_moe_shared(CardState &S, TpBlock &b, int rows, bool prefill) {
     auto &q = *S.q;
-    const bool tp_prof = prof_ && prefill && (S.rank == 0);
+    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
     double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
     const int sh_n = kExpHidden / C_;
     run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
@@ -6139,6 +6577,7 @@ class TpModel final : public TpStepModel {
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
                            int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0) {
+    in_graph_ = graph_mode;
     if (graph_mode) {
       for (int c = 0; c < C_; ++c)
         k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
@@ -6209,9 +6648,9 @@ class TpModel final : public TpStepModel {
         bulk_ar_finish_tp2(h_sh, cs_[0].ar_out, cs_[1].ar_out, kMoeArN, 0);
         if (prof_) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - t_ar; }
       } else {
-        double ar_t0 = (prof_ && prefill && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+        double ar_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
         allreduce(rows, kDim);
-        if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
           auto &b = S.blocks[static_cast<size_t>(i)];
@@ -6241,7 +6680,7 @@ class TpModel final : public TpStepModel {
               k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
           }
         }
-        if (prof_ && prefill && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
         if (!has_ffn && fuse_head_here)
           head_pre_read = true;
         if (!has_ffn) {
@@ -6251,9 +6690,9 @@ class TpModel final : public TpStepModel {
         for (int c = 0; c < C_; ++c)
           submit_card_ffn_pre(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)], rows,
                               prefill);
-        double ar2_t0 = (prof_ && prefill && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+        double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
         allreduce(rows, is_moe ? (rows == 1 ? (kDim + kLatent) : kMoeArN) : kDim);
-        if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
         if (is_moe) {
           for (int c = 0; c < C_; ++c) {
             auto &S = cs_[static_cast<size_t>(c)];
@@ -6261,10 +6700,10 @@ class TpModel final : public TpStepModel {
             k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
             run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
           }
-          if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
+          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
         }
       }
-      double ar2_t0 = (prof_ && prefill && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+      double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         auto &b = S.blocks[static_cast<size_t>(i)];
@@ -6308,7 +6747,7 @@ class TpModel final : public TpStepModel {
             k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
       }
-      if (prof_ && prefill && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
+      if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       capture_block_taps(i, rows, prefill);
     }
 
@@ -7551,6 +7990,8 @@ public:
     const bool router_gemm = env_flag("XEN_NEMO_ROUTER_GEMM", true);
     router_bf16_ = env_flag("XEN_NEMO_ROUTER_BF16", is_pack_); // BF16 router is exact on pack!
     prof_ = env_flag("XEN_NEMO_TP_PROF", false);
+    dec_prof_ = env_flag("XEN_NEMO_DEC_PROF", false);
+    if (dec_prof_) prof_ = true;
     const char *exp_env = std::getenv("XEN_NEMO_EXPERTS");
     use_mxfp4_ = is_pack_ || (exp_env && std::string_view(exp_env) == "mxfp4");
     mxfp4_fallback_ = env_flag("XEN_NEMO_MXFP4_FALLBACK", true);
@@ -8831,8 +9272,10 @@ public:
       for (int c = 0; c < C_; ++c)
         k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
                      cs_[static_cast<size_t>(c)].streams, s.rows);
+      if (dec_prof_) prof_reset();
       run_all_blocks_core(s.slot, p0, s.rows, /*prefill=*/false, /*graph_mode=*/false, 0, /*run_head=*/true, -1,
                           /*gdp_verify_tape=*/!verify_used_host_tape_, nullptr);
+      if (dec_prof_) { ++prof_acc_.steps; prof_print("verify", s.rows); }
     }
     if (cap_on_) cap_rows_ = s.rows;
     last_rows_ = s.rows;
