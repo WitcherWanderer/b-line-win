@@ -3374,6 +3374,7 @@ class TpModel final : public TpStepModel {
   bool spill_on_ = false;
   bool spill_ram_on_ = false;
   std::string spill_dir_;
+  std::string model_dir_; // names the pack in spill_tag_
   uint64_t spill_cap_ = 0;
   uint64_t spill_used_ = 0;
   uint64_t spill_evict_ = 0;
@@ -5239,6 +5240,7 @@ public:
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");
     ensure(arch::nemochonk::context_supported(ctx_, 128), "unsupported context");
     is_pack_ = std::filesystem::exists(std::filesystem::path(cfg.dir) / "trunk.safetensors");
+    model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
     batch_ = env_int("XEN_NEMO_BATCH", C_ == 1 ? 128 : 512, 1, 1024);
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
@@ -6435,9 +6437,71 @@ public:
         return false;
       }
     }
-    spill_tag_ = 0x4E454D4F54500000ull ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
+    // Records outlive the process, so the tag also names the pack: another pack's record must not match.
+    // By its canonical path: ./pack and /abs/pack are the same one.
+    std::error_code path_ec;
+    const auto canonical = std::filesystem::weakly_canonical(model_dir_, path_ec);
+    uint64_t h = 0xCBF29CE484222325ull; // FNV-1a
+    for (const unsigned char ch : path_ec ? model_dir_ : canonical.string())
+      h = (h ^ ch) * 0x100000001B3ull;
+    spill_tag_ = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
+    if (!spill_ram_on_)
+      spill_scan();
     spill_on_ = true;
     return true;
+  }
+
+  // Takes over the records an earlier run left in spill_dir_, oldest first so the newest is evicted last. A file of
+  // another pack or layout, or one cut short, is left alone and never restored. The CRC is checked on restore.
+  void spill_scan() {
+    ensure(spill_map_.empty(), "spill_scan needs an empty store");
+    namespace fs = std::filesystem;
+    std::vector<std::pair<fs::file_time_type, SpillEntry>> found;
+    int skipped = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(spill_dir_, ec), end; !ec && it != end; it.increment(ec)) {
+      const std::string name = it->path().filename().string();
+      unsigned long long key = 0;
+      if (std::sscanf(name.c_str(), "tp_spill_%llu.bin", &key) != 1 || key == 0 || key == UINT64_MAX ||
+          name != "tp_spill_" + std::to_string(key) + ".bin")
+        continue;
+      spill_next_key_ = std::max<uint64_t>(spill_next_key_, key + 1);
+      std::array<char, 64> hdr{};
+      std::ifstream f(it->path(), std::ios::binary);
+      const bool read = bool(f.read(hdr.data(), hdr.size()));
+      uint64_t magic = 0, tag = 0;
+      uint32_t pos = 0;
+      std::memcpy(&magic, hdr.data() + 0, 8);
+      std::memcpy(&tag, hdr.data() + 8, 8);
+      std::memcpy(&pos, hdr.data() + 16, 4);
+      std::error_code size_ec, time_ec;
+      const uint64_t bytes = fs::file_size(it->path(), size_ec);
+      const auto time = fs::last_write_time(it->path(), time_ec);
+      if (!read || size_ec || time_ec || magic != 0x505350544F4D454Eull || tag != spill_tag_ || pos == 0 ||
+          pos > static_cast<uint32_t>(ctx_) || bytes != spill_record_bytes(pos)) {
+        ++skipped;
+        continue;
+      }
+      SpillEntry ent;
+      ent.key = key;
+      ent.bytes = bytes;
+      ent.pos = static_cast<int>(pos);
+      ent.path = it->path().string();
+      found.emplace_back(time, std::move(ent));
+    }
+    std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (auto &record : found) {
+      SpillEntry &ent = record.second;
+      const uint64_t key = ent.key;
+      spill_used_ += ent.bytes;
+      spill_lru_.push_front(key);
+      spill_map_.emplace(key, std::make_pair(std::move(ent), spill_lru_.begin()));
+    }
+    while (spill_used_ > spill_cap_ && !spill_lru_.empty())
+      spill_erase_entry(spill_lru_.back());
+    if (!found.empty() || skipped > 0)
+      std::fprintf(stderr, "NemoChonk Tier-2 spill: %zu record(s) of an earlier run found in %s, %d unusable file(s) skipped\n",
+                   spill_map_.size(), spill_dir_.c_str(), skipped);
   }
 
   bool spill_on() const override { return spill_on_; }
