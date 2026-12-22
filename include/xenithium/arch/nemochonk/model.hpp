@@ -24,6 +24,7 @@ struct DFlashParams {
   int depth = 0;
   int dense_bytes = 1;
   double cut = 0.02;
+  bool cut_explicit = false;
   int defer = 64;
   int tree = 0;
   int tree_wide = 0;

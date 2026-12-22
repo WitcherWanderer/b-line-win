@@ -1938,6 +1938,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.dflash_depth = dflash.depth;
     cfg.dflash_dense_bytes = dflash.dense_bytes;
     cfg.dflash_cut = dflash.cut;
+    cfg.dflash_cut_explicit = dflash.cut_explicit;
     cfg.dflash_defer = dflash.defer;
     cfg.dflash_tree = dflash.tree;
     cfg.dflash_tree_wide = dflash.tree_wide;

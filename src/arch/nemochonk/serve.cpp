@@ -76,6 +76,7 @@ public:
       dp.depth = resolve_dflash_depth(o);
       dp.dense_bytes = resolve_dflash_dense_bytes(o);
       dp.cut = resolve_dflash_cut(o);
+      dp.cut_explicit = o.drafter_cut_explicit;
       dp.defer = o.drafter_defer;
       dp.tree = resolve_dflash_tree(o);
       dp.tree_wide = resolve_dflash_tree_wide(o);

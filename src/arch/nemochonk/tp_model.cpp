@@ -8463,7 +8463,10 @@ public:
     // The most rows this card class runs; fit_batch below lowers it to the memory that is really free.
     batch_ = env_int("XEN_NEMO_BATCH", def_batch, 1, 4096);
     const bool batch_pinned = std::getenv("XEN_NEMO_BATCH") != nullptr;
-    const int max_dsa_tile = (ctx_ > 262144) ? 16 : ((card0_vram >= (28ull << 30) && dsa_xmx_) ? 256 : kDsaSeg);
+    auto dsa_tile_for = [&](int rows) {
+      const int cap = (ctx_ > 262144) ? 16 : ((card0_vram >= (28ull << 30) && rows > 1024 && dsa_xmx_) ? 256 : kDsaSeg);
+      return std::min(rows, cap);
+    };
 
     cs_.clear();
     for (int c = 0; c < C_; ++c)
@@ -8627,7 +8630,7 @@ public:
     auto fit_batch = [&] {
       auto set_batch = [&](int rows) {
         batch_ = rows;
-        dsa_tile_ = std::min(rows, max_dsa_tile);
+        dsa_tile_ = dsa_tile_for(rows);
         copy_max_rows_ = std::min(16, rows);
       };
       set_batch(batch_);
@@ -8819,13 +8822,19 @@ public:
       dop.rows = 16;
       dop.prefill_rows = batch_; // the ceiling: fit_batch runs once the drafter is on the cards
       dop.ctx_defer = cfg.dflash_defer;
-      dop.conf_cut = cfg.dflash_cut;
+      const bool has_iq_experts =
+          (iq3s_tensors_.load() + iq2s_tensors_.load() + iq2xxs_tensors_.load()) > 0;
       dflash_tree_on_ = (cfg.dflash_tree > 0);
+      const double eff_cut =
+          (!cfg.dflash_cut_explicit && has_iq_experts && dflash_tree_on_ && C_ <= 2)
+              ? 0.25
+              : cfg.dflash_cut;
+      dop.conf_cut = eff_cut;
       dop.tree = dflash_tree_on_ ? std::clamp(cfg.dflash_tree, 1, kMaxTreeVerifyRows - 1) : 0;
-      dop.tree_cut = dflash_tree_on_ ? cfg.dflash_cut : 0.0;
+      dop.tree_cut = dflash_tree_on_ ? eff_cut : 0.0;
       dop.tree_seqs = 1;
-      if (dflash_tree_on_ && C_ <= 2)
-        dop.tree_temp = 1.5; // v1.4.4 TP2/TP1 MoE wide-tree optimum (T=1.0 +6..9 tok/s; override via XEN_DFLASH_TREE_TEMP)
+      if (dflash_tree_on_ && C_ <= 2 && !has_iq_experts)
+        dop.tree_temp = 1.5; // v1.4.4 TP2/TP1 MXFP4 wide-tree optimum (T=1.0 +6..9 tok/s; override via XEN_DFLASH_TREE_TEMP)
       if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
         const double tv = std::atof(te);
         if (tv > 0.0 && tv <= 10.0) dop.tree_temp = tv;
