@@ -11,8 +11,11 @@ Ultra 7 366H, Arc B390 (12 Xe3 cores, 96 CUs, 2.5 GHz), integrated, sharing the 
 | | on a discrete card | on Arc B390 (`ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`) |
 | --- | --- | --- |
 | Free memory | sysman reads the card's VRAM | there is no device-local memory; budgets come from `/proc/meminfo` MemAvailable (at most Level Zero's total, less what the server holds) less `XEN_IGPU_MARGIN_GIB` (default 4.0) |
+| Decode dense matrices | `streamed` hint (past L2), +2 % on B70 | matrices over 4 MiB keep the default hint: `streamed` reads them at 60-80 % of the 113.5 GB/s read ceiling, through L2 at 96-99 % |
+| Prefill HC mixer | one call per chunk | 512-row parts (`hc_mixer_rows_part`, the same bits) so the normed rows stay in cache; `XEN_PF_HC_PART=<rows>` overrides, 0 = one call |
 
-This changes no value: only the automatic sizes (hot experts, KV pool) read the estimate.
+None of these change a value: the integrated path gives the same tokens and logprobs as the same build would with the
+discrete card's choices.
 
 ## Build
 
@@ -53,12 +56,14 @@ docker run -d --device /dev/dri --group-add $RGID --network host -e XEN_PLE_RESI
 
 `xenithium-bench run --suite quick` (model-card sampling: T 0.7, top-p 0.95, top-k 20; seed 1), one slot,
 `--context 40960 --kv int8-v4`, Core Ultra X7 358H with 64 GB LPDDR5, kernel 7.0.0-44, `intel/omix:0.5.0` runtime.
-Upstream main with #84-#86 (tests, the gumbel fix and this memory budget). Each leg is a fresh server; legs ran in the order A B B A, and the kernel log showed no GPU fault or reset across them.
+Upstream main with #84-#86, then with #87 too. Each leg is a fresh server; legs ran in the order A B B A, and the kernel log showed no GPU fault or reset across them.
 
 | | decode, benchmark mix | agentic mix | prefill 2K / 8K / 32K tok/s | decode at 32K depth |
 | --- | --- | --- | --- | --- |
-| no drafter | 28.2 tok/s | 28.1 | 2,141 / 2,238 / 2,178 | 27.8 |
-| MTP depth 2 | **48.5** | 47.7 | 2,090 / 2,159 / 2,134 | 49.2 |
+| #84-#86, no drafter | 28.2 tok/s | 28.1 | 2,141 / 2,238 / 2,178 | 27.8 |
+| + #87 (iGPU tuning), no drafter | 33.8 | 33.8 | 2,270 / 2,359 / 2,336 | 33.1 |
+| #84-#86, MTP depth 2 | 48.5 | 47.7 | 2,090 / 2,159 / 2,134 | 49.2 |
+| + #87, MTP depth 2 | **55.6** | 55.2 | 2,172 / 2,270 / 2,238 | 56.4 |
 
 MTP accepts 2.2 tokens per step on this mix. TTFT for the short category prompts is 114-162 ms.
 

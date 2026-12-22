@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/qwen38/dense_hint.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -485,12 +486,30 @@ void Model::pf_split_wait() {
   R.pend_rec = -1;
 }
 
+namespace {
+constexpr int kPfHcPartIgpu = 512;  // pf_mix_rows: the HC row part on an integrated GPU
+}  // namespace
+
 void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *out) {
   PfRun &R = *pf_run_;
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
   k::HcState &st = R.cs[static_cast<size_t>(c)];
   if (!R.pend_seq || !block) {
+    // The mixer in row parts (hc_mixer_rows_part: parts == one call, bit for bit), so each part's normed rows are still in cache
+    // when its down GEMM reads them. Default: 512-row parts on an integrated GPU (Arc B390: the chunk's HC 368 -> 280 ms per 4,096
+    // rows, the 2,048-row down GEMM read its 32 MiB of normed rows back from memory at 5.5 TF/s), one call elsewhere.
+    // XEN_PF_HC_PART=N overrides (0 = one call).
+    static const int hc_part = [this] {
+      const char *v = util::env_value("XEN_PF_HC_PART");
+      if (v) return std::max(0, std::atoi(v));
+      return card_integrated(fab_.ze_device(0)) ? kPfHcPartIgpu : 0;
+    }();
+    if (hc_part > 0 && R.m > hc_part) {
+      for (int r0 = 0; r0 < R.m; r0 += hc_part) k::hc_mixer_rows_part(q, hs_.shape, r0, std::min(R.m, r0 + hc_part), st, block, w, K.pf.hc, out);
+      k::hc_mixer_rows_flip(st, w);
+      return;
+    }
     k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
     return;
   }
