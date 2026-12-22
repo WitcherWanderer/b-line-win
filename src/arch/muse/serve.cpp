@@ -23,7 +23,7 @@ namespace {
 
 // the drafter's depth: Muse uses --drafter-wide N as its fixed chain depth (drafts per pass, 1..15; default 7 = the
 // 8-row verify the competitor's n_max 6 also lands on)
-int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 7; }
+int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 15; }
 
 void check(const serve::Options &o) {
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
@@ -96,7 +96,7 @@ class Backend final : public serve::Backend {
       eo.drafter_depth = drafter_depth_of(o);
       eo.drafter_tree = o.drafter_tree;
       eo.drafter_tree_wide = o.drafter_tree_wide;
-      eo.draft_vocab = o.draft_vocab;
+      eo.draft_vocab = o.draft_vocab_explicit ? o.draft_vocab : 0;
       eo.drafter_cut = o.drafter_cut;
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;

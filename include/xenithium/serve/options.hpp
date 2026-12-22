@@ -156,6 +156,7 @@ struct Options {
   int drafter_wide = 7;
   int drafter_tree_wide = 15;
   bool drafter_cut_explicit = false;
+  bool draft_vocab_explicit = false;
   bool drafter_tree_explicit = false;
   bool drafter_tree_wide_explicit = false;
   // With a block drafter: the block drafter drafts steps of fewer sequences than this, the checkpoint's MTP layer

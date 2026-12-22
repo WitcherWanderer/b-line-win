@@ -838,9 +838,9 @@ sycl::event fa_selected(sycl::queue &q, const GqaShape &s, int m, const GqaCache
 
 template <int G, int QB, int D = 256>
 sycl::event fa_kv(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
-                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr) {
+                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr, int split_max = kFaSplitMax) {
   constexpr int NI = (QB / 8) * G;
-  const FaTail tp = fa_tail_plan<NI>(q, (m + QB - 1) / QB * s.hkv());
+  const FaTail tp = fa_tail_plan<NI>(q, (m + QB - 1) / QB * s.hkv(), split_max);
   auto body = [&]() -> sycl::event {
     if constexpr (D == 256 && G == 6) {
       if (sets) return fa_selected<QB>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, tp, *sets);
@@ -909,7 +909,8 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
   } guard(stride >= kSegRec && c.slot_pages ? rec + kSegSlot : nullptr, c.slot_pages, tree ? rec : nullptr);
   GqaCache c0 = c;
   c0.slot_pages = 0;
-  return fa_kv<6, 16>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk);
+  static const int dec_split = [] { const char *e = std::getenv("XEN_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
+  return fa_kv<6, 16>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk, nullptr, dec_split);
 }
 
 void gqa_attn_fa_set_tail(int mode) { g_tail_on = std::clamp(mode, 0, 2); }
