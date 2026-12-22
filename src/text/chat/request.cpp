@@ -357,7 +357,7 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
       if (!r || r->is_null()) r = m.get("reasoning_content");
       if (r && !r->is_null()) msg.reasoning = r;
     } else if (*role == "tool") {
-      // Join text-only tool results, keeping media parts aligned with their image and video flags.
+      // Join text-only results. Keep media parts aligned with msg.image, which flags both images (1) and videos (2).
       if (msg.image.empty()) msg.parts.assign(1, msg.joined("\n"));
       if (const Value *id = m.get("tool_call_id"); id && !id->is_null()) msg.tool_call_id = id;
     }
