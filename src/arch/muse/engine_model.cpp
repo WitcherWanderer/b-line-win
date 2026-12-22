@@ -1036,7 +1036,7 @@ struct EngineModel::Impl {
         if (w.qkvg4.corr) {
           q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
           qat_prequant(c, S.xn, m, D);
-          kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
         } else {
           if (w.q4.corr) {
             q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
@@ -1048,7 +1048,7 @@ struct EngineModel::Impl {
           }
         }
         if (w.mlp_gu4.corr && w.mlp_gu4.k == D) {
-          kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
         }
         if (S.head4.corr && S.head4.k == D && m <= head_rows) {
           kernels::onednn_qat_g256_gemm(q, m, S.head4.n, S.head4.k, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, S.head4.n);
@@ -1056,17 +1056,19 @@ struct EngineModel::Impl {
         if (w.o4.corr) {
           q.memset(S.attn_b, 0, static_cast<size_t>(m) * QDl * sizeof(bf16));
           qat_prequant(c, S.attn_b, m, QDl);
-          kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
         }
         if (w.down4.corr) {
           q.memset(S.ffn_b, 0, static_cast<size_t>(m) * Il * sizeof(bf16));
           qat_prequant(c, S.ffn_b, m, Il);
-          kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
         }
         q.wait();
       };
       for (int c = 0; c < C; ++c) {
         if (qat_full || m_warm > 32) warm_m(c, m_warm);
+        if (gemm_grid() && C == 4)
+          for (int wm = kGemmGrid; wm <= std::min(m_warm - 1, 512); wm += kGemmGrid) warm_m(c, wm);  // the prompt lanes' sizes
         if (qat_full) {
           const int w_max = std::min(m_warm, (dflash && num_slots > 1) ? step_rows : num_slots);
           for (int wm = 1; wm <= w_max; ++wm) warm_m(c, wm);
@@ -2113,6 +2115,14 @@ struct EngineModel::Impl {
   // One projection on card c: the QAT g256 body on prefill (rows > 32, or everywhere with XEN_MUSE_QAT_FULL) while the
   // g32 W4A16 GEMMs serve decode / the A/B. A is contiguous [rows][k]; the output is written with row stride ldc.
   bool qat_used(int rows) const { return qat_on && (qat_full || rows > 32); }
+  // XEN_MUSE_GEMM_GRID=1: the QAT GEMMs' row grid. oneDNN compiles a kernel per row count (tens of ms each, at the first prompt chunk of that
+  // size), so a call past the decode sizes runs on the next multiple of 64 (warmed at load). The rows past `m` are scratch of the same buffers.
+  static constexpr int kGemmGrid = 64;
+  static bool gemm_grid() {
+    static const bool on = [] { const char *e = std::getenv("XEN_MUSE_GEMM_GRID"); return e && std::string(e) == "1"; }();
+    return on;
+  }
+  int gemm_rows(int m) const { return gemm_grid() && m > 32 ? std::min(rows_max, (m + kGemmGrid - 1) / kGemmGrid * kGemmGrid) : m; }
   void qat_prequant(int c, const bf16 *a, int rows, int k) {
     if (!qat_onednn || !qat_used(rows)) return;
     CardState &S = cs[static_cast<size_t>(c)];
@@ -2127,7 +2137,7 @@ struct EngineModel::Impl {
     if (qat_used(rows) && q4 && q4->w) {
       if (qat_onednn && q4->corr) {
         CardState &S = cs[static_cast<size_t>(c)];
-        kernels::onednn_qat_g256_gemm(q, rows, q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
+        kernels::onednn_qat_g256_gemm(q, gemm_rows(rows), q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
         return;
       }
       kernels::w4a8_qat_pf(q, rows, a, q4->k, q4->w, q4->s, q4->o, cout, q4->n, q4->k, -1);
@@ -2366,7 +2376,8 @@ struct EngineModel::Impl {
           return true; }();
     if (parted && !wave_ok) fail("run: a split call needs the wave prefill path (XEN_MUSE_PF_LANES/WAVE, TP4 QAT, >= 256 rows)");
     if (wave_ok) {
-      static const int walign = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
+      static const int walign_env = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
+      const int walign = gemm_grid() ? (walign_env + kGemmGrid - 1) / kGemmGrid * kGemmGrid : walign_env;  // (only the last lane may pad)
       const std::vector<int> cut = lane_cuts(rows, std::max(1, std::min(wave_n, rows / 128)), walign);
       const int N = static_cast<int>(cut.size()) - 1;
       lanes_ran = true;
@@ -2491,7 +2502,7 @@ struct EngineModel::Impl {
                 const int gi = kvqsa->global_index(l);
                 if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
               }
-              kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
                                             S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
               break;
             }
@@ -2543,19 +2554,19 @@ struct EngineModel::Impl {
               break;
             }
             case 2:
-              kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
             case 3: mid(c, i, r0, m, use); break;
             case 4: tail(c, i, r0, m, use, LaneTail{w.post_attn, w.pre_ffn, true, true, false}); break;
             case 5:
-              kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
                                             S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, 2 * Il_c);
               gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             case 6:
-              kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
@@ -2644,7 +2655,7 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const bool fused_qkvg = can_qat_qkvg(c, l);
         if (fused_qkvg) {
-          kernels::onednn_qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(cnt), w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
                                         w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
         } else {
           gemm(c, w.q, &w.q4, &w.q_m, S.xn, S.q_f, cnt, QDl);
