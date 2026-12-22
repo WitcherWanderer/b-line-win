@@ -59,7 +59,7 @@ public:
     if (o.drafter != 0 && !o.drafter_model.empty()) {
       dp.dir = o.drafter_model;
       dp.depth = resolve_dflash_depth(o);
-      dp.dense_bytes = o.q38_drafter_int4 ? 4 : 1;
+      dp.dense_bytes = resolve_dflash_dense_bytes(o);
       dp.cut = o.drafter_cut;
       dp.defer = o.drafter_defer;
       dp.tree_noise = o.drafter_tree_noise;
@@ -178,7 +178,9 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
             : (is_mixed ? 41.4 : (is_iq ? 28.2 : 49.8));
     const double repl_trunk_gib = (o.tp > 1) ? 0.45 : 0.0;
     const bool has_dflash = (o.drafter != 0 && !o.drafter_model.empty());
-    const double draft_w_gib = has_dflash ? (0.85 / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
+    const double dflash_sharded_gib = (resolve_dflash_dense_bytes(o) == 4) ? 0.48 : 0.85;
+    const double draft_w_gib =
+        has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
                     (o.vision != 0 && o.vision_cpu == 0 ? 1.75 : 0.0);
     p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +

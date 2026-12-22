@@ -63,4 +63,10 @@ inline int resolve_dflash_depth(const serve::Options &o) {
   return kMaxDraftDepth;
 }
 
+// Resolve DBlaze-2 / DFlash-2 drafter dense_bytes from --drafter-int4 (matching Muse & Qwen35):
+// 4 = on-load INT4 g128 RTN for q/o/gate|up/down; 1 = INT8 per-row.
+inline int resolve_dflash_dense_bytes(const serve::Options &o) {
+  return o.drafter_int4 != 0 ? 4 : 1;
+}
+
 } // namespace xenithium::arch::nemochonk

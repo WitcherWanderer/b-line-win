@@ -1936,6 +1936,8 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.dflash_dense_bytes = dflash.dense_bytes;
     cfg.dflash_cut = dflash.cut;
     cfg.dflash_defer = dflash.defer;
+    cfg.dflash_tree = dflash.tree;
+    cfg.dflash_tree_wide = dflash.tree_wide;
     cfg.dflash_tree_noise = dflash.tree_noise;
     tp_impl = make_tp_model(cfg);
     return;
@@ -1995,6 +1997,15 @@ void Model::set_vision_store(const arch::nemochonk::PixtralVisionStore *store) {
 sycl::queue *Model::card0_queue() {
   if (tp_impl) return tp_impl->card0_queue();
   return impl->queues.empty() ? nullptr : &impl->queues[0];
+}
+bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  (void)slots; (void)rows;
+  return false;
+}
+
+std::vector<int> Model::draft_parents(int slot) const {
+  if (tp_impl) return tp_impl->draft_parents(slot);
+  return {};
 }
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
   if (tp_impl) return tp_impl->first_drafts(slot, first, depth, sequences);

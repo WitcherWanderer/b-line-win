@@ -44,8 +44,12 @@ struct GpuSampler {
   struct BatchParams {
     RowParam p[kMaxRows];
   };
+  struct BatchBcut {
+    int32_t b[kMaxRows];
+  };
   static_assert(sizeof(RowParam) == 48, "compact RowParam layout");
   static_assert(sizeof(BatchParams) <= 1024, "BatchParams fits cleanly within Level Zero kernel arg limits");
+  static_assert(sizeof(BatchBcut) == 64, "compact BatchBcut layout");
 
   // Device buffers owned by `head` (Card 1) and optional `peer_head` (Card 0). Total < 0.65 MiB VRAM at 16 rows.
   int cap_rows = 0;
@@ -223,6 +227,149 @@ struct GpuSampler {
                                                 sycl::access::address_space::global_space>(c_cnt[r])
                                    .fetch_add(1u);
           if (pos < uint32_t(kMaxCands)) {
+            c_val[out_base + size_t(pos)] = x;
+            c_id[out_base + size_t(pos)] = col_base + col;
+          }
+        }
+      }
+    });
+  }
+
+  static constexpr int kPartWGs = 16;
+  static constexpr int kGatherChunk = 4096;
+
+  // Zero-global-atomic, zero-bin511-CAS histogram: 16 WGs/row into private partials + 1-WG/row reduction.
+  static void launch_hist_fast(sycl::queue &q, const float *logits, int rows, int cols, const BatchParams &bp,
+                               uint32_t *part_cnt, float *part_mass, uint32_t *h_cnt, float *h_mass) {
+    const int chunk = (cols + kPartWGs - 1) / kPartWGs;
+    q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<uint32_t, 1> l_cnt(kBins, h);
+      sycl::local_accessor<float, 1> l_mass(kBins, h);
+      h.parallel_for(sycl::nd_range<1>(size_t(rows) * size_t(kPartWGs) * kWG, kWG), [=](sycl::nd_item<1> it) {
+        const int g = int(it.get_group_linear_id());
+        const int r = g / kPartWGs;
+        const int c = g % kPartWGs;
+        const int tid = int(it.get_local_linear_id());
+        const RowParam rp = bp.p[r];
+        if (rp.inv_t <= 0.0f)
+          return;
+        l_cnt[tid] = 0u;
+        l_cnt[tid + kWG] = 0u;
+        l_mass[tid] = 0.0f;
+        l_mass[tid + kWG] = 0.0f;
+        sycl::group_barrier(it.get_group());
+
+        const size_t row_base = size_t(r) * size_t(cols);
+        const int col0 = c * chunk;
+        const int col_end = sycl::min(cols, col0 + chunk);
+        const float rmax_scaled = rp.row_max * rp.inv_t;
+        uint32_t tail_cnt = 0u;
+        float tail_mass = 0.0f;
+        for (int col = col0 + tid; col < col_end; col += kWG) {
+          const float x = logits[row_base + size_t(col)];
+          if (!sycl::isfinite(x))
+            continue;
+          const float xs = x * rp.inv_t;
+          if (xs < rp.floor_x)
+            continue;
+          const float d = sycl::fmax(0.0f, rmax_scaled - xs);
+          if (d >= 25.55f) {
+            ++tail_cnt;
+            if (d < 40.0f)
+              tail_mass += sycl::native::exp(-d);
+          } else {
+            const float w = sycl::native::exp(-d);
+            const int b = bin_of(d);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space>(l_cnt[b])
+                .fetch_add(1u);
+            if (w > 0.0f) {
+              sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                               sycl::access::address_space::local_space>(l_mass[b])
+                  .fetch_add(w);
+            }
+          }
+        }
+        const uint32_t wg_tc = sycl::reduce_over_group(it.get_group(), tail_cnt, sycl::plus<uint32_t>());
+        const float wg_tm = sycl::reduce_over_group(it.get_group(), tail_mass, sycl::plus<float>());
+        sycl::group_barrier(it.get_group());
+        if (tid == 0) {
+          l_cnt[kBins - 1] += wg_tc;
+          l_mass[kBins - 1] += wg_tm;
+        }
+        sycl::group_barrier(it.get_group());
+
+        const size_t poff = (size_t(r) * size_t(kPartWGs) + size_t(c)) * kBins;
+        part_cnt[poff + size_t(tid)] = l_cnt[tid];
+        part_cnt[poff + size_t(tid + kWG)] = l_cnt[tid + kWG];
+        part_mass[poff + size_t(tid)] = l_mass[tid];
+        part_mass[poff + size_t(tid + kWG)] = l_mass[tid + kWG];
+      });
+    });
+    // Reduce 16 private partials per row -> h_cnt, h_mass (0 global atomics, 0 memsets)
+    q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
+      const int r = int(it.get_group_linear_id());
+      const int tid = int(it.get_local_linear_id());
+      const RowParam rp = bp.p[r];
+      const size_t row_off = size_t(r) * kBins;
+      if (rp.inv_t <= 0.0f) {
+        h_cnt[row_off + size_t(tid)] = 0u;
+        h_cnt[row_off + size_t(tid + kWG)] = 0u;
+        h_mass[row_off + size_t(tid)] = 0.0f;
+        h_mass[row_off + size_t(tid + kWG)] = 0.0f;
+        return;
+      }
+      const size_t rbase = size_t(r) * size_t(kPartWGs) * kBins;
+      for (int k = 0; k < 2; ++k) {
+        const size_t b = size_t(tid + k * kWG);
+        uint32_t sc = 0u;
+        float sm = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kPartWGs; ++p) {
+          const size_t idx = rbase + size_t(p) * kBins + b;
+          sc += part_cnt[idx];
+          sm += part_mass[idx];
+        }
+        h_cnt[row_off + b] = sc;
+        h_mass[row_off + b] = sm;
+      }
+    });
+  }
+
+  // Coarsened compact-stride candidate gather with by-value cutoff bins (zero H2D bcut copy, tight D2H transfer).
+  static void launch_gather_bcut(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
+                                 const BatchParams &bp, const BatchBcut &bcuts, int stride, float *c_val,
+                                 int32_t *c_id, uint32_t *c_cnt) {
+    q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
+    const int n_chunks = (cols + kGatherChunk - 1) / kGatherChunk;
+    const uint32_t u_stride = static_cast<uint32_t>(stride);
+    q.parallel_for(sycl::nd_range<1>(size_t(rows) * size_t(n_chunks) * kWG, kWG), [=](sycl::nd_item<1> it) {
+      const int g = int(it.get_group_linear_id());
+      const int r = g / n_chunks;
+      const int c = g % n_chunks;
+      const int tid = int(it.get_local_linear_id());
+      const RowParam rp = bp.p[r];
+      const int bcut = bcuts.b[r];
+      if (rp.inv_t <= 0.0f || bcut < 0)
+        return;
+      const size_t row_base = size_t(r) * size_t(cols);
+      const int col0 = c * kGatherChunk;
+      const int col_end = sycl::min(cols, col0 + kGatherChunk);
+      const float rmax_scaled = rp.row_max * rp.inv_t;
+      const size_t out_base = size_t(r) * size_t(stride);
+      for (int col = col0 + tid; col < col_end; col += kWG) {
+        const float x = logits[row_base + size_t(col)];
+        if (!sycl::isfinite(x))
+          continue;
+        const float xs = x * rp.inv_t;
+        if (xs < rp.floor_x)
+          continue;
+        const float d = sycl::fmax(0.0f, rmax_scaled - xs);
+        if (bin_of(d) <= bcut) {
+          const uint32_t pos = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                                sycl::access::address_space::global_space>(c_cnt[r])
+                                   .fetch_add(1u);
+          if (pos < u_stride) {
             c_val[out_base + size_t(pos)] = x;
             c_id[out_base + size_t(pos)] = col_base + col;
           }
@@ -600,92 +747,97 @@ struct TpGpuSampler {
   int max_rows = 0;
   std::vector<sycl::queue *> qs;
 
-  // Per-card buffers (all C cards allocate hist + cand buffers; Card 0 also allocates merge + sort + output buffers).
+  // Per-card device buffers
+  std::vector<uint32_t *> part_cnt;
+  std::vector<float *> part_mass;
   std::vector<uint32_t *> hist_cnt;
   std::vector<float *> hist_mass;
-  std::vector<int32_t *> row_bcut;
   std::vector<float *> cand_val;
   std::vector<int32_t *> cand_id;
   std::vector<uint32_t *> cand_count;
 
-  // Card 0 staging + final output
-  float *row_z_full = nullptr;
-  int32_t *out_tok = nullptr;
-  uint32_t *stage_hist_cnt = nullptr;
-  float *stage_hist_mass = nullptr;
-  float *stage_cand_val = nullptr;
-  int32_t *stage_cand_id = nullptr;
-  uint32_t *stage_cand_count = nullptr;
+  // Per-queue host-pinned staging buffers (native per-device context; zero per-step heap allocs)
+  std::vector<uint32_t *> h_hist_cnt;
+  std::vector<float *> h_hist_mass;
+  std::vector<uint32_t *> h_cand_count;
+  std::vector<float *> h_cand_val;
+  std::vector<int32_t *> h_cand_id;
 
   void init(const std::vector<sycl::queue *> &queues, int max_r) {
     free_all();
     C = static_cast<int>(queues.size());
     max_rows = std::min(max_r, kMaxRows);
     qs = queues;
+    if (C < 1 || max_rows < 1) return;
     const size_t R = static_cast<size_t>(max_rows);
-    hist_cnt.resize(static_cast<size_t>(C), nullptr);
-    hist_mass.resize(static_cast<size_t>(C), nullptr);
-    row_bcut.resize(static_cast<size_t>(C), nullptr);
-    cand_val.resize(static_cast<size_t>(C), nullptr);
-    cand_id.resize(static_cast<size_t>(C), nullptr);
-    cand_count.resize(static_cast<size_t>(C), nullptr);
+    const size_t uC = static_cast<size_t>(C);
+    part_cnt.resize(uC, nullptr);
+    part_mass.resize(uC, nullptr);
+    hist_cnt.resize(uC, nullptr);
+    hist_mass.resize(uC, nullptr);
+    cand_val.resize(uC, nullptr);
+    cand_id.resize(uC, nullptr);
+    cand_count.resize(uC, nullptr);
+    h_hist_cnt.resize(uC, nullptr);
+    h_hist_mass.resize(uC, nullptr);
+    h_cand_count.resize(uC, nullptr);
+    h_cand_val.resize(uC, nullptr);
+    h_cand_id.resize(uC, nullptr);
     for (int c = 0; c < C; ++c) {
-      auto &q = *qs[static_cast<size_t>(c)];
-      hist_cnt[static_cast<size_t>(c)] = sycl::aligned_alloc_device<uint32_t>(4096, R * kBins, q);
-      hist_mass[static_cast<size_t>(c)] = sycl::aligned_alloc_device<float>(4096, R * kBins, q);
-      row_bcut[static_cast<size_t>(c)] = sycl::aligned_alloc_device<int32_t>(4096, R, q);
-      cand_val[static_cast<size_t>(c)] = sycl::aligned_alloc_device<float>(4096, R * kMaxCands, q);
-      cand_id[static_cast<size_t>(c)] = sycl::aligned_alloc_device<int32_t>(4096, R * kMaxCands, q);
-      cand_count[static_cast<size_t>(c)] = sycl::aligned_alloc_device<uint32_t>(4096, R, q);
-    }
-    auto &q0 = *qs[0];
-    row_z_full = sycl::aligned_alloc_device<float>(4096, R, q0);
-    out_tok = sycl::aligned_alloc_device<int32_t>(4096, R, q0);
-    if (C > 1) {
-      stage_hist_cnt = sycl::aligned_alloc_device<uint32_t>(4096, R * kBins, q0);
-      stage_hist_mass = sycl::aligned_alloc_device<float>(4096, R * kBins, q0);
-      stage_cand_val = sycl::aligned_alloc_device<float>(4096, R * kMaxCands, q0);
-      stage_cand_id = sycl::aligned_alloc_device<int32_t>(4096, R * kMaxCands, q0);
-      stage_cand_count = sycl::aligned_alloc_device<uint32_t>(4096, R, q0);
+      const size_t uc = static_cast<size_t>(c);
+      auto &q = *qs[uc];
+      part_cnt[uc] = sycl::aligned_alloc_device<uint32_t>(4096, R * GpuSampler::kPartWGs * kBins, q);
+      part_mass[uc] = sycl::aligned_alloc_device<float>(4096, R * GpuSampler::kPartWGs * kBins, q);
+      hist_cnt[uc] = sycl::aligned_alloc_device<uint32_t>(4096, R * kBins, q);
+      hist_mass[uc] = sycl::aligned_alloc_device<float>(4096, R * kBins, q);
+      cand_val[uc] = sycl::aligned_alloc_device<float>(4096, R * kMaxCands, q);
+      cand_id[uc] = sycl::aligned_alloc_device<int32_t>(4096, R * kMaxCands, q);
+      cand_count[uc] = sycl::aligned_alloc_device<uint32_t>(4096, R, q);
+      h_hist_cnt[uc] = sycl::malloc_host<uint32_t>(R * kBins, q);
+      h_hist_mass[uc] = sycl::malloc_host<float>(R * kBins, q);
+      h_cand_count[uc] = sycl::malloc_host<uint32_t>(R, q);
+      h_cand_val[uc] = sycl::malloc_host<float>(R * kMaxCands, q);
+      h_cand_id[uc] = sycl::malloc_host<int32_t>(R * kMaxCands, q);
+      if (!part_cnt[uc] || !part_mass[uc] || !hist_cnt[uc] || !hist_mass[uc] || !cand_val[uc] || !cand_id[uc] || !cand_count[uc] ||
+          !h_hist_cnt[uc] || !h_hist_mass[uc] || !h_cand_count[uc] || !h_cand_val[uc] || !h_cand_id[uc]) {
+        free_all();
+        throw std::runtime_error("TpGpuSampler: device/host-pinned staging allocation failed");
+      }
     }
   }
 
   void free_all() {
-    if (qs.empty())
-      return;
+    if (qs.empty()) return;
     for (int c = 0; c < C; ++c) {
-      auto &q = *qs[static_cast<size_t>(c)];
+      const size_t uc = static_cast<size_t>(c);
+      auto &q = *qs[uc];
       q.wait();
       auto fr = [&](void *p) { if (p) sycl::free(p, q); };
-      fr(hist_cnt[static_cast<size_t>(c)]);
-      fr(hist_mass[static_cast<size_t>(c)]);
-      fr(row_bcut[static_cast<size_t>(c)]);
-      fr(cand_val[static_cast<size_t>(c)]);
-      fr(cand_id[static_cast<size_t>(c)]);
-      fr(cand_count[static_cast<size_t>(c)]);
+      if (uc < part_cnt.size()) fr(part_cnt[uc]);
+      if (uc < part_mass.size()) fr(part_mass[uc]);
+      if (uc < hist_cnt.size()) fr(hist_cnt[uc]);
+      if (uc < hist_mass.size()) fr(hist_mass[uc]);
+      if (uc < cand_val.size()) fr(cand_val[uc]);
+      if (uc < cand_id.size()) fr(cand_id[uc]);
+      if (uc < cand_count.size()) fr(cand_count[uc]);
+      if (uc < h_hist_cnt.size()) fr(h_hist_cnt[uc]);
+      if (uc < h_hist_mass.size()) fr(h_hist_mass[uc]);
+      if (uc < h_cand_count.size()) fr(h_cand_count[uc]);
+      if (uc < h_cand_val.size()) fr(h_cand_val[uc]);
+      if (uc < h_cand_id.size()) fr(h_cand_id[uc]);
     }
-    auto &q0 = *qs[0];
-    auto fr0 = [&](void *p) { if (p) sycl::free(p, q0); };
-    fr0(row_z_full);
-    fr0(out_tok);
-    fr0(stage_hist_cnt);
-    fr0(stage_hist_mass);
-    fr0(stage_cand_val);
-    fr0(stage_cand_id);
-    fr0(stage_cand_count);
-    row_z_full = nullptr;
-    out_tok = nullptr;
-    stage_hist_cnt = nullptr;
-    stage_hist_mass = nullptr;
-    stage_cand_val = nullptr;
-    stage_cand_id = nullptr;
-    stage_cand_count = nullptr;
+    part_cnt.clear();
+    part_mass.clear();
     hist_cnt.clear();
     hist_mass.clear();
-    row_bcut.clear();
     cand_val.clear();
     cand_id.clear();
     cand_count.clear();
+    h_hist_cnt.clear();
+    h_hist_mass.clear();
+    h_cand_count.clear();
+    h_cand_val.clear();
+    h_cand_id.clear();
     qs.clear();
     C = 0;
   }
@@ -698,7 +850,7 @@ struct TpGpuSampler {
     if (C < 1 || rows < 1 || rows > max_rows || static_cast<int>(shard_logits.size()) != C)
       return false;
     GpuSampler::BatchParams bp{};
-    std::array<int32_t, kMaxRows> staged_greedy{};
+    std::array<int32_t, kMaxRows> staged_out{};
     bool any_stochastic = false;
     for (int r = 0; r < rows; ++r) {
       auto &rp = bp.p[r];
@@ -708,7 +860,7 @@ struct TpGpuSampler {
         return false;
       if (reqs[r].temperature <= 0.0f) {
         rp.inv_t = 0.0f;
-        staged_greedy[static_cast<size_t>(r)] = rp.greedy;
+        staged_out[static_cast<size_t>(r)] = rp.greedy;
       } else {
         any_stochastic = true;
         rp.inv_t = 1.0f / reqs[r].temperature;
@@ -724,72 +876,67 @@ struct TpGpuSampler {
     }
     if (!any_stochastic) {
       for (int r = 0; r < rows; ++r)
-        out[r] = staged_greedy[static_cast<size_t>(r)];
+        out[r] = staged_out[static_cast<size_t>(r)];
       return true;
     }
 
-    auto &q0 = *qs[0];
     const size_t n_bins = static_cast<size_t>(rows) * kBins;
-    // 1. Histogram across all C cards in parallel
+    // Phase 1: Parallel histogram + async pinned D2H across all C cards (1 parallel wait total)
     for (int c = 0; c < C; ++c) {
-      GpuSampler::launch_hist(*qs[static_cast<size_t>(c)], shard_logits[static_cast<size_t>(c)], rows, vpc, bp,
-                              hist_cnt[static_cast<size_t>(c)], hist_mass[static_cast<size_t>(c)]);
+      auto &q = *qs[static_cast<size_t>(c)];
+      GpuSampler::launch_hist_fast(q, shard_logits[static_cast<size_t>(c)], rows, vpc, bp,
+                                   part_cnt[static_cast<size_t>(c)], part_mass[static_cast<size_t>(c)],
+                                   hist_cnt[static_cast<size_t>(c)], hist_mass[static_cast<size_t>(c)]);
+      q.memcpy(h_hist_cnt[static_cast<size_t>(c)], hist_cnt[static_cast<size_t>(c)],
+               n_bins * sizeof(uint32_t));
+      q.memcpy(h_hist_mass[static_cast<size_t>(c)], hist_mass[static_cast<size_t>(c)],
+               n_bins * sizeof(float));
     }
-    // Merge peer histograms into Card 0 (tiny: 4 KiB/row/peer)
-    if (C > 1) {
-      std::vector<uint32_t> h_pc(n_bins, 0u);
-      std::vector<float> h_pm(n_bins, 0.0f);
-      std::vector<uint32_t> tmp_c(n_bins);
-      std::vector<float> tmp_m(n_bins);
-      for (int c = 1; c < C; ++c) {
-        qs[static_cast<size_t>(c)]->memcpy(tmp_c.data(), hist_cnt[static_cast<size_t>(c)], n_bins * sizeof(uint32_t)).wait_and_throw();
-        qs[static_cast<size_t>(c)]->memcpy(tmp_m.data(), hist_mass[static_cast<size_t>(c)], n_bins * sizeof(float)).wait_and_throw();
-        for (size_t i = 0; i < n_bins; ++i) {
-          h_pc[i] += tmp_c[i];
-          h_pm[i] += tmp_m[i];
-        }
-      }
-      q0.memcpy(stage_hist_cnt, h_pc.data(), n_bins * sizeof(uint32_t)).wait_and_throw();
-      q0.memcpy(stage_hist_mass, h_pm.data(), n_bins * sizeof(float)).wait_and_throw();
-      uint32_t *hc0 = hist_cnt[0];
-      float *hm0 = hist_mass[0];
-      const uint32_t *sc = stage_hist_cnt;
-      const float *sm = stage_hist_mass;
-      q0.parallel_for(sycl::range<1>(n_bins), [=](sycl::id<1> i) {
-        hc0[i] += sc[i];
-        hm0[i] += sm[i];
-      });
-    }
+    for (int c = 0; c < C; ++c)
+      qs[static_cast<size_t>(c)]->wait_and_throw();
 
-    // 2. Find cutoff bin b_cut per row on Card 0
-    uint32_t *hc0 = hist_cnt[0];
-    float *hm0 = hist_mass[0];
-    int32_t *bcut0 = row_bcut[0];
-    float *zfull0 = row_z_full;
-    q0.parallel_for(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) {
-      const int r = static_cast<int>(id[0]);
-      const auto rp = bp.p[r];
+    // Host-side histogram merge + exact Kahan Z_full + cutoff bin (~3 us for 6 rows x 512 bins)
+    GpuSampler::BatchBcut bcut{};
+    std::array<float, kMaxRows> z_full{};
+    uint32_t max_selected = 0u;
+    for (int r = 0; r < rows; ++r) {
+      const auto &rp = bp.p[r];
       if (rp.inv_t <= 0.0f) {
-        bcut0[r] = -1;
-        zfull0[r] = 0.0f;
-        return;
+        bcut.b[r] = -1;
+        z_full[static_cast<size_t>(r)] = 0.0f;
+        continue;
       }
-      const size_t off = static_cast<size_t>(r) * kBins;
+      const size_t roff = static_cast<size_t>(r) * kBins;
+      std::array<uint32_t, kBins> mcnt{};
+      std::array<float, kBins> mmass{};
+      for (int b = 0; b < kBins; ++b) {
+        uint32_t s_c = h_hist_cnt[0][roff + static_cast<size_t>(b)];
+        float s_m = h_hist_mass[0][roff + static_cast<size_t>(b)];
+        for (int c = 1; c < C; ++c) {
+          const size_t uc = static_cast<size_t>(c);
+          s_c += h_hist_cnt[uc][roff + static_cast<size_t>(b)];
+          s_m += h_hist_mass[uc][roff + static_cast<size_t>(b)];
+        }
+        mcnt[static_cast<size_t>(b)] = s_c;
+        mmass[static_cast<size_t>(b)] = s_m;
+      }
       float z = 0.0f, comp = 0.0f;
       for (int b = 0; b < kBins; ++b) {
-        const float y = hm0[off + static_cast<size_t>(b)] - comp;
+        const float y = mmass[static_cast<size_t>(b)] - comp;
         const float t = z + y;
         comp = (t - z) - y;
         z = t;
       }
-      zfull0[r] = z;
+      z_full[static_cast<size_t>(r)] = z;
+      if (!(z > 0.0f))
+        return false;
       const float target = rp.top_p < 1.0f ? (rp.top_p * z) : z;
       uint32_t cum_cnt = 0u;
       float cum_mass = 0.0f, mcomp = 0.0f;
       int cut = kBins - 1;
       for (int b = 0; b < kBins; ++b) {
-        cum_cnt += hc0[off + static_cast<size_t>(b)];
-        const float y = hm0[off + static_cast<size_t>(b)] - mcomp;
+        cum_cnt += mcnt[static_cast<size_t>(b)];
+        const float y = mmass[static_cast<size_t>(b)] - mcomp;
         const float t = cum_mass + y;
         mcomp = (t - cum_mass) - y;
         cum_mass = t;
@@ -802,183 +949,122 @@ struct TpGpuSampler {
       }
       uint32_t total_selected = 0u;
       for (int b = 0; b <= cut; ++b)
-        total_selected += hc0[off + static_cast<size_t>(b)];
-      bcut0[r] = (total_selected > 0u && total_selected <= static_cast<uint32_t>(kMaxCands)) ? cut : -1;
-    });
-
-    std::array<int32_t, kMaxRows> h_bcut{};
-    q0.memcpy(h_bcut.data(), bcut0, static_cast<size_t>(rows) * sizeof(int32_t)).wait_and_throw();
-    for (int r = 0; r < rows; ++r) {
-      if (bp.p[r].inv_t > 0.0f && h_bcut[static_cast<size_t>(r)] < 0)
-        return false; // overflowed kMaxCands -> exact CPU fallback
+        total_selected += mcnt[static_cast<size_t>(b)];
+      if (total_selected == 0u || total_selected > static_cast<uint32_t>(kMaxCands))
+        return false;
+      bcut.b[r] = cut;
+      if (total_selected > max_selected)
+        max_selected = total_selected;
     }
 
-    // 3. Collect candidates across all C cards in parallel
-    for (int c = 1; c < C; ++c) {
-      qs[static_cast<size_t>(c)]->memcpy(row_bcut[static_cast<size_t>(c)], h_bcut.data(),
-                                         static_cast<size_t>(rows) * sizeof(int32_t)).wait_and_throw();
-    }
+    // Tight per-row transfer stride bounded by max_selected (typically 32..128 instead of 2048!)
+    const int stride = std::min<int>(kMaxCands, std::max<int>(32, static_cast<int>(max_selected)));
+    const size_t cand_elems = static_cast<size_t>(rows) * static_cast<size_t>(stride);
+
+    // Phase 2: Parallel compact candidate gather + async pinned D2H across all C cards (1 parallel wait total)
     for (int c = 0; c < C; ++c) {
-      GpuSampler::launch_gather(*qs[static_cast<size_t>(c)], shard_logits[static_cast<size_t>(c)], rows, vpc, c * vpc,
-                                 bp, row_bcut[static_cast<size_t>(c)], cand_val[static_cast<size_t>(c)],
-                                 cand_id[static_cast<size_t>(c)], cand_count[static_cast<size_t>(c)]);
+      auto &q = *qs[static_cast<size_t>(c)];
+      GpuSampler::launch_gather_bcut(q, shard_logits[static_cast<size_t>(c)], rows, vpc, c * vpc, bp, bcut, stride,
+                                     cand_val[static_cast<size_t>(c)], cand_id[static_cast<size_t>(c)],
+                                     cand_count[static_cast<size_t>(c)]);
+      q.memcpy(h_cand_count[static_cast<size_t>(c)],
+               cand_count[static_cast<size_t>(c)], static_cast<size_t>(rows) * sizeof(uint32_t));
+      q.memcpy(h_cand_val[static_cast<size_t>(c)], cand_val[static_cast<size_t>(c)],
+               cand_elems * sizeof(float));
+      q.memcpy(h_cand_id[static_cast<size_t>(c)], cand_id[static_cast<size_t>(c)],
+               cand_elems * sizeof(int32_t));
     }
+    for (int c = 0; c < C; ++c)
+      qs[static_cast<size_t>(c)]->wait_and_throw();
 
-    // Gather peer candidates to Card 0 and append
-    if (C > 1) {
-      std::array<uint32_t, kMaxRows> base_cnt{};
-      q0.memcpy(base_cnt.data(), cand_count[0], static_cast<size_t>(rows) * sizeof(uint32_t)).wait_and_throw();
-      for (int c = 1; c < C; ++c) {
-        std::array<uint32_t, kMaxRows> pcnt{};
-        qs[static_cast<size_t>(c)]->memcpy(pcnt.data(), cand_count[static_cast<size_t>(c)],
-                                           static_cast<size_t>(rows) * sizeof(uint32_t)).wait_and_throw();
-        for (int r = 0; r < rows; ++r) {
-          if (bp.p[r].inv_t <= 0.0f) continue;
-          if (base_cnt[static_cast<size_t>(r)] + pcnt[static_cast<size_t>(r)] > static_cast<uint32_t>(kMaxCands))
-            return false;
-          if (pcnt[static_cast<size_t>(r)] > 0u) {
-            const uint32_t n = pcnt[static_cast<size_t>(r)];
-            std::vector<float> hv(n);
-            std::vector<int32_t> hi(n);
-            const size_t src_off = static_cast<size_t>(r) * kMaxCands;
-            const size_t dst_off = src_off + base_cnt[static_cast<size_t>(r)];
-            qs[static_cast<size_t>(c)]->memcpy(hv.data(), cand_val[static_cast<size_t>(c)] + src_off, n * sizeof(float)).wait_and_throw();
-            qs[static_cast<size_t>(c)]->memcpy(hi.data(), cand_id[static_cast<size_t>(c)] + src_off, n * sizeof(int32_t)).wait_and_throw();
-            q0.memcpy(cand_val[0] + dst_off, hv.data(), n * sizeof(float)).wait_and_throw();
-            q0.memcpy(cand_id[0] + dst_off, hi.data(), n * sizeof(int32_t)).wait_and_throw();
-            base_cnt[static_cast<size_t>(r)] += n;
-          }
+    // Host-side exact sort + top-k / top-p / min-p + Gumbel/uniform draw (~4 us for 6 rows)
+    struct Cand {
+      float val;
+      int32_t id;
+    };
+    std::array<Cand, kMaxCands> cands{};
+    for (int r = 0; r < rows; ++r) {
+      const auto &rp = bp.p[r];
+      if (rp.inv_t <= 0.0f) continue;
+      int n = 0;
+      for (int c = 0; c < C; ++c) {
+        const size_t uc = static_cast<size_t>(c);
+        const uint32_t cnt = h_cand_count[uc][static_cast<size_t>(r)];
+        if (cnt > static_cast<uint32_t>(stride) || static_cast<uint32_t>(n) + cnt > static_cast<uint32_t>(kMaxCands))
+          return false;
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(stride);
+        for (uint32_t i = 0; i < cnt; ++i) {
+          cands[static_cast<size_t>(n++)] = {h_cand_val[uc][base + i], h_cand_id[uc][base + i]};
         }
       }
-      q0.memcpy(cand_count[0], base_cnt.data(), static_cast<size_t>(rows) * sizeof(uint32_t)).wait_and_throw();
-    }
-
-    // 4. Bitonic sort + exact top-k / top-p / min-p + RNG sample on Card 0
-    const float *cv = cand_val[0];
-    const int32_t *ci = cand_id[0];
-    const uint32_t *cc = cand_count[0];
-    const float *zf = row_z_full;
-    int32_t *ot = out_tok;
-    q0.submit([&](sycl::handler &h) {
-      sycl::local_accessor<float, 1> s_val(kMaxCands, h);
-      sycl::local_accessor<int32_t, 1> s_id(kMaxCands, h);
-      h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
-        const int r = static_cast<int>(it.get_group_linear_id());
-        const int tid = static_cast<int>(it.get_local_linear_id());
-        const auto rp = bp.p[r];
-        if (rp.inv_t <= 0.0f) {
-          if (tid == 0) ot[r] = rp.greedy;
-          return;
-        }
-        const uint32_t n = cc[r];
-        if (n == 0u || n > static_cast<uint32_t>(kMaxCands)) {
-          if (tid == 0) ot[r] = -1;
-          return;
-        }
-        const size_t base = static_cast<size_t>(r) * kMaxCands;
-        const float neg_inf = -std::numeric_limits<float>::infinity();
-        for (int i = tid; i < kMaxCands; i += kWG) {
-          if (static_cast<uint32_t>(i) < n) {
-            s_val[i] = cv[base + static_cast<size_t>(i)];
-            s_id[i] = ci[base + static_cast<size_t>(i)];
-          } else {
-            s_val[i] = neg_inf;
-            s_id[i] = 0x7fffffff;
-          }
-        }
-        sycl::group_barrier(it.get_group());
-
-        // Bitonic sort descending by val (tie-break ascending by id)
-        for (int k = 2; k <= kMaxCands; k <<= 1) {
-          for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < kMaxCands; i += kWG) {
-              const int ixj = i ^ j;
-              if (ixj > i) {
-                const bool asc = ((i & k) != 0);
-                const float vi = s_val[i], vj = s_val[ixj];
-                const int32_t idi = s_id[i], idj = s_id[ixj];
-                const bool i_before_j = (vi > vj) || (vi == vj && idi < idj);
-                if (asc ? i_before_j : !i_before_j) {
-                  s_val[i] = vj; s_id[i] = idj;
-                  s_val[ixj] = vi; s_id[ixj] = idi;
-                }
-              }
-            }
-            sycl::group_barrier(it.get_group());
-          }
-        }
-
-        if (tid == 0) {
-          int keep = static_cast<int>(n);
-          if (rp.top_k > 0 && rp.top_k < keep) keep = rp.top_k;
-          const float rmax_s = rp.row_max * rp.inv_t;
-          const float z_full = zf[r];
-          if (rp.top_p < 1.0f && z_full > 0.0f) {
-            float cum = 0.0f, comp = 0.0f;
-            const float target = rp.top_p * z_full;
-            int kp = keep;
-            for (int i = 0; i < keep; ++i) {
-              const float d = sycl::fmax(0.0f, rmax_s - s_val[i] * rp.inv_t);
-              const float w = d < 88.0f ? sycl::exp(-d) : 0.0f;
-              const float y = w - comp;
-              const float t = cum + y;
-              comp = (t - cum) - y;
-              cum = t;
-              if (cum >= target) {
-                kp = i + 1;
-                break;
-              }
-            }
-            keep = kp;
-          }
-          if (keep <= 1) {
-            ot[r] = s_id[0];
-          } else if (rp.coupled) {
-            float best_sc = -std::numeric_limits<float>::infinity();
-            int32_t best_id = s_id[0];
-            for (int i = 0; i < keep; ++i) {
-              const float sc = s_val[i] * rp.inv_t + GpuSampler::gpu_gumbel(rp.rng_key, rp.rng_pos, s_id[i]);
-              if (sc > best_sc || (sc == best_sc && s_id[i] < best_id)) {
-                best_sc = sc;
-                best_id = s_id[i];
-              }
-            }
-            ot[r] = best_id;
-          } else {
-            float sum = 0.0f, comp = 0.0f;
-            for (int i = 0; i < keep; ++i) {
-              const float d = sycl::fmax(0.0f, rmax_s - s_val[i] * rp.inv_t);
-              const float w = d < 88.0f ? sycl::exp(-d) : 0.0f;
-              const float y = w - comp;
-              const float t = sum + y;
-              comp = (t - sum) - y;
-              sum = t;
-            }
-            const float u = GpuSampler::gpu_uniform(rp.rng_key, rp.rng_pos) * sum;
-            float acc = 0.0f;
-            int32_t pick = s_id[keep - 1];
-            for (int i = 0; i < keep; ++i) {
-              const float d = sycl::fmax(0.0f, rmax_s - s_val[i] * rp.inv_t);
-              acc += d < 88.0f ? sycl::exp(-d) : 0.0f;
-              if (acc >= u) {
-                pick = s_id[i];
-                break;
-              }
-            }
-            ot[r] = pick;
-          }
-        }
-      });
-    });
-
-    std::array<int32_t, kMaxRows> h_out{};
-    q0.memcpy(h_out.data(), ot, static_cast<size_t>(rows) * sizeof(int32_t)).wait_and_throw();
-    for (int r = 0; r < rows; ++r) {
-      if (h_out[static_cast<size_t>(r)] < 0)
+      if (n == 0)
         return false;
+      std::sort(cands.begin(), cands.begin() + n, [](const Cand &a, const Cand &b) {
+        return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+      });
+      int keep = n;
+      if (rp.top_k > 0 && keep > rp.top_k)
+        keep = rp.top_k;
+      const float rmax_s = rp.row_max * rp.inv_t;
+      if (rp.top_p < 1.0f && keep > 1) {
+        float cum = 0.0f, comp = 0.0f;
+        const float target = rp.top_p * z_full[static_cast<size_t>(r)];
+        int kp = keep;
+        for (int i = 0; i < keep; ++i) {
+          const float d = std::max(0.0f, rmax_s - cands[static_cast<size_t>(i)].val * rp.inv_t);
+          const float w = d < 88.0f ? std::exp(-d) : 0.0f;
+          const float y = w - comp;
+          const float t = cum + y;
+          comp = (t - cum) - y;
+          cum = t;
+          if (cum >= target) {
+            kp = i + 1;
+            break;
+          }
+        }
+        keep = kp;
+      }
+      if (keep <= 1) {
+        staged_out[static_cast<size_t>(r)] = cands[0].id;
+      } else if (rp.coupled) {
+        float best_sc = -std::numeric_limits<float>::infinity();
+        int32_t best_id = cands[0].id;
+        for (int i = 0; i < keep; ++i) {
+          const float sc =
+              cands[static_cast<size_t>(i)].val * rp.inv_t + GpuSampler::gpu_gumbel(rp.rng_key, rp.rng_pos, cands[static_cast<size_t>(i)].id);
+          if (sc > best_sc || (sc == best_sc && cands[static_cast<size_t>(i)].id < best_id)) {
+            best_sc = sc;
+            best_id = cands[static_cast<size_t>(i)].id;
+          }
+        }
+        staged_out[static_cast<size_t>(r)] = best_id;
+      } else {
+        float sum = 0.0f, comp = 0.0f;
+        for (int i = 0; i < keep; ++i) {
+          const float d = std::max(0.0f, rmax_s - cands[static_cast<size_t>(i)].val * rp.inv_t);
+          const float w = d < 88.0f ? std::exp(-d) : 0.0f;
+          const float y = w - comp;
+          const float t = sum + y;
+          comp = (t - sum) - y;
+          sum = t;
+        }
+        const float u = GpuSampler::gpu_uniform(rp.rng_key, rp.rng_pos) * sum;
+        float acc = 0.0f;
+        int32_t pick = cands[static_cast<size_t>(keep - 1)].id;
+        for (int i = 0; i < keep; ++i) {
+          const float d = std::max(0.0f, rmax_s - cands[static_cast<size_t>(i)].val * rp.inv_t);
+          const float w = d < 88.0f ? std::exp(-d) : 0.0f;
+          acc += w;
+          if (acc >= u) {
+            pick = cands[static_cast<size_t>(i)].id;
+            break;
+          }
+        }
+        staged_out[static_cast<size_t>(r)] = pick;
+      }
     }
     for (int r = 0; r < rows; ++r)
-      out[r] = h_out[static_cast<size_t>(r)];
+      out[r] = staged_out[static_cast<size_t>(r)];
     return true;
   }
 };

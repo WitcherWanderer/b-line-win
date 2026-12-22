@@ -5,6 +5,8 @@
 
 #include "tp_model.hpp"
 #include "gpu_sample.hpp"
+#include "multislot_draft.hpp"
+#include "tree_ref.hpp"
 #include "iq_grids.hpp"
 #include "prefill.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
@@ -12,7 +14,9 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
+#include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/linear_attention/nemo_gdp_xmx.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -70,7 +74,7 @@ constexpr int kDenseHidden = 12288;
 constexpr int kExperts = 512;
 constexpr int kRoutes = 10;
 constexpr float kEps = 1e-6f;
-constexpr int kMoeArN = kDim + kLatent; // 3840 (multiple of 64)
+constexpr int kMoeArN = 4096; // 4*1024 >= kDim+kLatent(3840) -> hits reduce_i8<1024> on prefill!
 
 constexpr int kGdpHeadsTotal = 24;
 constexpr int kGdpKey = 128;
@@ -277,9 +281,13 @@ uint32_t tp_crc32(const uint8_t *data, size_t len, uint32_t crc = 0u) {
 }
 
 struct TpSlotMap {
-  int slot[8];
-  int pos[8];
+  int slot[arch::nemochonk::kMaxMultiVerifyRows];
+  int pos[arch::nemochonk::kMaxMultiVerifyRows];
   int count;
+  int seg_slot[arch::nemochonk::kMaxSlots];
+  int seg_row0[arch::nemochonk::kMaxSlots];
+  int seg_rows[arch::nemochonk::kMaxSlots];
+  int n_segs;
 };
 
 // OCP FP8 E4M3fn device helpers (strictly FP32 + integer ops, zero FP64)
@@ -439,8 +447,8 @@ void k_capture_stream_mean(sycl::queue &q, const float *streams, bf16 *dst, int 
     const size_t id = idx[0];
     const int r = static_cast<int>(id / static_cast<size_t>(cols));
     const int k = static_cast<int>(id % static_cast<size_t>(cols));
-    const size_t si = static_cast<size_t>(r) * kDim + static_cast<size_t>(src_col0 + k);
-    const float m = (streams[3 * si] + streams[3 * si + 1] + streams[3 * si + 2]) * (1.f / 3.f);
+    const size_t sb = static_cast<size_t>(r) * 3 * kDim + static_cast<size_t>(src_col0 + k);
+    const float m = (streams[sb] + streams[sb + kDim] + streams[sb + 2 * kDim]) * (1.f / 3.f);
     dst[static_cast<size_t>(r) * static_cast<size_t>(dst_stride) + static_cast<size_t>(dst_col0 + k)] = bf16(m);
   });
 }
@@ -479,10 +487,12 @@ inline float dev_sigmoid(float x) { return 1.f / (1.f + sycl::exp(-x)); }
 sycl::event k_unpack_emb(sycl::queue &q, const bf16 *emb, float *streams, int rows) {
   return q.parallel_for(sycl::range<1>(size_t(rows) * kDim), [=](sycl::id<1> idx) {
     const size_t i = idx[0];
+    const size_t r = i / kDim, c = i % kDim;
+    const size_t sb = r * 3 * kDim + c;
     const float v = float(emb[i]);
-    streams[3 * i] = v;
-    streams[3 * i + 1] = v;
-    streams[3 * i + 2] = v;
+    streams[sb] = v;
+    streams[sb + kDim] = v;
+    streams[sb + 2 * kDim] = v;
   });
 }
 
@@ -496,11 +506,12 @@ sycl::event k_read_streams_rms_bf16(sycl::queue &q, const float *streams, const 
     const int off = row * kDim;
     float vals[kDim / 256];
     float ss = 0.f;
+    const size_t sbase = static_cast<size_t>(row) * 3 * kDim;
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = i + t * 256;
-      const size_t p = static_cast<size_t>(off + j) * 3;
-      const float v = streams[p] * w0 + streams[p + 1] * w1 + streams[p + 2] * w2;
+      const size_t sb = sbase + static_cast<size_t>(j);
+      const float v = streams[sb] * w0 + streams[sb + kDim] * w1 + streams[sb + 2 * kDim] * w2;
       vals[t] = v;
       ss += v * v;
     }
@@ -529,11 +540,12 @@ sycl::event k_read_streams_dual(sycl::queue &q, const float *streams, const floa
     const int off = row * kDim;
     float mv[kDim / 256], av[kDim / 256];
     float ssm = 0.f, ssa = 0.f;
+    const size_t sbase = static_cast<size_t>(row) * 3 * kDim;
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = i + t * 256;
-      const size_t p = static_cast<size_t>(off + j) * 3;
-      const float s0 = streams[p], s1 = streams[p + 1], s2 = streams[p + 2];
+      const size_t sb = sbase + static_cast<size_t>(j);
+      const float s0 = streams[sb], s1 = streams[sb + kDim], s2 = streams[sb + 2 * kDim];
       const float vm = s0 * m0 + s1 * m1 + s2 * m2;
       const float va = s0 * a0 + s1 * a1 + s2 * a2;
       mv[t] = vm;
@@ -562,11 +574,13 @@ sycl::event k_write_streams_bf16(sycl::queue &q, float *streams, const float *mi
                                  int rows) {
   return q.parallel_for(sycl::range<1>(size_t(rows) * kDim), [=](sycl::id<1> idx) {
     const size_t i = idx[0];
-    const float a = streams[3 * i], b = streams[3 * i + 1], c = streams[3 * i + 2];
+    const size_t r = i / kDim, c = i % kDim;
+    const size_t sb = r * 3 * kDim + c;
+    const float a = streams[sb], b = streams[sb + kDim], s2 = streams[sb + 2 * kDim];
     const float yv = float(y[i]);
-    streams[3 * i] = mix[0] * a + mix[1] * b + mix[2] * c + wr[0] * yv;
-    streams[3 * i + 1] = mix[3] * a + mix[4] * b + mix[5] * c + wr[1] * yv;
-    streams[3 * i + 2] = mix[6] * a + mix[7] * b + mix[8] * c + wr[2] * yv;
+    streams[sb] = mix[0] * a + mix[1] * b + mix[2] * s2 + wr[0] * yv;
+    streams[sb + kDim] = mix[3] * a + mix[4] * b + mix[5] * s2 + wr[1] * yv;
+    streams[sb + 2 * kDim] = mix[6] * a + mix[7] * b + mix[8] * s2 + wr[2] * yv;
   });
 }
 
@@ -585,18 +599,20 @@ sycl::event k_write_streams_bf16_and_read_bf16(sycl::queue &q, float *streams, c
     const float r0 = next_read[0], r1 = next_read[1], r2 = next_read[2];
     float vals[kDim / 256];
     float ss = 0.f;
+    const size_t sbase = static_cast<size_t>(row) * 3 * kDim;
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = tid + t * 256;
       const size_t i = static_cast<size_t>(off + j);
-      const float a = streams[3 * i], b = streams[3 * i + 1], c = streams[3 * i + 2];
+      const size_t sb = sbase + static_cast<size_t>(j);
+      const float a = streams[sb], b = streams[sb + kDim], c = streams[sb + 2 * kDim];
       const float yv = float(y[i]);
       const float u0 = m0 * a + m1 * b + m2 * c + w0 * yv;
       const float u1 = m3 * a + m4 * b + m5 * c + w1 * yv;
       const float u2 = m6 * a + m7 * b + m8 * c + w2 * yv;
-      streams[3 * i] = u0;
-      streams[3 * i + 1] = u1;
-      streams[3 * i + 2] = u2;
+      streams[sb] = u0;
+      streams[sb + kDim] = u1;
+      streams[sb + 2 * kDim] = u2;
       const float nv = u0 * r0 + u1 * r1 + u2 * r2;
       vals[t] = nv;
       ss += nv * nv;
@@ -631,18 +647,20 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
     const float r2 = NextDual ? next_moe_r[2] : 0.f;
     float av[kDim / 256], mv[kDim / 256];
     float ssa = 0.f, ssm = 0.f;
+    const size_t sbase = static_cast<size_t>(row) * 3 * kDim;
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = tid + t * 256;
       const size_t i = static_cast<size_t>(off + j);
-      const float s0 = streams[3 * i], s1 = streams[3 * i + 1], s2 = streams[3 * i + 2];
+      const size_t sb = sbase + static_cast<size_t>(j);
+      const float s0 = streams[sb], s1 = streams[sb + kDim], s2 = streams[sb + 2 * kDim];
       const float yv = AddRouted ? (float(y[static_cast<size_t>(row) * kMoeArN + j]) + routed[i]) : float(y[i]);
       const float u0 = m0 * s0 + m1 * s1 + m2 * s2 + w0 * yv;
       const float u1 = m3 * s0 + m4 * s1 + m5 * s2 + w1 * yv;
       const float u2 = m6 * s0 + m7 * s1 + m8 * s2 + w2 * yv;
-      streams[3 * i] = u0;
-      streams[3 * i + 1] = u1;
-      streams[3 * i + 2] = u2;
+      streams[sb] = u0;
+      streams[sb + kDim] = u1;
+      streams[sb + 2 * kDim] = u2;
       const float va = u0 * a0 + u1 * a1 + u2 * a2;
       av[t] = va;
       ssa += va * va;
@@ -668,7 +686,8 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
       next_x_bf16[off + j] = bf16(ya);
       if constexpr (NextDual) {
         const float ym = mv[t] * inv_m * next_moe_norm[j];
-        next_skip_f32[off + j] = ym;
+        if (next_skip_f32)
+          next_skip_f32[off + j] = ym;
         next_skip_bf16[off + j] = bf16(ym);
       }
     }
@@ -680,11 +699,12 @@ sycl::event k_add_moe_and_write_streams(sycl::queue &q, float *streams, const fl
   return q.parallel_for(sycl::range<1>(size_t(rows) * kDim), [=](sycl::id<1> idx) {
     const size_t i = idx[0];
     const size_t r = i / kDim, c = i % kDim;
-    const float a = streams[3 * i], b = streams[3 * i + 1], s2 = streams[3 * i + 2];
+    const size_t sb = r * 3 * kDim + c;
+    const float a = streams[sb], b = streams[sb + kDim], s2 = streams[sb + 2 * kDim];
     const float yv = float(moe_sum[r * kMoeArN + c]) + routed[i];
-    streams[3 * i] = mix[0] * a + mix[1] * b + mix[2] * s2 + wr[0] * yv;
-    streams[3 * i + 1] = mix[3] * a + mix[4] * b + mix[5] * s2 + wr[1] * yv;
-    streams[3 * i + 2] = mix[6] * a + mix[7] * b + mix[8] * s2 + wr[2] * yv;
+    streams[sb] = mix[0] * a + mix[1] * b + mix[2] * s2 + wr[0] * yv;
+    streams[sb + kDim] = mix[3] * a + mix[4] * b + mix[5] * s2 + wr[1] * yv;
+    streams[sb + 2 * kDim] = mix[6] * a + mix[7] * b + mix[8] * s2 + wr[2] * yv;
   });
 }
 
@@ -713,8 +733,24 @@ sycl::event k_rms_moe_reduced_bf16(sycl::queue &q, const bf16 *moe_sum, const fl
   });
 }
 
-// Fused squared_relu + bf16 cast (eliminates separate cast before ffn_down / ffn_down_shexp!)
+// Vectorized ESIMD fused clamped squared_relu + bf16 cast (32 floats/item, Wg=64 -> full DRAM BW!)
 sycl::event k_squared_relu_to_bf16(sycl::queue &q, const float *h, bf16 *out, size_t count) {
+  if (count >= 32 && (count % 32) == 0) {
+    constexpr size_t kWg = 64;
+    const size_t nblk = count / 32;
+    const size_t global = ((nblk + kWg - 1) / kWg) * kWg;
+    return q.parallel_for(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      const size_t b = it.get_global_id(0);
+      if (b >= nblk)
+        return;
+      const esimd::simd<float, 32> v = esimd::block_load<float, 32>(h + b * 32);
+      const esimd::simd<float, 32> pos = esimd::max<float>(v, esimd::simd<float, 32>(0.f)) * (1.f / 16.f);
+      const esimd::simd<float, 32> em2 = esimd::exp(-2.f * pos);
+      const esimd::simd<float, 32> u = 16.f * ((1.f - em2) / (1.f + em2));
+      const esimd::simd<bf16, 32> ho = u * u;
+      esimd::block_store<bf16, 32>(out + b * 32, ho);
+    });
+  }
   return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> j) {
     const float u = 16.f * sycl::tanh(sycl::fmax(0.f, h[j]) * (1.f / 16.f));
     out[j] = bf16(u * u);
@@ -725,7 +761,7 @@ sycl::event k_pack_moe_part(sycl::queue &q, const float *y_shexp, const float *r
   return q.parallel_for(sycl::range<1>(size_t(rows) * kMoeArN), [=](sycl::id<1> idx) {
     const size_t i = idx[0];
     const size_t r = i / kMoeArN, c = i % kMoeArN;
-    moe_part[i] = (c < kDim) ? y_shexp[r * kDim + c] : reduced[r * kLatent + (c - kDim)];
+    moe_part[i] = (c < kDim) ? y_shexp[r * kDim + c] : (c < kDim + kLatent ? reduced[r * kLatent + (c - kDim)] : 0.f);
   });
 }
 
@@ -749,47 +785,82 @@ sycl::event k_router_f32(sycl::queue &q, const float *x, const float *w, float *
                         });
 }
 
+// High-occupancy 16-lane sub-group top-10 router (16 rows/WG, zero SLM, zero workgroup barriers, bit-exact tie-break!)
 sycl::event k_route_top10(sycl::queue &q, const float *all_logits, const float *bias, int *all_ids, float *all_weights,
                           int rows) {
-  return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float> scores(kExperts, h);
-    h.parallel_for(sycl::nd_range<1>(size_t(rows) * 256, 256), [=](sycl::nd_item<1> it) {
-      const int row = static_cast<int>(it.get_group_linear_id());
-      const int j = static_cast<int>(it.get_local_linear_id());
-      const float *logits = all_logits + static_cast<size_t>(row) * kExperts;
-      int *ids = all_ids + static_cast<size_t>(row) * kRoutes;
-      float *weights = all_weights + static_cast<size_t>(row) * kRoutes;
-      const float pa = 1.f / (1.f + sycl::exp(-logits[j]));
-      const float pb = 1.f / (1.f + sycl::exp(-logits[j + 256]));
-      scores[j] = pa + bias[j];
-      scores[j + 256] = pb + bias[j + 256];
-      auto group = it.get_group();
-      for (int r = 0; r < kRoutes; ++r) {
-        sycl::group_barrier(group);
-        const float val = sycl::fmax(scores[j], scores[j + 256]);
-        const float mx = sycl::reduce_over_group(group, val, sycl::maximum<float>());
-        const int best = sycl::reduce_over_group(
-            group, scores[j] == mx ? j : (scores[j + 256] == mx ? j + 256 : kExperts), sycl::minimum<int>());
-        if (best == kExperts && j == 0) {
-          ids[r] = -1;
-          weights[r] = std::numeric_limits<float>::quiet_NaN();
+  constexpr int kSg = 16;
+  constexpr int kPer = kExperts / kSg; // 32 experts per lane
+  constexpr int kWgRows = 16;          // 256 threads/WG
+  static_assert(kExperts == kSg * kPer, "kExperts must be divisible by 16");
+  const size_t nwg = (static_cast<size_t>(rows) + kWgRows - 1) / kWgRows;
+  return q.parallel_for(
+      sycl::nd_range<1>(nwg * (kWgRows * kSg), kWgRows * kSg),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+        const auto sg = it.get_sub_group();
+        const int row = static_cast<int>(it.get_group_linear_id()) * kWgRows +
+                        static_cast<int>(sg.get_group_linear_id());
+        if (row >= rows)
+          return;
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const float *logits = all_logits + static_cast<size_t>(row) * kExperts;
+        int *ids = all_ids + static_cast<size_t>(row) * kRoutes;
+        float *weights = all_weights + static_cast<size_t>(row) * kRoutes;
+
+        float probs[kPer];
+        float sc[kPer];
+#pragma unroll
+        for (int x = 0; x < kPer; ++x) {
+          const int e = x * kSg + lane;
+          const float p = 1.f / (1.f + sycl::exp(-logits[e]));
+          probs[x] = p;
+          sc[x] = p + bias[e];
         }
-        if (best < kExperts && j == best % 256) {
-          ids[r] = best;
-          weights[r] = best < 256 ? pa : pb;
-          scores[best] = -std::numeric_limits<float>::infinity();
-        }
-      }
-      sycl::group_barrier(group);
-      if (j == 0) {
+
+        int my_id = -1;
+        float my_w = 0.f;
         float sum = 0.f;
-        for (int r = 0; r < kRoutes; ++r)
-          sum += weights[r];
-        for (int r = 0; r < kRoutes; ++r)
-          weights[r] = weights[r] / sycl::fmax(sum, 6.103515625e-5f) * 3.16f;
-      }
-    });
-  });
+        for (int r = 0; r < kRoutes; ++r) {
+          float lm = -std::numeric_limits<float>::infinity();
+          int lx = -1;
+#pragma unroll
+          for (int x = 0; x < kPer; ++x) {
+            if (sc[x] > lm) {
+              lm = sc[x];
+              lx = x;
+            }
+          }
+          const float gmx = sycl::reduce_over_group(sg, lm, sycl::maximum<float>());
+          const int cand = (lx >= 0 && lm == gmx) ? (lx * kSg + lane) : kExperts;
+          const int best = sycl::reduce_over_group(sg, cand, sycl::minimum<int>());
+          if (best == kExperts) {
+            const float nanv = std::numeric_limits<float>::quiet_NaN();
+            if (lane == r) {
+              my_id = -1;
+              my_w = nanv;
+            }
+            sum += nanv;
+          } else {
+            const int owner = best & (kSg - 1);
+            const int bx = best >> 4;
+            float my_p = 0.f;
+            if (lane == owner) {
+              my_p = probs[bx];
+              sc[bx] = -std::numeric_limits<float>::infinity();
+            }
+            const float wp = sycl::select_from_group(sg, my_p, static_cast<uint32_t>(owner));
+            if (lane == r) {
+              my_id = best;
+              my_w = wp;
+            }
+            sum += wp;
+          }
+        }
+        if (lane < kRoutes) {
+          const float denom = sycl::fmax(sum, 6.103515625e-5f);
+          ids[lane] = my_id;
+          weights[lane] = my_w / denom * 3.16f;
+        }
+      });
 }
 
 sycl::event k_pick_rows(sycl::queue &q, const float *logits, int rows, int vpc, int *scratch, Winner *winners) {
@@ -833,13 +904,15 @@ sycl::event k_pick_rows(sycl::queue &q, const float *logits, int rows, int vpc, 
 template <int LH>
 void run_gdp_kernels(sycl::queue &q, int rows, const float *qkvg, const float *ab_in, int ab_stride, float *cout,
                      float *history, float *state, float *decay, float *beta, const float *conv, const float *a,
-                     const float *dt, const float *norm, float *gram, float *result, bf16 *result_bf16) {
+                     const float *dt, const float *norm, float *gram, const kernels::nemo_gdp::GdpXmxScratch *gdp_xmx,
+                     float *result, bf16 *result_bf16) {
   constexpr int q_w = LH * kGdpKey;
   constexpr int v_w = LH * kGdpVal;
   constexpr int v_off = (1 + kGdpUpdates) * q_w;
   constexpr int ch = v_off + kGdpUpdates * v_w;
   constexpr int stride_qkvg = ch + v_w;
   constexpr int nwg = ch / kGdpKey;
+  static_assert(kGdpKey == 128 && ch % kGdpKey == 0 && stride_qkvg % kGdpKey == 0);
 
   if (rows == 1) {
     // 1. FUSED decode conv + history shift + Q/K norm + beta/decay activation (1 kernel instead of 2!)
@@ -944,31 +1017,80 @@ void run_gdp_kernels(sycl::queue &q, int rows, const float *qkvg, const float *a
     return;
   }
 
-  // Multi-row path (prefill / warm): row-major conv + carry + chunked WY + norm_to_bf16
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * ch, kGdpKey), [=](sycl::nd_item<1> it) {
-    const int wg = static_cast<int>(it.get_group(0));
-    const int r = wg / nwg, g = wg % nwg;
-    const int i = g * kGdpKey + static_cast<int>(it.get_local_id(0));
-    const float *w = conv + 4 * i;
-    auto sample = [&](int s) {
-      return s >= 0 ? qkvg[size_t(s) * stride_qkvg + i] : history[(s + 3) * ch + i];
-    };
-    const float z = sample(r - 3) * w[0] + sample(r - 2) * w[1] + sample(r - 1) * w[2] + sample(r) * w[3];
-    float y = z * dev_sigmoid(z);
-    if (i < v_off) {
-      const float ss = sycl::reduce_over_group(it.get_group(), y * y, sycl::plus<float>());
-      y *= sycl::rsqrt(ss + kEps);
+  // Multi-row path (prefill / warm): Zero-barrier ESIMD 128-wide sliding-window conv (512B block_load/store,
+  // pure register L2-norm with 0 WG barriers & 0 SLM!) + tiny beta/decay kernel + history carry + L2-hot WY XMX.
+  constexpr int kConvTile = 16;
+  const int r_tiles = (rows + kConvTile - 1) / kConvTile;
+  const size_t total_conv = static_cast<size_t>(r_tiles) * nwg;
+  constexpr size_t kConvWg = 32;
+  const size_t conv_global = ((total_conv + kConvWg - 1) / kConvWg) * kConvWg;
+  q.parallel_for(sycl::nd_range<1>(conv_global, kConvWg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total_conv)
+      return;
+    const int rt = static_cast<int>(idx / nwg);
+    const int g = static_cast<int>(idx % nwg);
+    const int i0 = g * kGdpKey;
+    const int r0 = rt * kConvTile;
+    const int r1 = (rows < r0 + kConvTile) ? rows : (r0 + kConvTile);
+    const bool do_norm = (g < (1 + kGdpUpdates) * LH);
+
+    esimd::simd<float, kGdpKey> w0, w1, w2, w3;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      esimd::simd<float, 128> c = esimd::block_load<float, 128>(conv + static_cast<size_t>(i0 + p * 32) * 4);
+      w0.template select<32, 1>(p * 32) = c.template select<32, 4>(0);
+      w1.template select<32, 1>(p * 32) = c.template select<32, 4>(1);
+      w2.template select<32, 1>(p * 32) = c.template select<32, 4>(2);
+      w3.template select<32, 1>(p * 32) = c.template select<32, 4>(3);
     }
-    cout[size_t(r) * ch + i] = y;
-    if (i < LH * kGdpUpdates)
-      beta[r * LH * kGdpUpdates + i] = dev_sigmoid(ab_in[size_t(r) * ab_stride + LH + i]);
-    if (i < LH) {
-      const float u = ab_in[size_t(r) * ab_stride + i] + dt[i];
-      const float sp = sycl::fmax(u, 0.f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
-      decay[r * LH + i] = sycl::exp(a[i] * sp);
+
+    esimd::simd<float, kGdpKey> x0 =
+        (r0 >= 3) ? esimd::block_load<float, kGdpKey>(qkvg + static_cast<size_t>(r0 - 3) * stride_qkvg + i0)
+                  : esimd::block_load<float, kGdpKey>(history + static_cast<size_t>(r0) * ch + i0);
+    esimd::simd<float, kGdpKey> x1 =
+        (r0 >= 2) ? esimd::block_load<float, kGdpKey>(qkvg + static_cast<size_t>(r0 - 2) * stride_qkvg + i0)
+                  : esimd::block_load<float, kGdpKey>(history + static_cast<size_t>(r0 + 1) * ch + i0);
+    esimd::simd<float, kGdpKey> x2 =
+        (r0 >= 1) ? esimd::block_load<float, kGdpKey>(qkvg + static_cast<size_t>(r0 - 1) * stride_qkvg + i0)
+                  : esimd::block_load<float, kGdpKey>(history + static_cast<size_t>(r0 + 2) * ch + i0);
+
+    for (int r = r0; r < r1; ++r) {
+      const esimd::simd<float, kGdpKey> x3 =
+          esimd::block_load<float, kGdpKey>(qkvg + static_cast<size_t>(r) * stride_qkvg + i0);
+      const esimd::simd<float, kGdpKey> z = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+      x0 = x1;
+      x1 = x2;
+      x2 = x3;
+      const esimd::simd<float, kGdpKey> zc = esimd::max(z, esimd::simd<float, kGdpKey>(-80.f));
+      esimd::simd<float, kGdpKey> y = z / (esimd::simd<float, kGdpKey>(1.f) + esimd::exp(-zc));
+      if (do_norm) {
+        const float ss = esimd::reduce<float>(y * y, std::plus<>{});
+        const float inv = esimd::rsqrt(esimd::simd<float, 1>(ss + kEps))[0];
+        y *= inv;
+      }
+      esimd::block_store<float, kGdpKey>(cout + static_cast<size_t>(r) * ch + i0, y);
     }
   });
 
+  // Tiny beta/decay activation kernel (rows * LH * 3 elements, < 0.05 ms across 32L!)
+  const size_t total_ab = static_cast<size_t>(rows) * LH * kGdpUpdates;
+  const size_t ab_global = ((total_ab + 63) / 64) * 64;
+  q.parallel_for(sycl::nd_range<1>(ab_global, 64), [=](sycl::nd_item<1> it) {
+    const size_t idx = it.get_global_linear_id();
+    if (idx >= total_ab)
+      return;
+    const int r = static_cast<int>(idx / (LH * kGdpUpdates));
+    const int i = static_cast<int>(idx % (LH * kGdpUpdates));
+    beta[idx] = dev_sigmoid(ab_in[static_cast<size_t>(r) * ab_stride + LH + i]);
+    if (i < LH) {
+      const float u = ab_in[static_cast<size_t>(r) * ab_stride + i] + dt[i];
+      const float sp = sycl::fmax(u, 0.f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+      decay[static_cast<size_t>(r) * LH + i] = sycl::exp(a[i] * sp);
+    }
+  });
+
+  // Separate history carry (race-free against tile 0 reading old history when rows < 3 or concurrent r_tiles!)
   q.parallel_for(sycl::range<1>(ch), [=](sycl::id<1> id) {
     const int i = static_cast<int>(id[0]);
     float carried[3];
@@ -980,6 +1102,16 @@ void run_gdp_kernels(sycl::queue &q, int rows, const float *qkvg, const float *a
       history[j * ch + i] = carried[j];
   });
 
+  if (rows > 4 && gdp_xmx && gdp_xmx->wk) {
+    constexpr int kGdpSub = 512; // Keeps S.gdp_xmx <= 20 MB -> 100% L2-resident between PreK & ScanK!
+    for (int r0 = 0; r0 < rows; r0 += kGdpSub) {
+      const int sub = std::min(kGdpSub, rows - r0);
+      kernels::nemo_gdp::gdp_chunk16_xmx(q, LH, sub, qkvg + size_t(r0) * stride_qkvg, cout + size_t(r0) * ch,
+                                         decay + size_t(r0) * LH, beta + size_t(r0) * LH * kGdpUpdates, norm, state,
+                                         *gdp_xmx, result_bf16 + size_t(r0) * v_w);
+    }
+    return;
+  }
   if (rows <= 4 || !gram) {
     constexpr int lanes = 16, span = kGdpKey / lanes;
     q.parallel_for(sycl::nd_range<1>(size_t(v_w) * lanes, 128),
@@ -1268,7 +1400,7 @@ template <int LH>
 void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w, const float *a,
                        const float *dt, const float *norm, float *history, float *state, float *hist_tape,
                        float *state_tape, float *cout, float *decay, float *beta, float *result, bf16 *result_bf16,
-                       int rows) {
+                       int rows, const int32_t *tree_parent = nullptr) {
   constexpr int q_w = LH * kGdpKey;
   constexpr int v_w = LH * kGdpVal;
   constexpr int ch = (1 + kGdpUpdates) * q_w + kGdpUpdates * v_w;
@@ -1284,6 +1416,15 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
     float h0 = history[i], h1 = history[ch + i], h2 = history[2 * ch + i];
     const float *cw = conv_w + size_t(i) * 4;
     for (int r = 0; r < rows; ++r) {
+      if (tree_parent && r > 0) {
+        const int pr = tree_parent[r];
+        if (pr != r - 1) {
+          const float *ph = hist_tape + size_t(pr) * hist_sz;
+          h0 = ph[i];
+          h1 = ph[ch + i];
+          h2 = ph[2 * ch + i];
+        }
+      }
       const float cur = qkvg[size_t(r) * stride_qkvg + i];
       const float s = h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + cur * cw[3];
       cout[size_t(r) * ch + i] = s * dev_sigmoid(s);
@@ -1338,6 +1479,15 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
                    for (int k = 0; k < span; ++k)
                      acc[k] = sp[k * lanes];
                    for (int r = 0; r < rows; ++r) {
+                     if (tree_parent && r > 0) {
+                       const int pr = tree_parent[r];
+                       if (pr != r - 1) {
+                         const float *ps = state_tape + size_t(pr) * state_sz + size_t(col) * kGdpKey + lane;
+#pragma unroll
+                         for (int k = 0; k < span; ++k)
+                           acc[k] = ps[k * lanes];
+                       }
+                     }
                      const float dec = decay[size_t(r) * LH + h];
 #pragma unroll
                      for (int k = 0; k < span; ++k)
@@ -1380,6 +1530,218 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
     const float v = result[i];
     const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
     result_bf16[i] = bf16(v * sycl::rsqrt(ss / float(kGdpVal) + 1e-5f) * norm[i % v_w]);
+  });
+}
+
+// Batched multi-slot GDP verify with per-row device rollback tape (v1.4.3 #72).
+// Distinct slots run in parallel across work-groups; each segment steps sequentially across its rows
+// [seg_row0[seg], seg_row0[seg] + seg_rows[seg]) and snapshots post-row history/state into tape[r].
+template <int LH>
+void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w,
+                             const float *a, const float *dt, const float *norm, float *history_base,
+                             float *state_base, float *hist_tape, float *state_tape, float *cout, float *decay,
+                             float *beta, float *result, bf16 *result_bf16, TpSlotMap smap) {
+  constexpr int q_w = LH * kGdpKey;
+  constexpr int v_w = LH * kGdpVal;
+  constexpr int ch = (1 + kGdpUpdates) * q_w + kGdpUpdates * v_w;
+  constexpr int stride_qkvg = ch + v_w;
+  constexpr int ab_stride = ((4 * LH + 15) / 16) * 16;
+  constexpr int v_off = (1 + kGdpUpdates) * q_w;
+  const int rows = smap.count;
+  const int n_segs = smap.n_segs;
+  const size_t hist_sz = 3 * size_t(ch);
+  const size_t state_sz = size_t(v_w) * kGdpKey;
+
+  // Conv + save each post-row history into hist_tape[r]
+  q.parallel_for(sycl::range<1>(size_t(n_segs) * ch), [=](sycl::id<1> id) {
+    const int idx = static_cast<int>(id[0]);
+    const int seg = idx / ch, i = idx % ch;
+    const int sl = smap.seg_slot[seg];
+    const int r0 = smap.seg_row0[seg];
+    const int sr = smap.seg_rows[seg];
+    if (sr <= 0) return;
+    float *h = history_base + size_t(sl) * hist_sz;
+    float h0 = h[i], h1 = h[ch + i], h2 = h[2 * ch + i];
+    const float *cw = conv_w + size_t(i) * 4;
+    for (int j = 0; j < sr; ++j) {
+      const int r = r0 + j;
+      const float cur = qkvg[size_t(r) * stride_qkvg + i];
+      const float s = h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + cur * cw[3];
+      cout[size_t(r) * ch + i] = s * dev_sigmoid(s);
+      h0 = h1;
+      h1 = h2;
+      h2 = cur;
+      float *ht = hist_tape + size_t(r) * hist_sz;
+      ht[i] = h0;
+      ht[ch + i] = h1;
+      ht[2 * ch + i] = h2;
+    }
+    h[i] = h0;
+    h[ch + i] = h1;
+    h[2 * ch + i] = h2;
+  });
+
+  // L2 norm on Q and K (row-independent)
+  q.parallel_for(sycl::nd_range<1>(size_t(rows) * (1 + kGdpUpdates) * LH * kGdpKey, kGdpKey),
+                 [=](sycl::nd_item<1> it) {
+                   const int g = static_cast<int>(it.get_group_linear_id());
+                   const int r = g / ((1 + kGdpUpdates) * LH);
+                   const int rem = g % ((1 + kGdpUpdates) * LH);
+                   const int seg = rem / LH, hh = rem % LH;
+                   const int lane = static_cast<int>(it.get_local_linear_id());
+                   float *p = cout + size_t(r) * ch + size_t(seg) * q_w + size_t(hh) * kGdpKey;
+                   const float x = p[lane];
+                   const float ss = sycl::reduce_over_group(it.get_group(), x * x, sycl::plus<float>());
+                   p[lane] = x * sycl::rsqrt(ss + kEps);
+                 });
+
+  // Decay & beta (row-independent)
+  q.parallel_for(sycl::range<1>(size_t(rows) * LH), [=](sycl::id<1> id) {
+    const int idx = static_cast<int>(id[0]);
+    const int r = idx / LH, hh = idx % LH;
+    const float u = ab_in[size_t(r) * ab_stride + hh] + dt[hh];
+    const float sp = sycl::fmax(u, 0.f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+    decay[size_t(r) * LH + hh] = sycl::exp(a[hh] * sp);
+    for (int upd = 0; upd < kGdpUpdates; ++upd)
+      beta[(size_t(r) * kGdpUpdates + upd) * LH + hh] = dev_sigmoid(ab_in[size_t(r) * ab_stride + LH + upd * LH + hh]);
+  });
+
+  // Recurrence per distinct slot + per-row state_tape[r] snapshot
+  constexpr int lanes = 16, span = kGdpKey / lanes;
+  q.parallel_for(sycl::nd_range<1>(size_t(n_segs) * v_w * lanes, 128),
+                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(lanes)]] {
+                   const auto sg = it.get_sub_group();
+                   const int flat = static_cast<int>(it.get_group_linear_id()) * (128 / lanes) +
+                                    static_cast<int>(sg.get_group_linear_id());
+                   const int seg = flat / v_w;
+                   const int col = flat % v_w;
+                   const int h = col / kGdpVal;
+                   const int lane = static_cast<int>(sg.get_local_linear_id());
+                   const int sl = smap.seg_slot[seg];
+                   const int r0 = smap.seg_row0[seg];
+                   const int sr = smap.seg_rows[seg];
+                   if (sr <= 0) return;
+                   float *sp = state_base + size_t(sl) * state_sz + size_t(col) * kGdpKey + lane;
+                   float acc[span];
+#pragma unroll
+                   for (int k = 0; k < span; ++k)
+                     acc[k] = sp[k * lanes];
+                   for (int j = 0; j < sr; ++j) {
+                     const int r = r0 + j;
+                     const float dec = decay[size_t(r) * LH + h];
+#pragma unroll
+                     for (int k = 0; k < span; ++k)
+                       acc[k] *= dec;
+                     const float *row_c = cout + size_t(r) * ch;
+                     for (int u = 0; u < kGdpUpdates; ++u) {
+                       const float *kp = row_c + q_w + u * q_w + h * kGdpKey + lane;
+                       float dot = 0.f;
+#pragma unroll
+                       for (int k = 0; k < span; ++k)
+                         dot += acc[k] * kp[k * lanes];
+                       dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                       const float delta =
+                           (row_c[v_off + u * v_w + col] - dot) * beta[(size_t(r) * kGdpUpdates + u) * LH + h];
+#pragma unroll
+                       for (int k = 0; k < span; ++k)
+                         acc[k] += delta * kp[k * lanes];
+                     }
+                     const float *qp = row_c + h * kGdpKey + lane;
+                     float out = 0.f;
+#pragma unroll
+                     for (int k = 0; k < span; ++k)
+                       out += acc[k] * qp[k * lanes];
+                     out = sycl::reduce_over_group(sg, out, sycl::plus<float>());
+                     if (lane == 0) {
+                       const float gv = qkvg[size_t(r) * stride_qkvg + ch + col];
+                       result[size_t(r) * v_w + col] = (out * 0.08838834764831845f) * (gv * dev_sigmoid(gv));
+                     }
+                     float *st = state_tape + size_t(r) * state_sz + size_t(col) * kGdpKey + lane;
+#pragma unroll
+                     for (int k = 0; k < span; ++k)
+                       st[k * lanes] = acc[k];
+                   }
+#pragma unroll
+                   for (int k = 0; k < span; ++k)
+                     sp[k * lanes] = acc[k];
+                 });
+
+  q.parallel_for(sycl::nd_range<1>(size_t(rows) * v_w, kGdpVal), [=](sycl::nd_item<1> it) {
+    const size_t i = it.get_global_linear_id();
+    const float v = result[i];
+    const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+    result_bf16[i] = bf16(v * sycl::rsqrt(ss / float(kGdpVal) + 1e-5f) * norm[i % v_w]);
+  });
+}
+
+struct TpSegPos8 {
+  int32_t p[arch::nemochonk::kMaxSlots];
+};
+
+// By-value device upload of per-segment starting positions S.pos_d[0..n-1].
+// Eliminates async stack-pointer memcpy use-after-return hazards when verify() returns before queue drain.
+struct TpTreeMeta16 {
+  int32_t parent[kMaxTreeVerifyRows];
+  uint32_t mask[kMaxTreeVerifyRows];
+};
+
+void k_set_tree_meta(sycl::queue &q, int32_t *parent_d, uint32_t *mask_d, TpTreeMeta16 meta, int rows) {
+  q.single_task([=]() {
+    for (int r = 0; r < rows; ++r) {
+      parent_d[r] = meta.parent[r];
+      mask_d[r] = meta.mask[r];
+    }
+  });
+}
+
+inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos8 vals, int n) {
+  if (n <= 0) return;
+  q.parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
+    pos_d[i[0]] = vals.p[i[0]];
+  });
+}
+
+struct TpRollbackMap {
+  int slot[arch::nemochonk::kMaxSlots];
+  int tape_row[arch::nemochonk::kMaxSlots];
+  int count;
+};
+
+// Fused 1-kernel vectorized rollback across ALL GDP layers and ALL rejecting slots (replaces up to 512 q.memcpy calls).
+// Precondition: hsz % 4 == 0, ssz % 4 == 0, all buffers >= 16-byte aligned (allocated with 256/4096B alignment).
+inline void k_gdp_rollback_all_layers(sycl::queue &q, float *const *hist_ptrs, float *const *state_ptrs,
+                                      float *const *hist_tape_ptrs, float *const *state_tape_ptrs, int n_layers,
+                                      size_t hsz, size_t ssz, TpRollbackMap rmap) {
+  if (rmap.count <= 0 || n_layers <= 0)
+    return;
+  ensure((hsz % 4) == 0 && (ssz % 4) == 0, "k_gdp_rollback_all_layers requires float4-aligned strides");
+  const size_t h4 = hsz / 4;
+  const size_t s4 = ssz / 4;
+  const size_t tot4 = h4 + s4;
+  ensure(tot4 > 0, "k_gdp_rollback_all_layers requires non-zero stride");
+  const size_t per_slot = size_t(n_layers) * tot4;
+  const size_t total = size_t(rmap.count) * per_slot;
+  constexpr size_t kWg = 256;
+  const size_t grid = ((total + kWg - 1) / kWg) * kWg;
+  q.parallel_for(sycl::nd_range<1>(grid, kWg), [=](sycl::nd_item<1> it) {
+    const size_t g = it.get_global_linear_id();
+    if (g >= total) return;
+    const int k = static_cast<int>(g / per_slot);
+    const size_t rem = g % per_slot;
+    const int l = static_cast<int>(rem / tot4);
+    const size_t off4 = rem % tot4;
+    const int sl = rmap.slot[k];
+    const int tr = rmap.tape_row[k];
+    if (off4 < h4) {
+      auto *dst = reinterpret_cast<sycl::float4 *>(hist_ptrs[l] + size_t(sl) * hsz);
+      const auto *src = reinterpret_cast<const sycl::float4 *>(hist_tape_ptrs[l] + size_t(tr) * hsz);
+      dst[off4] = src[off4];
+    } else {
+      const size_t so4 = off4 - h4;
+      auto *dst = reinterpret_cast<sycl::float4 *>(state_ptrs[l] + size_t(sl) * ssz);
+      const auto *src = reinterpret_cast<const sycl::float4 *>(state_tape_ptrs[l] + size_t(tr) * ssz);
+      dst[so4] = src[so4];
+    }
   });
 }
 
@@ -1499,22 +1861,29 @@ void k_layer_norm_fp8_d(sycl::queue &q, const float *x, const float *scale, cons
 }
 
 void k_index_scores_fp8_d(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
-                          uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride) {
+                          uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride,
+                          const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
   constexpr int rpg = kDsaWG / kDsaSG;
-  const int max_tok = pos_d ? bucket_max : (pos_imm + rows);
+  const int max_tok = pos_d ? bucket_max : (pos_imm + row_off + rows);
   const size_t groups = static_cast<size_t>((max_tok + rpg - 1) / rpg);
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * groups * kDsaWG, kDsaWG),
                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kDsaSG)]] {
                    const auto sg = it.get_sub_group();
                    const int r = static_cast<int>(it.get_group_linear_id() / groups);
+                   const int tr = r + row_off;
                    const int pos = pos_d ? *pos_d : pos_imm;
-                   const int count = pos + r + 1;
+                   const int count = pos + tr + 1;
                    const int token = static_cast<int>(it.get_group_linear_id() % groups) * rpg +
                                      static_cast<int>(sg.get_group_linear_id());
                    if (token >= count)
                      return;
                    const int lane = static_cast<int>(sg.get_local_linear_id());
-                   // Each key is decoded once for all heads: the decode costs more than the multiply-adds.
+                   if (tree_mask_d && token >= pos && (((tree_mask_d[tr] >> (token - pos)) & 1u) == 0u)) {
+                     if (lane == 0)
+                       ranks[size_t(r) * stride + token] = 0u;
+                     return;
+                   }
+                   // Each key is decoded once for all heads: the decode costs more than the multiply-adds (PR #83).
                    float dots[kIdxHeads] = {};
                    for (int j = lane; j < kIdxDim; j += kDsaSG) {
                      const float key = fp8_e4m3_to_f32_dev(keys[size_t(token) * kIdxDim + j]);
@@ -1605,21 +1974,28 @@ void k_half_kv_append_d(sycl::queue &q, TpHalfKV out, const float *key, const fl
 }
 
 void k_index_scores_d(sycl::queue &q, const float *query, const sycl::half *keys, const float *weights,
-                      uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride) {
+                      uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride,
+                      const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
   constexpr int rpg = kDsaWG / kDsaSG;
-  const int max_tok = pos_d ? bucket_max : (pos_imm + rows);
+  const int max_tok = pos_d ? bucket_max : (pos_imm + row_off + rows);
   const size_t groups = static_cast<size_t>((max_tok + rpg - 1) / rpg);
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * groups * kDsaWG, kDsaWG),
                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kDsaSG)]] {
                    const auto sg = it.get_sub_group();
                    const int r = static_cast<int>(it.get_group_linear_id() / groups);
+                   const int tr = r + row_off;
                    const int pos = pos_d ? *pos_d : pos_imm;
-                   const int count = pos + r + 1;
+                   const int count = pos + tr + 1;
                    const int token = static_cast<int>(it.get_group_linear_id() % groups) * rpg +
                                      static_cast<int>(sg.get_group_linear_id());
                    if (token >= count)
                      return;
                    const int lane = static_cast<int>(sg.get_local_linear_id());
+                   if (tree_mask_d && token >= pos && (((tree_mask_d[tr] >> (token - pos)) & 1u) == 0u)) {
+                     if (lane == 0)
+                       ranks[size_t(r) * stride + token] = 0u;
+                     return;
+                   }
                    float score = 0.f;
                    for (int ih = 0; ih < kIdxHeads; ++ih) {
                      float dot = 0.f;
@@ -1636,18 +2012,20 @@ void k_index_scores_d(sycl::queue &q, const float *query, const sycl::half *keys
 }
 
 void k_select_tokens_d(sycl::queue &q, const uint32_t *ranks, int32_t *selected, const int32_t *pos_d, int pos_imm,
-                       int rows, int stride) {
+                       int rows, int stride, const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
   namespace tk = xenithium::kernels::topk;
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t> hist(512, h);
     sycl::local_accessor<int32_t> scratch(8, h);
     h.parallel_for(sycl::nd_range<1>(size_t(rows) * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
       const int r = static_cast<int>(it.get_group_linear_id());
+      const int tr = r + row_off;
       const int pos = pos_d ? *pos_d : pos_imm;
-      const int count = pos + r + 1;
+      const int count = pos + tr + 1;
       auto *dst = selected + size_t(r) * (kDsaTop + 1);
       tk::topk_wg<true>(
-          it, {&hist[0], &scratch[0]}, count, [](int) { return true; },
+          it, {&hist[0], &scratch[0]}, count,
+          [=](int i) { return !tree_mask_d || i < pos || (((tree_mask_d[tr] >> (i - pos)) & 1u) != 0u); },
           [=](int i) { return ranks[size_t(r) * stride + i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
     });
   });
@@ -1655,7 +2033,8 @@ void k_select_tokens_d(sycl::queue &q, const uint32_t *ranks, int32_t *selected,
 
 template <int LH, int Heads, class Cache>
 void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, const int32_t *selected,
-                           const int32_t *pos_d, int pos_imm, int segments, int rows, float *partials, bf16 *result_bf16) {
+                           const int32_t *pos_d, int pos_imm, int segments, int rows, float *partials, bf16 *result_bf16,
+                           const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
   static_assert(LH % Heads == 0);
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float> scores(Heads * kDsaSeg, h);
@@ -1666,15 +2045,26 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                      const int head = (g / segments) * Heads;
                      const int start = (g % segments) * kDsaSeg;
                      const int row = head / LH;
+                     const int tr = row + row_off;
                      const int pos = pos_d ? *pos_d : pos_imm;
-                     const int count = selected ? kDsaTop : (pos + row + 1);
+                     const int count = selected ? kDsaTop : (pos + tr + 1);
                      const int n = sycl::max(0, sycl::min(count - start, kDsaSeg));
                      const int i = static_cast<int>(it.get_local_linear_id());
                      const auto group = it.get_group();
                      const auto sg = it.get_sub_group();
                      const int lane = static_cast<int>(sg.get_local_linear_id());
+                     const uint32_t tmask = (!selected && tree_mask_d) ? tree_mask_d[tr] : 0xffffffffu;
                      for (int r = static_cast<int>(sg.get_group_linear_id()); r < n; r += kDsaWG / kDsaSG) {
                        const int p = selected ? selected[size_t(row) * (kDsaTop + 1) + start + r] : (start + r);
+                       if (!selected && tree_mask_d && p >= pos && (((tmask >> (p - pos)) & 1u) == 0u)) {
+                         if (lane == 0) {
+#pragma unroll
+                           for (int hh = 0; hh < Heads; ++hh)
+                             scores[hh * kDsaSeg + r] = -std::numeric_limits<float>::infinity();
+                           positions[r] = p;
+                         }
+                         continue;
+                       }
                        float dot[Heads]{};
                        for (int j = lane; j < kDsaDim; j += kDsaSG) {
                          const float key = cache.key(p, j);
@@ -1697,7 +2087,7 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                      for (int hh = 0; hh < Heads; ++hh) {
                        const float s = i < n ? scores[hh * kDsaSeg + i] : -std::numeric_limits<float>::infinity();
                        maximum[hh] = sycl::reduce_over_group(group, s, sycl::maximum<float>());
-                       const float a = i < n ? sycl::exp(s - maximum[hh]) : 0.f;
+                       const float a = (i < n && s > -1e30f) ? sycl::exp(s - maximum[hh]) : 0.f;
                        denom[hh] = sycl::reduce_over_group(group, a, sycl::plus<float>());
                        if (i < n)
                          scores[hh * kDsaSeg + i] = a;
@@ -1746,9 +2136,68 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
   });
 }
 
+// In-place DSA KV + indexer compaction for accepted tree paths (0 = src[0] < src[1] < ... < src[n-1] < 16).
+// Each work-item processes one element across i = 0..n-1 sequentially; since i <= src[i] strictly, in-place copy is race-free.
+void k_compact_int4_kv(sycl::queue &q, TpInt4KV kv, uint8_t *idx_fp8, size_t base_off, int p0,
+                       const TreeCompactMap &cm) {
+  static_assert(kIdxDim == 128, "k_compact_int4_kv assumes kIdxDim == 128");
+  q.parallel_for(sycl::range<1>(128), [=](sycl::id<1> id) {
+    const int j = static_cast<int>(id[0]);
+    for (int i = 0; i < cm.n; ++i) {
+      if (cm.src[i] == i) continue;
+      const size_t src_p = base_off + static_cast<size_t>(p0 + cm.src[i]);
+      const size_t dst_p = base_off + static_cast<size_t>(p0 + i);
+      kv.keys[dst_p * 128 + j] = kv.keys[src_p * 128 + j];
+      kv.values[dst_p * 128 + j] = kv.values[src_p * 128 + j];
+      idx_fp8[dst_p * kIdxDim + j] = idx_fp8[src_p * kIdxDim + j];
+      if (j < 4) {
+        kv.ks[dst_p * 4 + j] = kv.ks[src_p * 4 + j];
+        kv.vs[dst_p * 4 + j] = kv.vs[src_p * 4 + j];
+      }
+    }
+  });
+}
+
+void k_compact_packed_kv(sycl::queue &q, TpPackedKV kv, sycl::half *idx_f16, size_t base_off, int p0,
+                         const TreeCompactMap &cm) {
+  q.parallel_for(sycl::range<1>(kDsaDim), [=](sycl::id<1> id) {
+    const int j = static_cast<int>(id[0]);
+    for (int i = 0; i < cm.n; ++i) {
+      if (cm.src[i] == i) continue;
+      const size_t src_p = base_off + static_cast<size_t>(p0 + cm.src[i]);
+      const size_t dst_p = base_off + static_cast<size_t>(p0 + i);
+      kv.keys[dst_p * kDsaDim + j] = kv.keys[src_p * kDsaDim + j];
+      if (j < 128) {
+        kv.values[dst_p * 128 + j] = kv.values[src_p * 128 + j];
+        idx_f16[dst_p * kIdxDim + j] = idx_f16[src_p * kIdxDim + j];
+      }
+      if (j < 8)
+        kv.vs[dst_p * 8 + j] = kv.vs[src_p * 8 + j];
+      if (j == 0)
+        kv.ks[dst_p] = kv.ks[src_p];
+    }
+  });
+}
+
+void k_compact_half_kv(sycl::queue &q, TpHalfKV kv, sycl::half *idx_f16, size_t base_off, int p0,
+                       const TreeCompactMap &cm) {
+  q.parallel_for(sycl::range<1>(kDsaDim), [=](sycl::id<1> id) {
+    const int j = static_cast<int>(id[0]);
+    for (int i = 0; i < cm.n; ++i) {
+      if (cm.src[i] == i) continue;
+      const size_t src_p = base_off + static_cast<size_t>(p0 + cm.src[i]);
+      const size_t dst_p = base_off + static_cast<size_t>(p0 + i);
+      kv.keys[dst_p * kDsaDim + j] = kv.keys[src_p * kDsaDim + j];
+      kv.values[dst_p * kDsaDim + j] = kv.values[src_p * kDsaDim + j];
+      if (j < kIdxDim)
+        idx_f16[dst_p * kIdxDim + j] = idx_f16[src_p * kIdxDim + j];
+    }
+  });
+}
+
 // ---------- EP-sharded Routed Expert kernels (Fused Epilogue + Proven E2M1 + Parallel Binning) ----------
 // Proven 128-lane E2M1 -> FP32 -> BF16 widener (exact match to idx_xmx.cpp:36!)
-SYCL_ESIMD_FUNCTION inline esimd::simd<float, 128> e2m1_f32_128(esimd::simd<uint32_t, 128> nib) {
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline esimd::simd<float, 128> e2m1_f32_128(esimd::simd<uint32_t, 128> nib) {
   const esimd::simd<uint32_t, 128> m = nib & 7u;
   esimd::simd<uint32_t, 128> bits = ((esimd::simd<uint32_t, 128>(126u) + (m >> 1)) << 23) | ((m & 1u) << 22);
   bits.merge(esimd::simd<uint32_t, 128>(0u), m == 0u);
@@ -1757,8 +2206,8 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 128> e2m1_f32_128(esimd::simd<uint
   return bits.template bit_cast_view<float>().read();
 }
 
-// E2M1 -> bf16 bit pattern built directly in 16-bit lanes (exact: every E2M1 value is a bf16), half the lane work of
-// the fp32 route: |x| = m in 0..7 -> 0x3F00 + (m << 6) for m >= 2, 0 for m == 0, 0.5 (0x3F00) for m == 1.
+// E2M1 -> bf16 bit pattern built directly in 16-bit lanes (PR #79, exact across all 16 codes):
+// |x| = m in 0..7 -> 0x3F00 + (m << 6) for m >= 2, 0 for m == 0, 0.5 (0x3F00) for m == 1.
 SYCL_ESIMD_FUNCTION inline esimd::simd<bf16, 256> widen_e2m1_call(esimd::simd<uint8_t, 128> bytes) {
   esimd::simd<uint16_t, 256> n;
   n.template select<128, 2>(0) = esimd::simd<uint16_t, 128>(bytes & uint8_t(15));
@@ -1934,7 +2383,8 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
         while (live < Bin && slots[live] >= 0)
           ++live;
         auto run = [&]<int R>() SYCL_ESIMD_FUNCTION {
-          constexpr int R2 = R - 8;
+          constexpr int R1 = R < 8 ? R : 8;
+          constexpr int R2 = R > 8 ? (R - 8) : 0;
           esimd::simd<float, R * kW4Width> acc(0.f);
           for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
             if constexpr (!Mxfp4) {
@@ -1942,14 +2392,14 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                   kernels::w4::load_block(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes);
               const esimd::simd<float, kW4Width> sc =
                   esimd::block_load<sycl::half, kW4Width>(w.scales_f16 + e * kW4Scales + g * n + tile * kW4Width);
-              esimd::simd<float, 8 * kW4Width> s0(0.f);
+              esimd::simd<float, R1 * kW4Width> s0(0.f);
               esimd::simd<float, (R2 > 0 ? R2 : 1) * kW4Width> s1(0.f);
               for (int j = 0; j < kernels::w4::kCalls; ++j) {
                 const auto b = kernels::w4::call_codes(raw, j);
                 const int kk = g * kW4Group + j * kernels::w4::kKPerCall;
-                esimd::simd<bf16, 8 * kernels::w4::kKPerCall> a0;
+                esimd::simd<bf16, R1 * kernels::w4::kKPerCall> a0;
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
+                for (int r = 0; r < R1; ++r) {
                   const int route = slots[r] < 0 ? slots[0] : slots[r];
                   if constexpr (Up)
                     a0.template select<16, 1>(r * 16) =
@@ -1957,7 +2407,7 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                   else
                     a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(hidden_in + route * k + kk);
                 }
-                s0 = kernels::w4::xmx::dpas<8, 8, float, float, bf16, bf16>(s0, b, a0);
+                s0 = kernels::w4::xmx::dpas<8, R1, float, float, bf16, bf16>(s0, b, a0);
                 if constexpr (R2 > 0) {
                   esimd::simd<bf16, R2 * 16> a1;
 #pragma unroll
@@ -1973,7 +2423,7 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                 }
               }
 #pragma unroll
-              for (int row = 0; row < 8; ++row)
+              for (int row = 0; row < R1; ++row)
                 acc.template select<kW4Width, 1>(row * kW4Width) += s0.template select<kW4Width, 1>(row * kW4Width) * sc;
               if constexpr (R2 > 0) {
 #pragma unroll
@@ -1986,15 +2436,15 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                   kernels::w4::load_block(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes);
 #pragma unroll
               for (int sb = 0; sb < 4; ++sb) {
-                esimd::simd<float, 8 * kW4Width> s0(0.f);
+                esimd::simd<float, R1 * kW4Width> s0(0.f);
                 esimd::simd<float, (R2 > 0 ? R2 : 1) * kW4Width> s1(0.f);
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                   const auto b = widen_e2m1_call(raw_blk.template select<128, 1>((sb * 2 + j) * 128).read());
                   const int kk = g * kW4Group + sb * 32 + j * 16;
-                  esimd::simd<bf16, 8 * 16> a0;
+                  esimd::simd<bf16, R1 * 16> a0;
 #pragma unroll
-                  for (int r = 0; r < 8; ++r) {
+                  for (int r = 0; r < R1; ++r) {
                     const int route = slots[r] < 0 ? slots[0] : slots[r];
                     if constexpr (Up)
                       a0.template select<16, 1>(r * 16) =
@@ -2002,7 +2452,7 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                     else
                       a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(hidden_in + route * k + kk);
                   }
-                  s0 = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s0, b, a0);
+                  s0 = esimd::xmx::dpas<8, R1, float, float, bf16, bf16>(s0, b, a0);
                   if constexpr (R2 > 0) {
                     esimd::simd<bf16, R2 * 16> a1;
 #pragma unroll
@@ -2021,7 +2471,7 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
                     w.scales_u8 + e * kXf4Scales + (g * 4 + sb) * n + tile * kW4Width));
                 const auto sc = decode_e8m0_16(s32.template bit_cast_view<uint8_t>().read());
 #pragma unroll
-                for (int row = 0; row < 8; ++row)
+                for (int row = 0; row < R1; ++row)
                   acc.template select<kW4Width, 1>(row * kW4Width) +=
                       s0.template select<kW4Width, 1>(row * kW4Width) * sc;
                 if constexpr (R2 > 0) {
@@ -2067,7 +2517,13 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
             }
           }
         };
-        if (live <= 8)
+        if (live == 1)
+          run.template operator()<1>();
+        else if (live == 2)
+          run.template operator()<2>();
+        else if (live <= 4)
+          run.template operator()<4>();
+        else if (live <= 8)
           run.template operator()<8>();
         else if (live <= 10)
           run.template operator()<10>();
@@ -2075,6 +2531,458 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
           run.template operator()<12>();
         else
           run.template operator()<16>();
+      });
+}
+
+// ---------- Lane A (v1.4.3): 128-GRF High-Occupancy Bin=64 N=16 XMX s8 x s8 MXFP4 MoE Prefill ----------
+// Exact E2M1 x 2 in int8 ([-12, +12], zero weight rounding error, zero variable shifts).
+// Paired with decode_e8m0_16(...) * 0.5f so (2 * E2M1) * (0.5 * E8M0) = E2M1 * E8M0 exactly.
+SYCL_ESIMD_FUNCTION inline esimd::simd<int8_t, 32> e2m1_x2_32(esimd::simd<uint8_t, 32> nib) {
+  const esimd::simd<int16_t, 32> m = nib & uint8_t(7);
+  const esimd::simd<int16_t, 32> d = m - int16_t(4);
+  esimd::simd<int16_t, 32> mag = m + esimd::max<int16_t>(d, int16_t(0));
+  mag.merge(int16_t(12), m == int16_t(7));
+  mag.merge(-mag, (nib & uint8_t(8)) != uint8_t(0));
+  return mag;
+}
+
+// Lean streaming unpack: 256B MXFP4 sub-block (32k x 16n) -> Battlemage XMX s8x8 VNNI [8 d][16 n][4 k].
+SYCL_ESIMD_FUNCTION inline esimd::simd<int8_t, 512> unpack_mxfp4_sb_vnni(esimd::simd<uint8_t, 256> raw) {
+  esimd::simd<int8_t, 512> Bb;
+#pragma unroll
+  for (int d = 0; d < 8; ++d) {
+    const esimd::simd<uint8_t, 32> r32 = raw.template select<32, 1>(d * 32);
+    esimd::simd<int8_t, 32> lo = e2m1_x2_32(r32 & uint8_t(15));
+    esimd::simd<int8_t, 32> hi = e2m1_x2_32(r32 >> uint8_t(4));
+    Bb.template select<16, 4>(d * 64 + 0) = lo.template select<16, 1>(0);
+    Bb.template select<16, 4>(d * 64 + 1) = hi.template select<16, 1>(0);
+    Bb.template select<16, 4>(d * 64 + 2) = lo.template select<16, 1>(16);
+    Bb.template select<16, 4>(d * 64 + 3) = hi.template select<16, 1>(16);
+  }
+  return Bb;
+}
+
+// High-occupancy Wg=64 symmetric per-32-group latent quantizer.
+void k_quant_latent_g32(sycl::queue &q, const float *latent, int8_t *q8_out, float *sc_out, int rows) {
+  ensure(q.is_in_order(), "k_quant_latent_g32 requires an in-order SYCL queue");
+  constexpr int nsb = kLatent / 32; // 24
+  constexpr int Wg = 64;
+  const size_t total = static_cast<size_t>(rows) * nsb;
+  const size_t global = ((total + Wg - 1) / Wg) * Wg;
+  q.parallel_for(sycl::nd_range<1>(global, Wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    const size_t idx = it.get_global_id(0);
+    if (idx >= total)
+      return;
+    const esimd::simd<float, 32> x = esimd::block_load<float, 32>(latent + idx * 32);
+    const float amax = esimd::hmax<float>(esimd::abs(x));
+    float sv = 0.f;
+    esimd::simd<int8_t, 32> cd(0);
+    if (amax > 0.f && amax < 1e30f) {
+      const float inv = esimd::div_ieee(127.f, amax);
+      sv = amax * (1.f / 127.f);
+      esimd::simd<float, 32> t = esimd::rnde<float, 32>(x * inv);
+      t = esimd::max(esimd::min(t, 127.f), -127.f);
+      cd = t;
+    }
+    esimd::block_store<int8_t, 32>(q8_out + idx * 32, cd);
+    sc_out[idx] = sv;
+  });
+}
+
+// Fast 256-thread binned CSR sorter (Bin=64):
+// bin_meta[0] = total_bins; bin_meta[1] = total_local_routes;
+// bin_meta[4 + bin*4 + {0,1,2,3}] = {local_e, p0, live, 0} (16B aligned).
+void k_ep_bin_a8(sycl::queue &q, const int *ids, int *bin_meta, int *sorted_routes, int rows, int e0, int ne) {
+  ensure(q.is_in_order(), "k_ep_bin_a8 requires an in-order SYCL queue");
+  ensure(ne >= 1 && ne <= 512, "k_ep_bin_a8: ne out of range [1, 512]");
+  constexpr int Bin = 64;
+  const int routes = rows * kRoutes;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<int> counts(512, h);
+    sycl::local_accessor<int> route_base(512, h);
+    sycl::local_accessor<int> bin_base(512, h);
+    h.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+      const int lid = static_cast<int>(it.get_local_linear_id());
+      const auto grp = it.get_group();
+      for (int e = lid; e < ne; e += 256)
+        counts[e] = 0;
+      sycl::group_barrier(grp);
+      for (int r = lid; r < routes; r += 256) {
+        const int e = ids[r];
+        if (e >= e0 && e < e0 + ne) {
+          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                           sycl::access::address_space::local_space>
+              ref(counts[e - e0]);
+          ref.fetch_add(1);
+        }
+      }
+      sycl::group_barrier(grp);
+      if (lid == 0) {
+        int r_acc = 0;
+        int b_acc = 0;
+        for (int e = 0; e < ne; ++e) {
+          const int c = counts[e];
+          route_base[e] = r_acc;
+          bin_base[e] = b_acc;
+          r_acc += c;
+          b_acc += (c + Bin - 1) / Bin;
+        }
+        bin_meta[0] = b_acc;
+        bin_meta[1] = r_acc;
+      }
+      sycl::group_barrier(grp);
+      for (int e = lid; e < ne; e += 256) {
+        const int c = counts[e];
+        const int nb = (c + Bin - 1) / Bin;
+        const int rb = route_base[e];
+        const int bb = bin_base[e];
+        for (int b = 0; b < nb; ++b) {
+          const int off = b * Bin;
+          const int live = (c - off) < Bin ? (c - off) : Bin;
+          const int idx = 4 + (bb + b) * 4;
+          bin_meta[idx + 0] = e;
+          bin_meta[idx + 1] = rb + off;
+          bin_meta[idx + 2] = live;
+          bin_meta[idx + 3] = 0;
+        }
+        counts[e] = 0;
+      }
+      sycl::group_barrier(grp);
+      for (int r = lid; r < routes; r += 256) {
+        const int e = ids[r];
+        if (e >= e0 && e < e0 + ne) {
+          const int le = e - e0;
+          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                           sycl::access::address_space::local_space>
+              ref(counts[le]);
+          const int pos = ref.fetch_add(1);
+          sorted_routes[route_base[le] + pos] = r;
+        }
+      }
+    });
+  });
+}
+
+// High-occupancy 1-thread-per-route-pos (Wg=64) transposed latent gather:
+// Reads 6 x 128B contiguous chunks ONCE per pos -> writes sorted_q8[sba, pos, 32] + sorted_sc[sba, pos].
+void k_gather_latent_a8(sycl::queue &q, const int *bin_meta, const int *sorted_routes, const int8_t *lat_q8,
+                        const float *lat_sc, int8_t *sorted_q8, float *sorted_sc, int rows) {
+  ensure(q.is_in_order(), "k_gather_latent_a8 requires an in-order SYCL queue");
+  constexpr int nsb = kLatent / 32; // 24
+  constexpr int Wg = 64;
+  const int routes_stride = rows * kRoutes;
+  const size_t global = (static_cast<size_t>(routes_stride + Wg - 1) / Wg) * Wg;
+  q.parallel_for(sycl::nd_range<1>(global, Wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    const int pos = static_cast<int>(it.get_global_id(0));
+    if (pos >= bin_meta[1])
+      return;
+    const int tok = sorted_routes[pos] / kRoutes;
+    const int8_t *src_q = lat_q8 + static_cast<size_t>(tok) * kLatent;
+    const float *src_s = lat_sc + static_cast<size_t>(tok) * nsb;
+    const esimd::simd<float, 16> sc0 = esimd::block_load<float, 16>(src_s);
+    const esimd::simd<float, 8> sc1 = esimd::block_load<float, 8>(src_s + 16);
+#pragma unroll
+    for (int g = 0; g < 6; ++g) {
+      esimd::simd<int8_t, 128> blk = esimd::block_load<int8_t, 128>(src_q + g * 128);
+#pragma unroll
+      for (int sb = 0; sb < 4; ++sb) {
+        const int sba = g * 4 + sb;
+        const size_t dst_idx = static_cast<size_t>(sba) * routes_stride + static_cast<size_t>(pos);
+        esimd::block_store<int8_t, 32>(sorted_q8 + dst_idx * 32, blk.template select<32, 1>(sb * 32).read());
+        sorted_sc[dst_idx] = (sba < 16) ? sc0[sba] : sc1[sba - 16];
+      }
+    }
+  });
+}
+
+// 128-GRF High-Occupancy Bin=64, N=16 MXFP4 Up (Wg=8 = 4 adjacent tile pairs; 2KB SLM only for epilogue max exchange).
+void k_ep_mxfp4_prefill_a8_up(sycl::queue &q, ExpertW w, const int *bin_meta, int rows, int ne,
+                              const int8_t *lat_sorted_q8, const float *lat_sorted_sc, int8_t *hid_q8_out,
+                              float *hid_sc_out) {
+  ensure(q.is_in_order(), "k_ep_mxfp4_prefill_a8_up requires an in-order SYCL queue");
+  constexpr int n = kExpHidden;
+  constexpr int k = kLatent;
+  constexpr int tiles = n / kW4Width; // 256
+  constexpr int groups = k / kW4Group; // 6
+  constexpr int Bin = 64;
+  constexpr int Wg = 8; // 4 tile pairs (N=128) per WG -> peak Xe2 occupancy
+  static_assert(tiles % Wg == 0 && (tiles / 2) == kExpHidden / 32, "Up tiles/Wg invariant");
+  const int routes_stride = rows * kRoutes;
+  const int limit = std::min(routes_stride, routes_stride / Bin + ne);
+  q.parallel_for(
+      sycl::nd_range<1>(size_t(limit) * tiles, Wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        esimd::slm_init<Wg * Bin * sizeof(float)>(); // 8 * 64 * 4 = 2048 B
+        const int gid = static_cast<int>(it.get_group(0));
+        const int bin = gid / (tiles / Wg);
+        if (bin >= bin_meta[0])
+          return; // uniform across all Wg threads
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int tile = (gid % (tiles / Wg)) * Wg + lid;
+        const int pair = lid >> 1;
+        const int half = lid & 1;
+        const int tp = tile >> 1;
+
+        const esimd::simd<int, 4> desc = esimd::block_load<int, 4>(bin_meta + 4 + bin * 4);
+        const int e = desc[0];
+        const int p0 = desc[1];
+        const int live = desc[2];
+
+        const uint8_t *ecodes = w.codes + size_t(e) * kW4Codes;
+        const uint8_t *escales = w.scales_u8 + size_t(e) * kXf4Scales;
+
+        esimd::simd<float, 128> acc0(0.f), acc1(0.f), acc2(0.f), acc3(0.f);
+        esimd::simd<float, 128> acc4(0.f), acc5(0.f), acc6(0.f), acc7(0.f);
+
+        for (int g = 0; g < groups; ++g) {
+          const uint8_t *cbase = ecodes + size_t(g * tiles + tile) * kernels::kW4BlockBytes;
+#pragma unroll
+          for (int sb = 0; sb < 4; ++sb) {
+            const int sba = g * 4 + sb;
+            const auto raw = esimd::block_load<uint8_t, 256>(cbase + sb * 256);
+            const auto Bb = unpack_mxfp4_sb_vnni(raw);
+            auto s32 = esimd::block_load<uint32_t, 4>(
+                reinterpret_cast<const uint32_t *>(escales + size_t(sba) * n + tile * 16));
+            const auto wsc = decode_e8m0_16(s32.template bit_cast_view<uint8_t>().read()) * 0.5f;
+            const int8_t *q8_base = lat_sorted_q8 + (size_t(sba) * routes_stride + size_t(p0)) * 32;
+            const float *sc_base = lat_sorted_sc + size_t(sba) * routes_stride + size_t(p0);
+
+            auto do_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
+              esimd::simd<int8_t, 256> A8;
+              float asc[8];
+              if (BaseR + 8 <= live) {
+                A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
+                const esimd::simd<float, 8> av = esimd::block_load<float, 8>(sc_base + BaseR);
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                  asc[r] = av[r];
+              } else {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                  const int rr = (BaseR + r) < live ? (BaseR + r) : 0;
+                  A8.template select<32, 1>(r * 32) = esimd::block_load<int8_t, 32>(q8_base + size_t(rr) * 32);
+                  asc[r] = sc_base[rr];
+                }
+              }
+              esimd::simd<int32_t, 128> c(0);
+              c = esimd::xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(c, Bb, A8);
+#pragma unroll
+              for (int r = 0; r < 8; ++r)
+                acc.template select<16, 1>(r * 16) +=
+                    esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * asc[r]);
+            };
+
+            do_ch.template operator()<0>(acc0);
+            if (live > 8)
+              do_ch.template operator()<8>(acc1);
+            if (live > 16)
+              do_ch.template operator()<16>(acc2);
+            if (live > 24)
+              do_ch.template operator()<24>(acc3);
+            if (live > 32)
+              do_ch.template operator()<32>(acc4);
+            if (live > 40)
+              do_ch.template operator()<40>(acc5);
+            if (live > 48)
+              do_ch.template operator()<48>(acc6);
+            if (live > 56)
+              do_ch.template operator()<56>(acc7);
+          }
+        }
+
+        esimd::simd<float, Bin> hmax_v(0.f);
+        auto relu2_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int rr = BaseR + r;
+            if (rr < live) {
+              const esimd::simd<float, 16> v = acc.template select<16, 1>(r * 16);
+              const esimd::simd<float, 16> pos = esimd::max<float>(v, esimd::simd<float, 16>(0.f)) * (1.f / 16.f);
+              const esimd::simd<float, 16> em2 = esimd::exp(-2.f * pos);
+              const esimd::simd<float, 16> u = 16.f * ((1.f - em2) / (1.f + em2));
+              const esimd::simd<float, 16> h = u * u;
+              acc.template select<16, 1>(r * 16) = h;
+              hmax_v[rr] = esimd::hmax<float>(h);
+            }
+          }
+        };
+        relu2_ch.template operator()<0>(acc0);
+        if (live > 8)
+          relu2_ch.template operator()<8>(acc1);
+        if (live > 16)
+          relu2_ch.template operator()<16>(acc2);
+        if (live > 24)
+          relu2_ch.template operator()<24>(acc3);
+        if (live > 32)
+          relu2_ch.template operator()<32>(acc4);
+        if (live > 40)
+          relu2_ch.template operator()<40>(acc5);
+        if (live > 48)
+          relu2_ch.template operator()<48>(acc6);
+        if (live > 56)
+          relu2_ch.template operator()<56>(acc7);
+
+        esimd::slm_block_store<float, Bin>(uint32_t(lid * Bin * sizeof(float)), hmax_v);
+        esimd::barrier();
+        const esimd::simd<float, Bin> peer_max =
+            esimd::slm_block_load<float, Bin>(uint32_t(((pair * 2 + (half ^ 1)) * Bin) * sizeof(float)));
+        const esimd::simd<float, Bin> amax_v = esimd::max<float>(hmax_v, peer_max);
+
+        int8_t *hid_tp_base = hid_q8_out + (size_t(tp) * routes_stride + size_t(p0)) * 32 + half * 16;
+        float *sc_tp_base = hid_sc_out + size_t(tp) * routes_stride + size_t(p0);
+        auto quant_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int rr = BaseR + r;
+            if (rr < live) {
+              const float amax = amax_v[rr];
+              float sv = 0.f;
+              esimd::simd<int8_t, 16> q8(0);
+              if (amax > 0.f && amax < 1e30f) {
+                const float inv = esimd::div_ieee(127.f, amax);
+                sv = amax * (1.f / 127.f);
+                esimd::simd<float, 16> qf = esimd::rnde<float, 16>(acc.template select<16, 1>(r * 16) * inv);
+                qf = esimd::max(esimd::min(qf, 127.f), -127.f);
+                q8 = qf;
+              }
+              esimd::block_store<int8_t, 16>(hid_tp_base + size_t(rr) * 32, q8);
+              if (half == 0)
+                sc_tp_base[rr] = sv;
+            }
+          }
+        };
+        quant_ch.template operator()<0>(acc0);
+        if (live > 8)
+          quant_ch.template operator()<8>(acc1);
+        if (live > 16)
+          quant_ch.template operator()<16>(acc2);
+        if (live > 24)
+          quant_ch.template operator()<24>(acc3);
+        if (live > 32)
+          quant_ch.template operator()<32>(acc4);
+        if (live > 40)
+          quant_ch.template operator()<40>(acc5);
+        if (live > 48)
+          quant_ch.template operator()<48>(acc6);
+        if (live > 56)
+          quant_ch.template operator()<56>(acc7);
+      });
+}
+
+// 128-GRF High-Occupancy Bin=64, N=16 MXFP4 Down (Wg=4 adjacent tiles sharing hid_q8 in L1, zero SLM/barriers).
+void k_ep_mxfp4_prefill_a8_down(sycl::queue &q, ExpertW w, const int *bin_meta, const int *sorted_routes, int rows,
+                                int ne, const int8_t *hid_q8_in, const float *hid_sc_in, float *val_out) {
+  ensure(q.is_in_order(), "k_ep_mxfp4_prefill_a8_down requires an in-order SYCL queue");
+  constexpr int n = kLatent;
+  constexpr int k = kExpHidden;
+  constexpr int tiles = n / kW4Width; // 48
+  constexpr int groups = k / kW4Group; // 32
+  constexpr int Bin = 64;
+  constexpr int Wg = 4; // 4 adjacent tiles (N=64) per WG -> peak Xe2 occupancy
+  static_assert(tiles % Wg == 0, "Down tiles/Wg invariant");
+  const int routes_stride = rows * kRoutes;
+  const int limit = std::min(routes_stride, routes_stride / Bin + ne);
+  q.parallel_for(
+      sycl::nd_range<1>(size_t(limit) * tiles, Wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        const int gid = static_cast<int>(it.get_group(0));
+        const int bin = gid / (tiles / Wg);
+        if (bin >= bin_meta[0])
+          return;
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int tile = (gid % (tiles / Wg)) * Wg + lid;
+
+        const esimd::simd<int, 4> desc = esimd::block_load<int, 4>(bin_meta + 4 + bin * 4);
+        const int e = desc[0];
+        const int p0 = desc[1];
+        const int live = desc[2];
+
+        const uint8_t *ecodes = w.codes + size_t(e) * kW4Codes;
+        const uint8_t *escales = w.scales_u8 + size_t(e) * kXf4Scales;
+
+        esimd::simd<float, 128> acc0(0.f), acc1(0.f), acc2(0.f), acc3(0.f);
+        esimd::simd<float, 128> acc4(0.f), acc5(0.f), acc6(0.f), acc7(0.f);
+
+        for (int g = 0; g < groups; ++g) {
+          const uint8_t *cbase = ecodes + size_t(g * tiles + tile) * kernels::kW4BlockBytes;
+#pragma unroll
+          for (int sb = 0; sb < 4; ++sb) {
+            const int sba = g * 4 + sb;
+            const auto raw = esimd::block_load<uint8_t, 256>(cbase + sb * 256);
+            const auto Bb = unpack_mxfp4_sb_vnni(raw);
+            auto s32 = esimd::block_load<uint32_t, 4>(
+                reinterpret_cast<const uint32_t *>(escales + size_t(sba) * n + tile * 16));
+            const auto wsc = decode_e8m0_16(s32.template bit_cast_view<uint8_t>().read()) * 0.5f;
+            const int8_t *q8_base = hid_q8_in + (size_t(sba) * routes_stride + size_t(p0)) * 32;
+            const float *sc_base = hid_sc_in + size_t(sba) * routes_stride + size_t(p0);
+
+            auto do_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
+              esimd::simd<int8_t, 256> A8;
+              float asc[8];
+              if (BaseR + 8 <= live) {
+                A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
+                const esimd::simd<float, 8> av = esimd::block_load<float, 8>(sc_base + BaseR);
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                  asc[r] = av[r];
+              } else {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                  const int rr = (BaseR + r) < live ? (BaseR + r) : 0;
+                  A8.template select<32, 1>(r * 32) = esimd::block_load<int8_t, 32>(q8_base + size_t(rr) * 32);
+                  asc[r] = sc_base[rr];
+                }
+              }
+              esimd::simd<int32_t, 128> c(0);
+              c = esimd::xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(c, Bb, A8);
+#pragma unroll
+              for (int r = 0; r < 8; ++r)
+                acc.template select<16, 1>(r * 16) +=
+                    esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * asc[r]);
+            };
+
+            do_ch.template operator()<0>(acc0);
+            if (live > 8)
+              do_ch.template operator()<8>(acc1);
+            if (live > 16)
+              do_ch.template operator()<16>(acc2);
+            if (live > 24)
+              do_ch.template operator()<24>(acc3);
+            if (live > 32)
+              do_ch.template operator()<32>(acc4);
+            if (live > 40)
+              do_ch.template operator()<40>(acc5);
+            if (live > 48)
+              do_ch.template operator()<48>(acc6);
+            if (live > 56)
+              do_ch.template operator()<56>(acc7);
+          }
+        }
+
+        auto store_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int rr = BaseR + r;
+            if (rr < live) {
+              const int route = sorted_routes[p0 + rr];
+              esimd::block_store<float, 16>(val_out + size_t(route) * n + tile * 16,
+                                            acc.template select<16, 1>(r * 16).read());
+            }
+          }
+        };
+        store_ch.template operator()<0>(acc0);
+        if (live > 8)
+          store_ch.template operator()<8>(acc1);
+        if (live > 16)
+          store_ch.template operator()<16>(acc2);
+        if (live > 24)
+          store_ch.template operator()<24>(acc3);
+        if (live > 32)
+          store_ch.template operator()<32>(acc4);
+        if (live > 40)
+          store_ch.template operator()<40>(acc5);
+        if (live > 48)
+          store_ch.template operator()<48>(acc6);
+        if (live > 56)
+          store_ch.template operator()<56>(acc7);
       });
 }
 
@@ -2802,6 +3710,303 @@ void k_ep_call16_iq3s_down(sycl::queue &q, const uint8_t *iq_blocks, const uint3
                  });
 }
 
+// ---------- High-Occupancy 128-GRF ESIMD XMX Prefill Kernels for IQ3_S & IQ2_S (rows >= 32) ----------
+constexpr int kIqXmxBin = 32;
+
+// Zero-extra-VRAM Bin=32 CSR binner reusing S.exp_bins (capacity: 1 + batch * kRoutes * 16 ints).
+// Layout: bins[0] = total_bins; bins[1 + bin*3 + {0,1,2}] = {local_expert, start_idx, live};
+//         bins[1 + limit*3 + 0..local_routes-1] = sorted route indices.
+// Max ints used: 1 + limit*3 + routes <= 1 + 4*routes <= 1 + 16*routes.
+void k_ep_bin_iq_csr(sycl::queue &q, const int *ids, int *bins, int rows, int e0, int ne) {
+  const int routes = rows * kRoutes;
+  const int limit = std::min(routes, routes / kIqXmxBin + ne);
+  int *meta = bins + 1;
+  int *sorted_routes = bins + 1 + limit * 3;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<int> counts(512, h);
+    sycl::local_accessor<int> base_route(512, h);
+    sycl::local_accessor<int> base_bin(512, h);
+    h.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+      const int lid = static_cast<int>(it.get_local_linear_id());
+      const auto grp = it.get_group();
+      for (int e = lid; e < ne; e += 256)
+        counts[e] = 0;
+      sycl::group_barrier(grp);
+      for (int r = lid; r < routes; r += 256) {
+        const int e = ids[r];
+        if (e >= e0 && e < e0 + ne) {
+          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                           sycl::access::address_space::local_space>
+              ref(counts[e - e0]);
+          ref.fetch_add(1);
+        }
+      }
+      sycl::group_barrier(grp);
+      if (lid == 0) {
+        int r_off = 0;
+        int b_off = 0;
+        for (int e = 0; e < ne; ++e) {
+          const int c = counts[e];
+          base_route[e] = r_off;
+          base_bin[e] = b_off;
+          r_off += c;
+          b_off += (c + kIqXmxBin - 1) / kIqXmxBin;
+        }
+        bins[0] = b_off;
+      }
+      sycl::group_barrier(grp);
+      for (int e = lid; e < ne; e += 256) {
+        const int c = counts[e];
+        const int nb_e = (c + kIqXmxBin - 1) / kIqXmxBin;
+        const int r0 = base_route[e];
+        const int b0 = base_bin[e];
+        for (int j = 0; j < nb_e; ++j) {
+          const int off = j * kIqXmxBin;
+          const int live = (c - off) < kIqXmxBin ? (c - off) : kIqXmxBin;
+          const int bidx = (b0 + j) * 3;
+          meta[bidx + 0] = e;
+          meta[bidx + 1] = r0 + off;
+          meta[bidx + 2] = live;
+        }
+        counts[e] = 0;
+      }
+      sycl::group_barrier(grp);
+      for (int r = lid; r < routes; r += 256) {
+        const int e = ids[r];
+        if (e >= e0 && e < e0 + ne) {
+          const int le = e - e0;
+          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                           sycl::access::address_space::local_space>
+              ref(counts[le]);
+          const int pos = ref.fetch_add(1);
+          sorted_routes[base_route[le] + pos] = r;
+        }
+      }
+    });
+  });
+}
+
+// Pack 4 exact integer grid bytes (0..43) x 16 rows + 4 sign bits directly into Battlemage VNNI BF16 B32.
+// Every integer in [0, 127] has exact zero low-16 bits in IEEE-754 FP32, so (f_even >> 16) | f_odd packs
+// (bf16(k_even), bf16(k_odd)) with zero rounding error and zero transpose.
+SYCL_ESIMD_FUNCTION inline void iq_pack4_vnni(esimd::simd<uint32_t, 128> &B32, int d0,
+                                              esimd::simd<uint32_t, 16> g32,
+                                              esimd::simd<uint32_t, 16> sg_m, int sbit) {
+  const esimd::simd<uint32_t, 16> u0 = g32 & 0xffu;
+  const esimd::simd<uint32_t, 16> u1 = (g32 >> 8) & 0xffu;
+  const esimd::simd<uint32_t, 16> u2 = (g32 >> 16) & 0xffu;
+  const esimd::simd<uint32_t, 16> u3 = g32 >> 24;
+  const esimd::simd<uint32_t, 16> s0 = (sg_m << (31 - (sbit + 0))) & 0x80000000u;
+  const esimd::simd<uint32_t, 16> s1 = (sg_m << (31 - (sbit + 1))) & 0x80000000u;
+  const esimd::simd<uint32_t, 16> s2 = (sg_m << (31 - (sbit + 2))) & 0x80000000u;
+  const esimd::simd<uint32_t, 16> s3 = (sg_m << (31 - (sbit + 3))) & 0x80000000u;
+  esimd::simd<float, 16> vf0 = u0;
+  esimd::simd<float, 16> vf1 = u1;
+  esimd::simd<float, 16> vf2 = u2;
+  esimd::simd<float, 16> vf3 = u3;
+  const esimd::simd<uint32_t, 16> f0 = vf0.template bit_cast_view<uint32_t>().read() | s0;
+  const esimd::simd<uint32_t, 16> f1 = vf1.template bit_cast_view<uint32_t>().read() | s1;
+  const esimd::simd<uint32_t, 16> f2 = vf2.template bit_cast_view<uint32_t>().read() | s2;
+  const esimd::simd<uint32_t, 16> f3 = vf3.template bit_cast_view<uint32_t>().read() | s3;
+  B32.template select<16, 1>((d0 + 0) * 16) = (f0 >> 16) | (f1 & 0xFFFF0000u);
+  B32.template select<16, 1>((d0 + 1) * 16) = (f2 >> 16) | (f3 & 0xFFFF0000u);
+}
+
+template <bool Up, bool IsIq3s>
+void k_ep_prefill_iq_xmx(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid32, const uint64_t *grid64,
+                         const int *bins, int rows, int ne, const float *latent, const bf16 *hidden_in,
+                         bf16 *hidden_out, float *val_out) {
+  constexpr int n = Up ? kExpHidden : kLatent;
+  constexpr int k = Up ? kLatent : kExpHidden;
+  constexpr int nb = k / 256;
+  constexpr int kBlkBytes = IsIq3s ? 110 : 82;
+  constexpr size_t kRowBytes = size_t(nb) * kBlkBytes;
+  constexpr size_t kExpBytes = size_t(n) * kRowBytes;
+  constexpr int tiles = n / 16; // 256 for Up, 48 for Down (both divisible by Wg=8)
+  constexpr int Wg = 8;
+  const int routes = rows * kRoutes;
+  const int limit = std::min(routes, routes / kIqXmxBin + ne);
+  const int *meta = bins + 1;
+  const int *sorted_routes = bins + 1 + limit * 3;
+
+  q.parallel_for(
+      sycl::nd_range<1>(size_t(limit) * tiles, Wg),
+      [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        const size_t gid = it.get_global_linear_id();
+        const int bin = static_cast<int>(gid / tiles);
+        const int tile = static_cast<int>(gid % tiles);
+        if (bin >= bins[0])
+          return;
+        const int bidx = bin * 3;
+        const int le = meta[bidx + 0];
+        const int start = meta[bidx + 1];
+        const int live = meta[bidx + 2];
+        if (live <= 0 || le < 0 || le >= ne)
+          return;
+
+        const uint8_t *exp_ptr = iq_blocks + size_t(le) * kExpBytes;
+        const esimd::simd<uint32_t, 16> lane_n(0, 1);
+        const esimd::simd<uint32_t, 16> row_base =
+            (lane_n + static_cast<uint32_t>(tile * 16)) * static_cast<uint32_t>(kRowBytes);
+
+        auto run = [&]<int Chunks>() SYCL_ESIMD_FUNCTION {
+          constexpr int R = Chunks * 8;
+          int r_slots[R];
+          int r_tok[R];
+          const int r_fallback = sorted_routes[start];
+#pragma unroll
+          for (int m = 0; m < R; ++m) {
+            const int sr = (m < live) ? sorted_routes[start + m] : r_fallback;
+            r_slots[m] = sr;
+            if constexpr (Up)
+              r_tok[m] = sr / kRoutes;
+          }
+
+          esimd::simd<float, R * 16> acc(0.f);
+          for (int b = 0; b < nb; ++b) {
+            const esimd::simd<uint32_t, 16> blk_off = row_base + static_cast<uint32_t>(b * kBlkBytes);
+            auto g16 = [&](int off) SYCL_ESIMD_FUNCTION {
+              const esimd::simd<uint32_t, 16> o = blk_off + static_cast<uint32_t>(off);
+              return esimd::simd<uint32_t, 16>(
+                  esimd::gather<uint16_t, 16>(reinterpret_cast<const uint16_t *>(exp_ptr), o));
+            };
+            auto g8 = [&](int off) SYCL_ESIMD_FUNCTION {
+              const esimd::simd<uint32_t, 16> o = blk_off + static_cast<uint32_t>(off);
+              return esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(exp_ptr, o));
+            };
+
+            const esimd::simd<float, 16> d_vec = esimd::simd<float, 16>(
+                esimd::gather<sycl::half, 16>(reinterpret_cast<const sycl::half *>(exp_ptr), blk_off));
+            esimd::simd<uint32_t, 16> sc_lo(0u), sc_hi(0u);
+            if constexpr (IsIq3s) {
+              sc_lo = g16(106);
+              sc_hi = g16(108);
+            }
+
+            for (int ib = 0; ib < 8; ++ib) {
+              const esimd::simd<uint32_t, 16> qhb = g8(66 + ib);
+              esimd::simd<float, 16> db0, db1;
+              if constexpr (IsIq3s) {
+                const esimd::simd<uint32_t, 16> sc_word = (ib < 4) ? sc_lo : sc_hi;
+                const esimd::simd<uint32_t, 16> sc_nib = (sc_word >> (4 * (ib & 3))) & 0xfu;
+                db0 = d_vec * (esimd::simd<float, 16>(sc_nib) * 2.f + 1.f);
+                db1 = db0;
+              } else {
+                const esimd::simd<uint32_t, 16> sc = g8(74 + ib);
+                db0 = (d_vec * (esimd::simd<float, 16>(sc & 0xfu) + 0.5f)) * 0.25f;
+                db1 = (d_vec * (esimd::simd<float, 16>(sc >> 4) + 0.5f)) * 0.25f;
+              }
+
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                esimd::simd<uint32_t, 128> B32;
+                if constexpr (IsIq3s) {
+                  const int l0 = 2 * h;
+                  const int l1 = 2 * h + 1;
+                  const esimd::simd<uint32_t, 16> sg16 = g16(74 + ib * 4 + 2 * h);
+                  const esimd::simd<uint32_t, 16> sg0 = sg16 & 0xffu;
+                  const esimd::simd<uint32_t, 16> sg1 = sg16 >> 8;
+
+                  const esimd::simd<uint32_t, 16> qs0 = g16(2 + ib * 8 + 2 * l0);
+                  const esimd::simd<uint32_t, 16> i0a = (qs0 & 0xffu) | ((qhb << (8 - 2 * l0)) & 256u);
+                  const esimd::simd<uint32_t, 16> i0b = (qs0 >> 8) | ((qhb << (7 - 2 * l0)) & 256u);
+                  const esimd::simd<uint32_t, 16> g0a = esimd::gather<uint32_t, 16>(grid32, i0a * 4u);
+                  const esimd::simd<uint32_t, 16> g0b = esimd::gather<uint32_t, 16>(grid32, i0b * 4u);
+                  iq_pack4_vnni(B32, 0, g0a, sg0, 0);
+                  iq_pack4_vnni(B32, 2, g0b, sg0, 4);
+
+                  const esimd::simd<uint32_t, 16> qs1 = g16(2 + ib * 8 + 2 * l1);
+                  const esimd::simd<uint32_t, 16> i1a = (qs1 & 0xffu) | ((qhb << (8 - 2 * l1)) & 256u);
+                  const esimd::simd<uint32_t, 16> i1b = (qs1 >> 8) | ((qhb << (7 - 2 * l1)) & 256u);
+                  const esimd::simd<uint32_t, 16> g1a = esimd::gather<uint32_t, 16>(grid32, i1a * 4u);
+                  const esimd::simd<uint32_t, 16> g1b = esimd::gather<uint32_t, 16>(grid32, i1b * 4u);
+                  iq_pack4_vnni(B32, 4, g1a, sg1, 0);
+                  iq_pack4_vnni(B32, 6, g1b, sg1, 4);
+                } else {
+                  const esimd::simd<uint32_t, 16> qs16 = g16(2 + ib * 4 + 2 * h);
+                  const esimd::simd<uint32_t, 16> sg16 = g16(34 + ib * 4 + 2 * h);
+                  const esimd::simd<uint32_t, 16> sg0 = sg16 & 0xffu;
+                  const esimd::simd<uint32_t, 16> sg1 = sg16 >> 8;
+                  const esimd::simd<uint32_t, 16> idx0 = (qs16 & 0xffu) | ((qhb << (8 - 4 * h)) & 0x300u);
+                  const esimd::simd<uint32_t, 16> idx1 = (qs16 >> 8) | ((qhb << (6 - 4 * h)) & 0x300u);
+
+                  esimd::simd<uint64_t, 16> g0 = esimd::gather<uint64_t, 16>(grid64, idx0 * 8u);
+                  auto gv0 = g0.template bit_cast_view<uint32_t>();
+                  iq_pack4_vnni(B32, 0, gv0.template select<16, 2>(0).read(), sg0, 0);
+                  iq_pack4_vnni(B32, 2, gv0.template select<16, 2>(1).read(), sg0, 4);
+
+                  esimd::simd<uint64_t, 16> g1 = esimd::gather<uint64_t, 16>(grid64, idx1 * 8u);
+                  auto gv1 = g1.template bit_cast_view<uint32_t>();
+                  iq_pack4_vnni(B32, 4, gv1.template select<16, 2>(0).read(), sg1, 0);
+                  iq_pack4_vnni(B32, 6, gv1.template select<16, 2>(1).read(), sg1, 4);
+                }
+
+                const esimd::simd<bf16, 256> B = B32.template bit_cast_view<bf16>().read();
+                const esimd::simd<float, 16> dl = (h == 0) ? db0 : db1;
+                const int kk = b * 256 + ib * 32 + h * 16;
+
+#pragma unroll
+                for (int c = 0; c < Chunks; ++c) {
+                  esimd::simd<float, 128> s(0.f);
+                  if constexpr (Up) {
+                    // 2-term BF16 split (a_hi + a_lo) preserves ~15 bits of FP32 latent mantissa!
+                    esimd::simd<bf16, 128> a_hi, a_lo;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                      const esimd::simd<float, 16> xf =
+                          esimd::block_load<float, 16>(latent + size_t(r_tok[c * 8 + r]) * k + kk);
+                      const esimd::simd<bf16, 16> hi = esimd::simd<bf16, 16>(xf);
+                      const esimd::simd<bf16, 16> lo = esimd::simd<bf16, 16>(xf - esimd::simd<float, 16>(hi));
+                      a_hi.template select<16, 1>(r * 16) = hi;
+                      a_lo.template select<16, 1>(r * 16) = lo;
+                    }
+                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a_hi);
+                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a_lo);
+                  } else {
+                    esimd::simd<bf16, 128> a;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                      a.template select<16, 1>(r * 16) =
+                          esimd::block_load<bf16, 16>(hidden_in + size_t(r_slots[c * 8 + r]) * k + kk);
+                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a);
+                  }
+#pragma unroll
+                  for (int r = 0; r < 8; ++r)
+                    acc.template select<16, 1>((c * 8 + r) * 16) += s.template select<16, 1>(r * 16) * dl;
+                }
+              }
+            }
+          }
+
+#pragma unroll
+          for (int m = 0; m < R; ++m) {
+            if (m >= live)
+              break;
+            const esimd::simd<float, 16> v = acc.template select<16, 1>(m * 16).read();
+            if constexpr (Up) {
+              const esimd::simd<float, 16> pos = esimd::max<float>(v, esimd::simd<float, 16>(0.f)) * (1.f / 16.f);
+              const esimd::simd<float, 16> em2 = esimd::exp(-2.f * pos);
+              const esimd::simd<float, 16> u = 16.f * ((1.f - em2) / (1.f + em2));
+              const esimd::simd<bf16, 16> ho = u * u;
+              ho.copy_to(hidden_out + size_t(r_slots[m]) * n + tile * 16);
+            } else {
+              v.copy_to(val_out + size_t(r_slots[m]) * n + tile * 16);
+            }
+          }
+        };
+
+        if (live <= 8)
+          run.template operator()<1>();
+        else if (live <= 16)
+          run.template operator()<2>();
+        else if (live <= 24)
+          run.template operator()<3>();
+        else
+          run.template operator()<4>();
+      });
+}
+
+
 void k_ep_reduce_local(sycl::queue &q, const int *ids, const float *weights, const float *values, float *out,
                        int out_stride, int out_off, int rows, int e0, int ne) {
   q.parallel_for(sycl::range<1>(size_t(rows) * kLatent), [=](sycl::id<1> idx) {
@@ -2880,6 +4085,8 @@ struct CardState {
   kernels::PairWire wire{};
 
   int32_t *pos_d = nullptr;
+  int32_t *tree_parent_d = nullptr; // [16] parent row per verify node (-1 for root)
+  uint32_t *tree_mask_d = nullptr;  // [16] ancestor bitmask per verify node
   bf16 *emb_d = nullptr;
   float *streams = nullptr;
   float *x = nullptr;
@@ -2905,8 +4112,14 @@ struct CardState {
   int *r_ids = nullptr;
   float *r_weights = nullptr;
   float *z = nullptr;
+  int8_t *z_q8 = nullptr;
+  float *z_sc = nullptr;
+  int8_t *z_sorted_q8 = nullptr;
+  float *z_sorted_sc = nullptr;
   int *exp_bins = nullptr;
+  int *exp_routes = nullptr;
   bf16 *exp_hid = nullptr;
+  float *exp_hid_sc = nullptr;
   float *exp_val = nullptr;
 
   // GDP scratch (row-major fused qkvg + packed XMX ssm_ab!)
@@ -2918,6 +4131,7 @@ struct CardState {
   float *gdp_gram = nullptr;
   float *gdp_res = nullptr;
   bf16 *gdp_res_bf16 = nullptr;
+  kernels::nemo_gdp::GdpXmxScratch gdp_xmx{};
 
   // DSA scratch
   float *dsa_q = nullptr;
@@ -2930,17 +4144,21 @@ struct CardState {
   float *dsa_idx_q = nullptr;
   float *dsa_hw = nullptr;
   uint32_t *dsa_ranks = nullptr;
+  uint32_t *dsa_bm = nullptr;
   int32_t *dsa_sel = nullptr;
 
   // Head & output scratch
   float *hc_head_read = nullptr;
   float *output_norm = nullptr;
   MatW lm_head{};
+  uint8_t *df_head_w4_codes = nullptr;
+  sycl::half *df_head_w4_scales = nullptr;
   float *head_x_f32 = nullptr;
   bf16 *head_x_bf16 = nullptr;
   float *logits_d = nullptr;
   int *pick_scratch = nullptr;
   Winner *winners_d = nullptr;
+  Winner *winners_host = nullptr; // Fabric host-pinned [max_head_rows]
 
   // Device LUTs for IQ2_XXS / IQ2_S / IQ3_S packs (~12.6 KB total)
   uint64_t *iq2xxs_grid_d = nullptr;
@@ -2955,6 +4173,11 @@ struct CardState {
 
   // Separate ownership list for resizable verify tapes (freed cleanly on resize and in free_all)
   std::vector<void *> tape_owned;
+  float **gdp_hist_ptrs_d = nullptr;
+  float **gdp_state_ptrs_d = nullptr;
+  float **gdp_hist_tape_ptrs_d = nullptr;
+  float **gdp_state_tape_ptrs_d = nullptr;
+  int gdp_layer_count = 0;
 
   // Optional DBlaze-2 / DFlash-2 prefill context wire + scratch (0 bytes when no drafter)
   uint32_t *df_pf_inbox = nullptr;
@@ -2992,6 +4215,11 @@ struct CardState {
     for (void *p : tape_owned)
       sycl::free(p, *q);
     tape_owned.clear();
+    gdp_hist_ptrs_d = nullptr;
+    gdp_state_ptrs_d = nullptr;
+    gdp_hist_tape_ptrs_d = nullptr;
+    gdp_state_tape_ptrs_d = nullptr;
+    gdp_layer_count = 0;
     for (auto &b : blocks) {
       b.gdp_hist_tape = nullptr;
       b.gdp_state_tape = nullptr;
@@ -3250,13 +4478,16 @@ void run_mat_bf16(CardState &cs, const MatW &w, const bf16 *a, float *y, int row
     const kernels::PfA8 a8{cs.a8_codes, cs.a8_scales};
     kernels::pf_dense(q, rows, dw, a, w.k, {y, nullptr, w.np}, &a8);
   } else if (rows > kernels::kMaxShape) {
-    kernels::dense_prompt_gemm(q, rows, a, dw, y);
+    for (int r0 = 0; r0 < rows; r0 += 1024) {
+      const int chunk = std::min(1024, rows - r0);
+      kernels::dense_prompt_gemm(q, chunk, a + size_t(r0) * w.k, dw, y + size_t(r0) * w.np);
+    }
   } else {
     kernels::dense_gemm(q, rows, a, dw, y);
   }
 }
 
-// ---------- Main Unified TP2/EP2 & TP4/EP4 Master v1.4.2-rc1 StepModel ----------
+// ---------- Main Unified TP2/EP2 & TP4/EP4 Master v1.4.3 StepModel ----------
 class TpModel final : public TpStepModel {
   using StepExec =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
@@ -3265,6 +4496,8 @@ class TpModel final : public TpStepModel {
     uint32_t par_delta = 0;
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t>;
+  // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (need_tape<<1)|(parity&1))
+  using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t>;
 
   struct Snapshot {
     bool live = false;
@@ -3302,9 +4535,15 @@ class TpModel final : public TpStepModel {
   bool prof_ = false;
   bool wire_i8_ = true;
   bool wire_bf16_ = true;
+  bool expert_a8_ = true;
   bool copy_lookup_ = false;
   int copy_max_rows_ = 16;
   bool gpu_sample_on_ = true;
+  bool dsa_xmx_ = true;
+  bool gdp_xmx_ = true;
+  bool iq_xmx_on_ = true;
+  bool dflash_head_w4_ = false;
+  int ep_decode_max_rows_ = 4;
   bool has_mtp_ = false;
   int depth_ = 0;
   double draft_time_ = 0.0;
@@ -3319,9 +4558,47 @@ class TpModel final : public TpStepModel {
 
   struct ProfAccum {
     int steps = 0;
-    double attn_gdp = 0, attn_dsa = 0, ar_attn = 0, streams = 0;
-    double moe_pre = 0, dense_ffn = 0, ar_ffn = 0, lat_up = 0, head = 0;
+    int tokens = 0;
+    double emb = 0;
+    double dsa_proj = 0, dsa_kv = 0, dsa_idx_q = 0, dsa_idx_scores = 0, dsa_sdpa = 0, dsa_out = 0;
+    double gdp_proj = 0, gdp_kern = 0, gdp_out = 0;
+    double ar_attn = 0, streams = 0;
+    double dense_ffn = 0;
+    double moe_router = 0, moe_lat_dn = 0, moe_bin = 0, moe_exp_up = 0, moe_exp_dn = 0, moe_shared = 0, moe_red_pack = 0;
+    double ar_ffn = 0, lat_up = 0, head = 0;
   } prof_acc_{};
+
+  void prof_sync_all() {
+    for (int c = 0; c < C_; ++c)
+      cs_[static_cast<size_t>(c)].q->wait_and_throw();
+  }
+  static double prof_now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  void prof_reset() { prof_acc_ = ProfAccum{}; }
+  void prof_print(const char *tag, int total_tokens) {
+    const auto &p = prof_acc_;
+    const double dsa_tot = p.dsa_proj + p.dsa_kv + p.dsa_idx_q + p.dsa_idx_scores + p.dsa_sdpa + p.dsa_out;
+    const double gdp_tot = p.gdp_proj + p.gdp_kern + p.gdp_out;
+    const double moe_tot = p.moe_router + p.moe_lat_dn + p.moe_bin + p.moe_exp_up + p.moe_exp_dn + p.moe_shared + p.moe_red_pack + p.lat_up;
+    const double ar_tot = p.ar_attn + p.ar_ffn;
+    const double sum = p.emb + dsa_tot + gdp_tot + ar_tot + p.streams + p.dense_ffn + moe_tot + p.head;
+    auto pct = [&](double v) { return sum > 0.0 ? 100.0 * v / sum : 0.0; };
+    fprintf(stderr,
+            "[NEMO_PROF %s] tokens=%d chunks=%d batch=%d total=%.2fms (%.1f tok/s)\n"
+            "  emb=%.2fms (%.1f%%) streams=%.2fms (%.1f%%) dense_ffn(4L)=%.2fms (%.1f%%)\n"
+            "  GDP(32L)=%.2fms (%.1f%%) [proj=%.2f kern=%.2f out=%.2f]\n"
+            "  DSA(8L)=%.2fms (%.1f%%) [qkv=%.2f kv_idxk=%.2f idx_q=%.2f idx_score_sel=%.2f sdpa=%.2f out=%.2f]\n"
+            "  MoE(28L)=%.2fms (%.1f%%) [router=%.2f lat_dn=%.2f bin=%.2f exp_up=%.2f exp_dn=%.2f shared=%.2f red_pack=%.2f lat_up=%.2f]\n"
+            "  AllReduce(72)=%.2fms (%.1f%%) [ar_attn(40)=%.2f ar_ffn(32)=%.2f]\n",
+            tag, total_tokens, p.steps, batch_, sum, sum > 0.0 ? total_tokens * 1000.0 / sum : 0.0,
+            p.emb, pct(p.emb), p.streams, pct(p.streams), p.dense_ffn, pct(p.dense_ffn),
+            gdp_tot, pct(gdp_tot), p.gdp_proj, p.gdp_kern, p.gdp_out,
+            dsa_tot, pct(dsa_tot), p.dsa_proj, p.dsa_kv, p.dsa_idx_q, p.dsa_idx_scores, p.dsa_sdpa, p.dsa_out,
+            moe_tot, pct(moe_tot), p.moe_router, p.moe_lat_dn, p.moe_bin, p.moe_exp_up, p.moe_exp_dn, p.moe_shared, p.moe_red_pack, p.lat_up,
+            ar_tot, pct(ar_tot), p.ar_attn, p.ar_ffn);
+    fflush(stderr);
+  }
 
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
@@ -3329,7 +4606,8 @@ class TpModel final : public TpStepModel {
   std::vector<uint16_t> emb_table_owned_;
   const uint16_t *emb_table_ = nullptr;
   const arch::nemochonk::PixtralVisionStore *vision_store_ = nullptr;
-  std::vector<uint16_t> emb_host_;
+  uint16_t *emb_host_pinned_ = nullptr; // Fabric host-pinned [batch_][kDim]
+  int32_t *pos_host_pinned_ = nullptr;  // Fabric host-pinned [4]
   std::deque<CardState> cs_;
   std::unique_ptr<arch::HeadCands> cands_;
   std::unique_ptr<sycl::queue> vision_q_;
@@ -3341,11 +4619,18 @@ class TpModel final : public TpStepModel {
   int pending_row_ = -1;
   int last_rows_ = 0;
   bool logits_ready_ = false;
+  int winners_ready_rows_ = 0;
+  int cached_picks_rows_ = 0;
+  std::array<int32_t, GpuSampler::kMaxRows> cached_picks_{};
+  std::array<float, GpuSampler::kMaxRows> cached_rmax_{};
   int verifying_ = 0;
   int verify_slot_ = 0;
   bool verify_multi_ = false;
   std::vector<int> verify_slots_;
+  std::vector<int> verify_seg_row0_;
+  std::vector<int> verify_seg_rows_;
   int verify_tape_rows_ = 0;
+  int multi_draft_cap_ = arch::nemochonk::kMaxMultiVerifyRows;
   bool verify_used_host_tape_ = false;
   std::vector<int32_t> verify_inputs_;
   std::vector<std::vector<float>> copy_snap_gdp_; // [C] host backup for rows > verify_tape_rows_ verify
@@ -3363,18 +4648,26 @@ class TpModel final : public TpStepModel {
   std::array<int, 40> dflash_feat_of_{};
   std::vector<arch::DFlash::Lend> df_lend_;
   int dflash_depth_ = 0;
+  bool dflash_tree_on_ = false;
+  std::vector<std::vector<int>> tree_parents_;
+  bool verify_is_tree_ = false;
+  std::array<int32_t, kMaxTreeVerifyRows> tree_parent_h_{};
+  std::array<uint32_t, kMaxTreeVerifyRows> tree_mask_h_{};
+  std::array<int, kMaxTreeVerifyRows> tree_depth_h_{};
   uint32_t dflash_pf_par_ = 0;
   double dflash_ms_total_ = 0.0;
   int dflash_passes_ = 0;
   uint32_t parity_ = 0;
   std::map<GraphKey, GraphEntry> graphs_;
+  std::map<MultiGraphKey, GraphEntry> multi_graphs_;
+  bool multi_graphs_on_ = true;
   std::vector<Snapshot> snaps_;
 
   // Tier-2 RAM / NVMe spill state
   bool spill_on_ = false;
   bool spill_ram_on_ = false;
   std::string spill_dir_;
-  std::string model_dir_; // names the pack in spill_tag_
+  std::string model_dir_; // names the pack in spill_tag_ (PR #82)
   uint64_t spill_cap_ = 0;
   uint64_t spill_used_ = 0;
   uint64_t spill_evict_ = 0;
@@ -3405,34 +4698,71 @@ class TpModel final : public TpStepModel {
   float *mtp_work_cur(CardState &S) const { return S.mtp_hist + size_t(num_slots_ + 1) * kDim; }
 
   void stage_tokens_host(const int32_t *tokens, int rows) {
+    ensure(rows >= 0 && rows <= batch_, "stage_tokens_host rows exceed batch_");
     for (int i = 0; i < rows; ++i) {
       const int32_t tok = tokens[i];
       if (tok >= kVocab && vision_store_) {
-        std::memcpy(emb_host_.data() + size_t(i) * kDim, vision_store_->row_ptr(tok - kVocab), kDim * sizeof(uint16_t));
+        std::memcpy(emb_host_pinned_ + size_t(i) * kDim, vision_store_->row_ptr(tok - kVocab), kDim * sizeof(uint16_t));
       } else {
         ensure(unsigned(tok) < unsigned(kVocab), "token outside vocab");
-        std::memcpy(emb_host_.data() + size_t(i) * kDim, emb_table_ + size_t(tok) * kDim, kDim * sizeof(uint16_t));
+        std::memcpy(emb_host_pinned_ + size_t(i) * kDim, emb_table_ + size_t(tok) * kDim, kDim * sizeof(uint16_t));
       }
     }
   }
 
   void ensure_verify_tapes(int max_rows = 4) {
+    for (int c = 0; c < C_; ++c)
+      cs_[static_cast<size_t>(c)].q->wait_and_throw();
+    multi_graphs_.clear();
     if (verify_tape_rows_ >= max_rows) return;
     const size_t hsz = gdp_hist_floats_per_card();
     const size_t ssz = gdp_state_floats_per_card();
+    graphs_.clear();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
-      S.q->wait_and_throw();
       S.free_tapes();
-      for (int i = 0; i < 40; ++i) {
-        auto &b = S.blocks[static_cast<size_t>(i)];
+      std::vector<float *> h_ptrs, s_ptrs, ht_ptrs, st_ptrs;
+      h_ptrs.reserve(32);
+      s_ptrs.reserve(32);
+      ht_ptrs.reserve(32);
+      st_ptrs.reserve(32);
+      for (size_t i = 0; i < S.blocks.size(); ++i) {
+        auto &b = S.blocks[i];
         if (!b.is_dsa) {
-          b.gdp_hist_tape = sycl::malloc_device<float>(size_t(max_rows) * hsz, *S.q);
-          b.gdp_state_tape = sycl::malloc_device<float>(size_t(max_rows) * ssz, *S.q);
+          b.gdp_hist_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * hsz, *S.q);
+          b.gdp_state_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * ssz, *S.q);
           ensure(b.gdp_hist_tape && b.gdp_state_tape, "verify tape allocation failed");
+          ensure((reinterpret_cast<uintptr_t>(b.gdp_history) % 16) == 0 &&
+                     (reinterpret_cast<uintptr_t>(b.gdp_state) % 16) == 0 &&
+                     (reinterpret_cast<uintptr_t>(b.gdp_hist_tape) % 16) == 0 &&
+                     (reinterpret_cast<uintptr_t>(b.gdp_state_tape) % 16) == 0,
+                 "GDP buffers must be 16-byte aligned for float4 rollback");
           S.tape_owned.push_back(b.gdp_hist_tape);
           S.tape_owned.push_back(b.gdp_state_tape);
+          h_ptrs.push_back(b.gdp_history);
+          s_ptrs.push_back(b.gdp_state);
+          ht_ptrs.push_back(b.gdp_hist_tape);
+          st_ptrs.push_back(b.gdp_state_tape);
         }
+      }
+      const size_t nl = h_ptrs.size();
+      if (nl > 0) {
+        S.gdp_hist_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
+        S.gdp_state_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
+        S.gdp_hist_tape_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
+        S.gdp_state_tape_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
+        ensure(S.gdp_hist_ptrs_d && S.gdp_state_ptrs_d && S.gdp_hist_tape_ptrs_d && S.gdp_state_tape_ptrs_d,
+               "rollback ptr table alloc failed");
+        S.tape_owned.push_back(S.gdp_hist_ptrs_d);
+        S.tape_owned.push_back(S.gdp_state_ptrs_d);
+        S.tape_owned.push_back(S.gdp_hist_tape_ptrs_d);
+        S.tape_owned.push_back(S.gdp_state_tape_ptrs_d);
+        S.q->memcpy(S.gdp_hist_ptrs_d, h_ptrs.data(), nl * sizeof(float *));
+        S.q->memcpy(S.gdp_state_ptrs_d, s_ptrs.data(), nl * sizeof(float *));
+        S.q->memcpy(S.gdp_hist_tape_ptrs_d, ht_ptrs.data(), nl * sizeof(float *));
+        S.q->memcpy(S.gdp_state_tape_ptrs_d, st_ptrs.data(), nl * sizeof(float *));
+        S.q->wait_and_throw();
+        S.gdp_layer_count = static_cast<int>(nl);
       }
     }
     verify_tape_rows_ = max_rows;
@@ -3564,13 +4894,16 @@ class TpModel final : public TpStepModel {
 
   // ---------- DSA Attention Helper (supports fp16 / int8-v4 / rotated-int4+fp8idx, any slot, graph or eager) ----------
   void submit_dsa_branch(CardState &S, TpBlock &b, int slot, int pos, int rows, bool prefill, bool graph_mode,
-                         int idx_bucket) {
+                         int idx_bucket, bool tree_mode = false) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const size_t base_off = size_t(slot) * ctx_;
+    const bool tp_prof = prof_ && prefill && !graph_mode && (S.rank == 0);
+    double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
     run_mat_bf16(S, b.attn_q, S.x_bf16, S.dsa_q, rows, prefill);
     run_mat_bf16(S, b.attn_k, S.x_bf16, S.dsa_k, rows, prefill);
     run_mat_bf16(S, b.attn_v, S.x_bf16, S.dsa_v, rows, prefill);
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_proj += t1 - pt0; pt0 = t1; }
 
     const int32_t *pd = graph_mode ? S.pos_d : nullptr;
     if (kv_mode_ == arch::nemochonk::KvMode::int4) {
@@ -3590,34 +4923,36 @@ class TpModel final : public TpStepModel {
       k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b,
                               b.index_keys + (base_off + (graph_mode ? 0 : size_t(pos))) * kIdxDim, pd, rows);
     }
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_kv += t1 - pt0; pt0 = t1; }
 
+    const uint32_t *tmask_d = tree_mode ? S.tree_mask_d : nullptr;
     auto dispatch_attend = [&](const float *qptr, const int32_t *sel, const int32_t *pos_ptr, int pos_val, int segs,
-                               int n_rows, bf16 *res_ptr) {
+                               int n_rows, bf16 *res_ptr, const uint32_t *tm, int row_off) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
         auto kv = b.int4_kv.slice(base_off);
         if (C_ == 1) {
-          k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         } else if (C_ == 2) {
-          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         } else {
-          k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         }
       } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
         auto kv = b.packed_kv.slice(base_off);
         if (C_ == 1) {
-          k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         } else if (C_ == 2) {
-          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         } else {
-          k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         }
       } else {
         auto kv = b.half_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
       }
     };
 
@@ -3645,28 +4980,102 @@ class TpModel final : public TpStepModel {
                      });
     };
 
-    auto run_scores = [&](const float *iq, const float *hw, const int32_t *pos_ptr, int pos_val, int bmax, int n_rows) {
+    auto run_scores = [&](const float *iq, const float *hw, const int32_t *pos_ptr, int pos_val, int bmax, int n_rows,
+                          const uint32_t *tm, int row_off) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
         k_index_scores_fp8_d(q, iq, b.index_keys_fp8 + base_off * kIdxDim, hw, S.dsa_ranks, pos_ptr, pos_val, bmax,
-                             n_rows, ctx_);
+                             n_rows, ctx_, tm, row_off);
       } else {
         k_index_scores_d(q, iq, b.index_keys + base_off * kIdxDim, hw, S.dsa_ranks, pos_ptr, pos_val, bmax, n_rows,
-                         ctx_);
+                         ctx_, tm, row_off);
       }
     };
 
     if (graph_mode) {
       if (idx_bucket > 0) {
         run_idx_q();
-        run_scores(S.dsa_idx_q, S.dsa_hw, S.pos_d, 0, idx_bucket, rows);
-        k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, S.pos_d, 0, rows, ctx_);
-        dispatch_attend(S.dsa_q, S.dsa_sel, S.pos_d, 0, kDsaTop / kDsaSeg, rows, S.dsa_res_bf16);
+        run_scores(S.dsa_idx_q, S.dsa_hw, S.pos_d, 0, idx_bucket, rows, tmask_d, 0);
+        k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, S.pos_d, 0, rows, ctx_, tmask_d, 0);
+        dispatch_attend(S.dsa_q, S.dsa_sel, S.pos_d, 0, kDsaTop / kDsaSeg, rows, S.dsa_res_bf16, nullptr, 0);
       } else {
-        dispatch_attend(S.dsa_q, nullptr, S.pos_d, 0, kDsaTop / kDsaSeg, rows, S.dsa_res_bf16);
+        dispatch_attend(S.dsa_q, nullptr, S.pos_d, 0, kDsaTop / kDsaSeg, rows, S.dsa_res_bf16, tmask_d, 0);
+      }
+    } else if (tree_mode) {
+      // Exact per-node eager tree DSA (handles the 2048 dense->sparse boundary or --graphs 0 cleanly)
+      bool any_sparse = false;
+      for (int r = 0; r < rows; ++r)
+        if (pos + tree_depth_h_[static_cast<size_t>(r)] >= kDsaTop) any_sparse = true;
+      if (any_sparse)
+        run_idx_q();
+      for (int r = 0; r < rows; ++r) {
+        const bool sparse = (pos + tree_depth_h_[static_cast<size_t>(r)] >= kDsaTop);
+        if (sparse) {
+          run_scores(S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim, S.dsa_hw + size_t(r) * kIdxHeads, nullptr, pos, 0,
+                     1, tmask_d, r);
+          k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, pos, 1, ctx_, tmask_d, r);
+        }
+        const int segs = sparse ? (kDsaTop / kDsaSeg) : ((pos + r) / kDsaSeg + 1);
+        dispatch_attend(S.dsa_q + size_t(r) * lh * kDsaDim, sparse ? S.dsa_sel : nullptr, nullptr, pos, segs, 1,
+                        S.dsa_res_bf16 + size_t(r) * lh * kDsaDim, sparse ? nullptr : tmask_d, r);
+      }
+    } else if (prefill && dsa_xmx_) {
+      if (pos + rows > kDsaTop) {
+        run_idx_q();
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_idx_q += t1 - pt0; pt0 = t1; }
+      }
+      const int bm_stride = (ctx_ + 15) / 16;
+      kernels::nemo_dsa::KvView kv_view{};
+      kv_view.base_off = base_off;
+      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+        kv_view.kind = kernels::nemo_dsa::KvKind::int4;
+        kv_view.keys = b.int4_kv.keys;
+        kv_view.values = b.int4_kv.values;
+        kv_view.ks = b.int4_kv.ks;
+        kv_view.vs = b.int4_kv.vs;
+      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+        kv_view.kind = kernels::nemo_dsa::KvKind::int8_v4;
+        kv_view.keys = b.packed_kv.keys;
+        kv_view.values = b.packed_kv.values;
+        kv_view.ks = b.packed_kv.ks;
+        kv_view.vs = b.packed_kv.vs;
+      } else {
+        kv_view.kind = kernels::nemo_dsa::KvKind::fp16;
+        kv_view.keys = b.half_kv.keys;
+        kv_view.values = b.half_kv.values;
+      }
+      for (int r = 0; r < rows;) {
+        const int start = pos + r;
+        const bool sparse = start >= kDsaTop;
+        const int n = sparse ? std::min(dsa_tile_, rows - r)
+                             : std::min({dsa_tile_, rows - r, kDsaTop - start});
+        if (sparse) {
+          if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+            kernels::nemo_dsa::index_scores_fp8_xmx(q, S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim,
+                                                    b.index_keys_fp8 + base_off * kIdxDim,
+                                                    S.dsa_hw + size_t(r) * kIdxHeads, S.dsa_ranks, S.dsa_bm, start, n,
+                                                    ctx_, bm_stride);
+          } else {
+            kernels::nemo_dsa::index_scores_f16_xmx(q, S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim,
+                                                    b.index_keys + base_off * kIdxDim,
+                                                    S.dsa_hw + size_t(r) * kIdxHeads, S.dsa_ranks, S.dsa_bm, start, n,
+                                                    ctx_, bm_stride);
+          }
+          kernels::nemo_dsa::select_tokens_bm(q, S.dsa_ranks, S.dsa_bm, S.dsa_sel, start, n, ctx_, bm_stride);
+          if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_idx_scores += t1 - pt0; pt0 = t1; }
+        }
+        const int max_cnt = sparse ? kDsaTop : (start + n);
+        const int nsplit = (max_cnt >= 512) ? ((n >= 256) ? 1 : (n >= 32) ? 4 : 8) : 1;
+        kernels::nemo_dsa::attend_xmx_prefill(q, S.dsa_q + size_t(r) * lh * kDsaDim, kv_view,
+                                              sparse ? S.dsa_sel : nullptr, start, lh, n, nsplit, S.dsa_partials,
+                                              S.dsa_res_bf16 + size_t(r) * lh * kDsaDim);
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_sdpa += t1 - pt0; pt0 = t1; }
+        r += n;
       }
     } else {
-      if (pos + rows > kDsaTop)
+      if (pos + rows > kDsaTop) {
         run_idx_q();
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_idx_q += t1 - pt0; pt0 = t1; }
+      }
       for (int r = 0; r < rows;) {
         const int start = pos + r;
         const bool sparse = start >= kDsaTop;
@@ -3674,20 +5083,24 @@ class TpModel final : public TpStepModel {
                              : std::min({dsa_tile_, rows - r, kDsaSeg - start % kDsaSeg});
         if (sparse) {
           run_scores(S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim, S.dsa_hw + size_t(r) * kIdxHeads, nullptr, start, 0,
-                     n);
-          k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, start, n, ctx_);
+                     n, nullptr, 0);
+          k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, start, n, ctx_, nullptr, 0);
+          if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_idx_scores += t1 - pt0; pt0 = t1; }
         }
         const int segs = sparse ? (kDsaTop / kDsaSeg) : (start / kDsaSeg + 1);
         dispatch_attend(S.dsa_q + size_t(r) * lh * kDsaDim, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n,
-                        S.dsa_res_bf16 + size_t(r) * lh * kDsaDim);
+                        S.dsa_res_bf16 + size_t(r) * lh * kDsaDim, nullptr, 0);
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_sdpa += t1 - pt0; pt0 = t1; }
         r += n;
       }
     }
     run_mat_bf16(S, b.attn_output, S.dsa_res_bf16, S.part, rows, prefill);
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_out += t1 - pt0; }
   }
 
-  // Multi-slot batched DSA branch (each row r belongs to smap.slot[r] at smap.pos[r])
-  void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap) {
+  // Multi-slot batched DSA branch (supports both SYCL graph capture via S.pos_d[sg] and eager fallback)
+  void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode, int idx_bucket,
+                               uint8_t sparse_mask) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const int rows = smap.count;
@@ -3699,9 +5112,11 @@ class TpModel final : public TpStepModel {
     if (kv_mode_ == arch::nemochonk::KvMode::int4)
       k_wht64_vecs(q, S.dsa_q, rows * lh);
 
-    bool any_sparse = false;
-    for (int r = 0; r < rows; ++r)
-      if (smap.pos[r] >= kDsaTop) any_sparse = true;
+    bool any_sparse = graph_mode ? (sparse_mask != 0) : false;
+    if (!graph_mode) {
+      for (int r = 0; r < rows; ++r)
+        if (smap.pos[r] >= kDsaTop) any_sparse = true;
+    }
     if (any_sparse) {
       k_layer_norm_d<kDim>(q, S.x, b.idx_q_norm_w, b.idx_q_norm_b, S.dsa_norm_bf16, nullptr, rows);
       run_mat_bf16(S, b.idx_q_b, S.dsa_norm_bf16, S.dsa_idx_q, rows, false);
@@ -3726,56 +5141,98 @@ class TpModel final : public TpStepModel {
                      });
     }
 
-    for (int r = 0; r < rows; ++r) {
-      const size_t base_off = size_t(smap.slot[r]) * ctx_;
-      const int p = smap.pos[r];
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-        k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_k + size_t(r) * kDsaDim, S.dsa_v + size_t(r) * kDsaDim,
-                           nullptr, p, 1);
-        k_layer_norm_fp8_d(q, S.dsa_idx_k + size_t(r) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, nullptr,
-                           base_off + size_t(p), 1);
-      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
-        k_packed_kv_append_d(q, b.packed_kv.slice(base_off), S.dsa_k + size_t(r) * kDsaDim,
-                             S.dsa_v + size_t(r) * kDsaDim, nullptr, p, 1);
-        k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
-                                b.index_keys + (base_off + size_t(p)) * kIdxDim, nullptr, 1);
-      } else {
-        k_half_kv_append_d(q, b.half_kv.slice(base_off), S.dsa_k + size_t(r) * kDsaDim, S.dsa_v + size_t(r) * kDsaDim,
-                           nullptr, p, 1);
-        k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
-                                b.index_keys + (base_off + size_t(p)) * kIdxDim, nullptr, 1);
-      }
-
-      const bool sparse = (p >= kDsaTop);
-      if (sparse) {
-        if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-          k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim, b.index_keys_fp8 + base_off * kIdxDim,
-                               S.dsa_hw + size_t(r) * kIdxHeads, S.dsa_ranks, nullptr, p, 0, 1, ctx_);
-        } else {
-          k_index_scores_d(q, S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim, b.index_keys + base_off * kIdxDim,
-                           S.dsa_hw + size_t(r) * kIdxHeads, S.dsa_ranks, nullptr, p, 0, 1, ctx_);
-        }
-        k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, p, 1, ctx_);
-      }
-      const int segs = sparse ? (kDsaTop / kDsaSeg) : (p / kDsaSeg + 1);
-      const float *qptr = S.dsa_q + size_t(r) * lh * kDsaDim;
-      bf16 *res_ptr = S.dsa_res_bf16 + size_t(r) * lh * kDsaDim;
-      const int32_t *sel = sparse ? S.dsa_sel : nullptr;
+    auto dispatch_attend_seg = [&](size_t base_off, const float *qptr, const int32_t *sel, const int32_t *pos_ptr,
+                                   int pos_val, int segs, int n_rows, bf16 *res_ptr) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
         auto kv = b.int4_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else if (C_ == 2) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        else if (C_ == 2) {
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
       } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
         auto kv = b.packed_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else if (C_ == 2) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        else if (C_ == 2) {
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
       } else {
         auto kv = b.half_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
-        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, nullptr, p, segs, 1, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+      }
+    };
+
+    for (int sg = 0; sg < smap.n_segs; ++sg) {
+      const int sl = smap.seg_slot[sg];
+      const int r0 = smap.seg_row0[sg];
+      const int sr = smap.seg_rows[sg];
+      const int p0 = smap.pos[r0];
+      const size_t base_off = size_t(sl) * ctx_;
+      const int32_t *pd = graph_mode ? (S.pos_d + sg) : nullptr;
+      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+        k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_k + size_t(r0) * kDsaDim,
+                           S.dsa_v + size_t(r0) * kDsaDim, pd, p0, sr);
+        k_layer_norm_fp8_d(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8,
+                           pd, base_off + (graph_mode ? 0 : size_t(p0)), sr);
+      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+        k_packed_kv_append_d(q, b.packed_kv.slice(base_off), S.dsa_k + size_t(r0) * kDsaDim,
+                             S.dsa_v + size_t(r0) * kDsaDim, pd, p0, sr);
+        k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
+                                b.index_keys + (base_off + (graph_mode ? 0 : size_t(p0))) * kIdxDim, pd, sr);
+      } else {
+        k_half_kv_append_d(q, b.half_kv.slice(base_off), S.dsa_k + size_t(r0) * kDsaDim,
+                           S.dsa_v + size_t(r0) * kDsaDim, pd, p0, sr);
+        k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
+                                b.index_keys + (base_off + (graph_mode ? 0 : size_t(p0))) * kIdxDim, pd, sr);
+      }
+
+      if (graph_mode) {
+        const bool seg_sparse = ((sparse_mask >> sg) & 1u) != 0;
+        const float *qptr = S.dsa_q + size_t(r0) * lh * kDsaDim;
+        bf16 *res_ptr = S.dsa_res_bf16 + size_t(r0) * lh * kDsaDim;
+        if (seg_sparse) {
+          if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+            k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim,
+                                 b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(r0) * kIdxHeads,
+                                 S.dsa_ranks, pd, 0, idx_bucket, sr, ctx_);
+          } else {
+            k_index_scores_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim,
+                             b.index_keys + base_off * kIdxDim, S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks,
+                             pd, 0, idx_bucket, sr, ctx_);
+          }
+          k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, pd, 0, sr, ctx_);
+          dispatch_attend_seg(base_off, qptr, S.dsa_sel, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+        } else {
+          dispatch_attend_seg(base_off, qptr, nullptr, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+        }
+      } else {
+        for (int j = 0; j < sr;) {
+          const int start = p0 + j;
+          const bool sparse = (start >= kDsaTop);
+          const int n = sparse ? std::min(dsa_tile_, sr - j)
+                               : std::min({dsa_tile_, sr - j, kDsaSeg - start % kDsaSeg});
+          const int row_base = r0 + j;
+          if (sparse) {
+            if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+              k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(row_base) * kIdxHeads * kIdxDim,
+                                   b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(row_base) * kIdxHeads,
+                                   S.dsa_ranks, nullptr, start, 0, n, ctx_);
+            } else {
+              k_index_scores_d(q, S.dsa_idx_q + size_t(row_base) * kIdxHeads * kIdxDim,
+                               b.index_keys + base_off * kIdxDim, S.dsa_hw + size_t(row_base) * kIdxHeads, S.dsa_ranks,
+                               nullptr, start, 0, n, ctx_);
+            }
+            k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, start, n, ctx_);
+          }
+          const int segs = sparse ? (kDsaTop / kDsaSeg) : (start / kDsaSeg + 1);
+          const float *qptr = S.dsa_q + size_t(row_base) * lh * kDsaDim;
+          bf16 *res_ptr = S.dsa_res_bf16 + size_t(row_base) * lh * kDsaDim;
+          dispatch_attend_seg(base_off, qptr, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n, res_ptr);
+          j += n;
+        }
       }
     }
     run_mat_bf16(S, b.attn_output, S.dsa_res_bf16, S.part, rows, false);
@@ -3794,44 +5251,51 @@ class TpModel final : public TpStepModel {
     }
 
     if (!b.is_dsa) {
+      const bool tp_prof = prof_ && prefill && !graph_mode && (S.rank == 0);
+      double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       run_mat_bf16(S, b.gdp_qkvg, S.x_bf16, S.gdp_qkvg, rows, prefill);
       run_mat_bf16(S, b.ssm_ab, S.x_bf16, S.gdp_ab, rows, prefill);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.gdp_proj += t1 - pt0; pt0 = t1; }
       float *hist_s = b.gdp_history + size_t(slot) * gdp_hist_floats_per_card();
       float *state_s = b.gdp_state + size_t(slot) * gdp_state_floats_per_card();
       if (gdp_verify_tape) {
         if (C_ == 1)
           k_gdp_verify_tape<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, hist_s, state_s,
                                 b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res,
-                                S.gdp_res_bf16, rows);
+                                S.gdp_res_bf16, rows, S.tree_parent_d);
         else if (C_ == 2)
           k_gdp_verify_tape<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, hist_s, state_s,
                                 b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res,
-                                S.gdp_res_bf16, rows);
+                                S.gdp_res_bf16, rows, S.tree_parent_d);
         else
           k_gdp_verify_tape<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, hist_s, state_s,
                                b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res,
-                               S.gdp_res_bf16, rows);
+                               S.gdp_res_bf16, rows, S.tree_parent_d);
       } else {
+        const auto *gx = (prefill && gdp_xmx_) ? &S.gdp_xmx : nullptr;
         if (C_ == 1)
           run_gdp_kernels<24>(q, rows, S.gdp_qkvg, S.gdp_ab, b.ssm_ab.np, S.gdp_cout, hist_s, state_s,
                               S.gdp_decay, S.gdp_beta, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm,
-                              prefill ? S.gdp_gram : nullptr, S.gdp_res, S.gdp_res_bf16);
+                              prefill ? S.gdp_gram : nullptr, gx, S.gdp_res, S.gdp_res_bf16);
         else if (C_ == 2)
           run_gdp_kernels<12>(q, rows, S.gdp_qkvg, S.gdp_ab, b.ssm_ab.np, S.gdp_cout, hist_s, state_s,
                               S.gdp_decay, S.gdp_beta, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm,
-                              prefill ? S.gdp_gram : nullptr, S.gdp_res, S.gdp_res_bf16);
+                              prefill ? S.gdp_gram : nullptr, gx, S.gdp_res, S.gdp_res_bf16);
         else
           run_gdp_kernels<6>(q, rows, S.gdp_qkvg, S.gdp_ab, b.ssm_ab.np, S.gdp_cout, hist_s, state_s,
                              S.gdp_decay, S.gdp_beta, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm,
-                             prefill ? S.gdp_gram : nullptr, S.gdp_res, S.gdp_res_bf16);
+                             prefill ? S.gdp_gram : nullptr, gx, S.gdp_res, S.gdp_res_bf16);
       }
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.gdp_kern += t1 - pt0; pt0 = t1; }
       run_mat_bf16(S, b.attn_output, S.gdp_res_bf16, S.part, rows, prefill);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.gdp_out += t1 - pt0; }
     } else {
-      submit_dsa_branch(S, b, slot, pos, rows, prefill, graph_mode, idx_bucket);
+      submit_dsa_branch(S, b, slot, pos, rows, prefill, graph_mode, idx_bucket, gdp_verify_tape);
     }
   }
 
-  void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done) {
+  void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done,
+                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint8_t sparse_mask) {
     auto &q = *S.q;
     const int rows = smap.count;
     if (!pre_read_done) {
@@ -3845,18 +5309,33 @@ class TpModel final : public TpStepModel {
     if (!b.is_dsa) {
       run_mat_bf16(S, b.gdp_qkvg, S.x_bf16, S.gdp_qkvg, rows, false);
       run_mat_bf16(S, b.ssm_ab, S.x_bf16, S.gdp_ab, rows, false);
-      if (C_ == 1)
-        k_gdp_step_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                             b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
-      else if (C_ == 2)
-        k_gdp_step_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                             b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
-      else
-        k_gdp_step_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                            b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+      if (gdp_verify_tape) {
+        if (C_ == 1)
+          k_gdp_verify_tape_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                                      b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+        else if (C_ == 2)
+          k_gdp_verify_tape_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                                      b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+        else
+          k_gdp_verify_tape_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                                     b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
+                                     S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+      } else {
+        if (C_ == 1)
+          k_gdp_step_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+        else if (C_ == 2)
+          k_gdp_step_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+        else
+          k_gdp_step_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
+                              b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+      }
       run_mat_bf16(S, b.attn_output, S.gdp_res_bf16, S.part, rows, false);
     } else {
-      submit_dsa_branch_multi(S, b, smap);
+      submit_dsa_branch_multi(S, b, smap, graph_mode, idx_bucket, sparse_mask);
     }
   }
 
@@ -3867,13 +5346,17 @@ class TpModel final : public TpStepModel {
     const int ne = kExperts / C_;
     const int e0 = S.rank * ne;
 
+    const bool tp_prof = prof_ && prefill && (S.rank == 0);
     if (!b.is_moe) {
+      double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       const int hid_n = kDenseHidden / C_;
       run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
       k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * hid_n);
       run_mat_bf16(S, b.ffn_down, S.ff_hid_bf16, S.part, rows, prefill);
+      if (tp_prof) { q.wait_and_throw(); prof_acc_.dense_ffn += prof_now_ms() - pt0; }
       return;
     }
+    double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
 
     if (router_bf16_) {
       run_mat_bf16(S, b.router_hi, S.skip_bf16, S.r_logits, rows, prefill);
@@ -3893,9 +5376,11 @@ class TpModel final : public TpStepModel {
       k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
     }
     k_route_top10(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, rows);
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_router += t1 - pt0; pt0 = t1; }
     run_mat_bf16(S, b.ffn_latent_down, S.skip_bf16, S.z, rows, prefill);
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_lat_dn += t1 - pt0; pt0 = t1; }
 
-    if (rows <= 4) {
+    if (rows <= ep_decode_max_rows_) {
       if (b.exp_up.iq_fmt == 1) {
         k_ep_decode_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.z, S.exp_hid, rows, e0, ne);
       } else if (b.exp_up.iq_fmt == 3) {
@@ -3920,37 +5405,80 @@ class TpModel final : public TpStepModel {
       } else {
         k_ep_decode<false, false>(q, b.exp_down, S.r_ids, nullptr, S.exp_hid, nullptr, S.exp_val, rows, e0, ne);
       }
+    } else if (prefill && expert_a8_ && rows >= 32 && b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 &&
+               b.exp_up.mxfp4 && b.exp_down.mxfp4) {
+      k_quant_latent_g32(q, S.z, S.z_q8, S.z_sc, rows);
+      k_ep_bin_a8(q, S.r_ids, S.exp_bins, S.exp_routes, rows, e0, ne);
+      k_gather_latent_a8(q, S.exp_bins, S.exp_routes, S.z_q8, S.z_sc, S.z_sorted_q8, S.z_sorted_sc, rows);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
+      auto *hid_q8 = reinterpret_cast<int8_t *>(S.exp_hid);
+      k_ep_mxfp4_prefill_a8_up(q, b.exp_up, S.exp_bins, rows, ne, S.z_sorted_q8, S.z_sorted_sc, hid_q8, S.exp_hid_sc);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
+      k_ep_mxfp4_prefill_a8_down(q, b.exp_down, S.exp_bins, S.exp_routes, rows, ne, hid_q8, S.exp_hid_sc, S.exp_val);
     } else {
-      k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
-      if (b.exp_up.iq_fmt == 1) {
-        k_ep_call16_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z,
-                          S.exp_hid);
-      } else if (b.exp_up.iq_fmt == 3) {
-        k_ep_call16_iq2s_up(q, b.exp_up.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-      } else if (b.exp_up.iq_fmt == 4) {
-        k_ep_call16_iq3s_up(q, b.exp_up.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-      } else if (b.exp_up.mxfp4) {
-        k_ep_call16<true, true>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+      const bool up_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_up.iq_fmt == 3 || b.exp_up.iq_fmt == 4);
+      const bool dn_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_down.iq_fmt == 3 || b.exp_down.iq_fmt == 4);
+      if (up_iq_xmx) {
+        k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
+        if (b.exp_up.iq_fmt == 3) {
+          k_ep_prefill_iq_xmx<true, false>(q, b.exp_up.iq_blocks, nullptr, S.iq2s_grid_d, S.exp_bins, rows, ne, S.z,
+                                           nullptr, S.exp_hid, nullptr);
+        } else {
+          k_ep_prefill_iq_xmx<true, true>(q, b.exp_up.iq_blocks, S.iq3s_grid_d, nullptr, S.exp_bins, rows, ne, S.z,
+                                          nullptr, S.exp_hid, nullptr);
+        }
       } else {
-        k_ep_call16<true, false>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+        k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
+        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
+        if (b.exp_up.iq_fmt == 1) {
+          k_ep_call16_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows, e0, ne,
+                            S.z, S.exp_hid);
+        } else if (b.exp_up.iq_fmt == 3) {
+          k_ep_call16_iq2s_up(q, b.exp_up.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
+        } else if (b.exp_up.iq_fmt == 4) {
+          k_ep_call16_iq3s_up(q, b.exp_up.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
+        } else if (b.exp_up.mxfp4) {
+          k_ep_call16<true, true>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+        } else {
+          k_ep_call16<true, false>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+        }
       }
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
 
-      if (b.exp_down.iq_fmt == 1) {
-        k_ep_call16_iq2xxs_down(q, b.exp_down.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows, e0,
-                                ne, S.exp_hid, S.exp_val);
-      } else if (b.exp_down.iq_fmt == 3) {
-        k_ep_call16_iq_down(q, b.exp_down.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                            S.exp_val);
-      } else if (b.exp_down.iq_fmt == 4) {
-        k_ep_call16_iq3s_down(q, b.exp_down.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                              S.exp_val);
-      } else if (b.exp_down.mxfp4) {
-        k_ep_call16<false, true>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+      if (dn_iq_xmx) {
+        if (!up_iq_xmx)
+          k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
+        if (b.exp_down.iq_fmt == 3) {
+          k_ep_prefill_iq_xmx<false, false>(q, b.exp_down.iq_blocks, nullptr, S.iq2s_grid_d, S.exp_bins, rows, ne,
+                                            nullptr, S.exp_hid, nullptr, S.exp_val);
+        } else {
+          k_ep_prefill_iq_xmx<false, true>(q, b.exp_down.iq_blocks, S.iq3s_grid_d, nullptr, S.exp_bins, rows, ne,
+                                           nullptr, S.exp_hid, nullptr, S.exp_val);
+        }
       } else {
-        k_ep_call16<false, false>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+        if (up_iq_xmx)
+          k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
+        if (b.exp_down.iq_fmt == 1) {
+          k_ep_call16_iq2xxs_down(q, b.exp_down.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows,
+                                  e0, ne, S.exp_hid, S.exp_val);
+        } else if (b.exp_down.iq_fmt == 3) {
+          k_ep_call16_iq_down(q, b.exp_down.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
+                              S.exp_val);
+        } else if (b.exp_down.iq_fmt == 4) {
+          k_ep_call16_iq3s_down(q, b.exp_down.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
+                                S.exp_val);
+        } else if (b.exp_down.mxfp4) {
+          k_ep_call16<false, true>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
+                                   S.exp_val);
+        } else {
+          k_ep_call16<false, false>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
+                                    S.exp_val);
+        }
       }
     }
 
+    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_dn += t1 - pt0; pt0 = t1; }
     const int sh_n = kExpHidden / C_;
     run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
     k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * sh_n);
@@ -3960,13 +5488,15 @@ class TpModel final : public TpStepModel {
       k_ep_reduce_local(q, S.r_ids, S.r_weights, S.exp_val, S.part, kMoeArN, kDim, 1, e0, ne);
     } else {
       run_mat_bf16(S, b.ffn_down, S.ff_hid_bf16, S.y_shexp, rows, prefill);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_shared += t1 - pt0; pt0 = t1; }
       k_ep_reduce_local(q, S.r_ids, S.r_weights, S.exp_val, S.reduced, kLatent, 0, rows, e0, ne);
       k_pack_moe_part(q, S.y_shexp, S.reduced, S.part, rows);
+      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_red_pack += t1 - pt0; }
     }
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
-                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap) {
+                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0) {
     if (graph_mode) {
       for (int c = 0; c < C_; ++c)
         k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
@@ -3979,12 +5509,14 @@ class TpModel final : public TpStepModel {
       for (int c = 0; c < C_; ++c) {
         if (smap)
           submit_card_block_multi(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
-                                  *smap, pre_read_done);
+                                  *smap, pre_read_done, gdp_verify_tape, graph_mode, idx_bucket, sparse_mask);
         else
           submit_card_block(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
                             slot, pos, rows, prefill, graph_mode, idx_bucket, pre_read_done, gdp_verify_tape);
       }
+      double ar_t0 = (prof_ && prefill && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
       allreduce(rows, kDim);
+      if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
       const bool has_ffn = cs_[0].blocks[static_cast<size_t>(i)].has_ffn;
       const bool is_moe = cs_[0].blocks[static_cast<size_t>(i)].is_moe;
       const bool has_next = (i + 1 < 40);
@@ -3999,13 +5531,15 @@ class TpModel final : public TpStepModel {
                                              b.ffn_norm, S.x_bf16, rows);
         } else if (has_next) {
           auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+          float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+          float *ns_f32 = router_bf16_ ? nullptr : S.skip;
           if (next_is_moe)
             k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                  nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nb.hc_moe_read,
-                                                  nb.ffn_pre_exp_norm, S.skip, S.skip_bf16, rows);
+                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                  nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
           else
             k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                   nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nullptr, nullptr,
+                                                   nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
                                                    nullptr, nullptr, rows);
         } else if (fuse_head_here) {
           k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
@@ -4017,6 +5551,7 @@ class TpModel final : public TpStepModel {
             k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
       }
+      if (prof_ && prefill && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
       if (!has_ffn && fuse_head_here)
         head_pre_read = true;
       if (!has_ffn) {
@@ -4026,33 +5561,42 @@ class TpModel final : public TpStepModel {
       for (int c = 0; c < C_; ++c)
         submit_card_ffn_pre(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)], rows,
                             prefill);
-      allreduce(rows, is_moe ? kMoeArN : kDim);
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &b = S.blocks[static_cast<size_t>(i)];
-        if (is_moe) {
+      double ar2_t0 = (prof_ && prefill && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+      allreduce(rows, is_moe ? (rows == 1 ? (kDim + kLatent) : kMoeArN) : kDim);
+      if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
+      if (is_moe) {
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
+          auto &b = S.blocks[static_cast<size_t>(i)];
           k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
           run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
         }
+        if (prof_ && prefill && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
+      }
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        auto &b = S.blocks[static_cast<size_t>(i)];
         float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
         if (has_next) {
           auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+          float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+          float *ns_f32 = router_bf16_ ? nullptr : S.skip;
           if (!is_moe && !next_is_moe)
             k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
-                                                   nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nullptr, nullptr,
+                                                   nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
                                                    nullptr, nullptr, rows);
           else if (!is_moe && next_is_moe)
             k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
-                                                  nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nb.hc_moe_read,
-                                                  nb.ffn_pre_exp_norm, S.skip, S.skip_bf16, rows);
+                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                  nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
           else if (is_moe && !next_is_moe)
             k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
-                                                  nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nullptr, nullptr,
+                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
                                                   nullptr, nullptr, rows);
           else
             k_write_streams_and_next<true, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
-                                                 nb.hc_attn_read, nb.attn_norm, S.x, S.x_bf16, nb.hc_moe_read,
-                                                 nb.ffn_pre_exp_norm, S.skip, S.skip_bf16, rows);
+                                                 nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                 nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
         } else if (fuse_head_here) {
           if (is_moe)
             k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
@@ -4072,6 +5616,7 @@ class TpModel final : public TpStepModel {
             k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
       }
+      if (prof_ && prefill && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       capture_block_taps(i, rows, prefill);
     }
 
@@ -4093,6 +5638,7 @@ class TpModel final : public TpStepModel {
           k_read_streams_rms_bf16(*S.q, st, S.hc_head_read, S.output_norm, nullptr, S.head_x_bf16, hrows);
         }
         run_mat_bf16(S, S.lm_head, S.head_x_bf16, S.logits_d, hrows, false);
+        k_pick_rows(*S.q, S.logits_d, hrows, vpc_, S.pick_scratch, S.winners_d);
       }
     }
   }
@@ -4103,7 +5649,7 @@ class TpModel final : public TpStepModel {
     stage_tokens_host(tokens, rows);
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(S.emb_d, emb_host_.data(), size_t(rows) * kDim * sizeof(uint16_t)).wait_and_throw();
+      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(rows) * kDim * sizeof(uint16_t)).wait_and_throw();
     }
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -4221,7 +5767,7 @@ class TpModel final : public TpStepModel {
         submit_card_ffn_pre(S, b, 1, false);
       }
       // 2. MTP MoE AllReduce + latent_up + residual add + shared_head_norm + lm_head
-      allreduce(1, kMoeArN);
+      allreduce(1, kDim + kLatent);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         auto &b = S.mtp_blk;
@@ -4231,12 +5777,16 @@ class TpModel final : public TpStepModel {
         k_rms_f32_to_f32_bf16(*S.q, S.mtp_res, S.mtp_head_norm, S.mtp_rec, S.head_x_bf16, 1);
         run_mat_bf16(S, S.lm_head, S.head_x_bf16, S.logits_d, 1, false);
       }
+      winners_ready_rows_ = 0;
+      cached_picks_rows_ = 0;
       merge_picks(1, &token);
       res.push_back(token);
     }
     if (!res.empty())
       draft_time_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
     return res;
   }
 
@@ -4249,26 +5799,33 @@ class TpModel final : public TpStepModel {
       k_read_streams_rms_bf16(*S.q, S.streams + size_t(pending_row_) * kDim * 3, S.hc_head_read, S.output_norm,
                               nullptr, S.head_x_bf16, 1);
       run_mat_bf16(S, S.lm_head, S.head_x_bf16, S.logits_d, 1, false);
+      k_pick_rows(*S.q, S.logits_d, 1, vpc_, S.pick_scratch, S.winners_d);
     }
     last_rows_ = 1;
     logits_ready_ = true;
+    winners_ready_rows_ = 1;
+    cached_picks_rows_ = 0;
   }
 
   void merge_picks_with_max(int rows, int32_t *out, float *max_out) {
-    std::vector<std::vector<Winner>> host_w(static_cast<size_t>(C_), std::vector<Winner>(static_cast<size_t>(rows)));
-    for (int c = 0; c < C_; ++c) {
-      auto &S = cs_[static_cast<size_t>(c)];
-      k_pick_rows(*S.q, S.logits_d, rows, vpc_, S.pick_scratch, S.winners_d);
+    if (winners_ready_rows_ < rows) {
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        k_pick_rows(*S.q, S.logits_d, rows, vpc_, S.pick_scratch, S.winners_d);
+      }
+      winners_ready_rows_ = rows;
     }
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(host_w[static_cast<size_t>(c)].data(), S.winners_d, size_t(rows) * sizeof(Winner)).wait_and_throw();
+      S.q->memcpy(S.winners_host, S.winners_d, size_t(rows) * sizeof(Winner));
     }
+    for (int c = 0; c < C_; ++c)
+      cs_[static_cast<size_t>(c)].q->wait_and_throw();
     for (int r = 0; r < rows; ++r) {
       float best_v = -std::numeric_limits<float>::infinity();
       int32_t best_id = -1;
       for (int c = 0; c < C_; ++c) {
-        const Winner &w = host_w[static_cast<size_t>(c)][static_cast<size_t>(r)];
+        const Winner &w = cs_[static_cast<size_t>(c)].winners_host[r];
         ensure(w.id >= 0, "non-finite logit");
         const int32_t gid = c * vpc_ + w.id;
         if (w.score > best_v || (w.score == best_v && (best_id < 0 || gid < best_id))) {
@@ -4560,10 +6117,53 @@ class TpModel final : public TpStepModel {
       load_mtp_gguf_exp(false, rptr("ffn_down_exps.weight"));
     }
     has_mtp_ = true;
-    ensure_verify_tapes();
+    ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? arch::nemochonk::kMaxMultiVerifyRows : 4);
   }
 
   // ---------- Pack loader (nemochonk-{mxfp4,iq}-v1: trunk.safetensors + 28x experts-{mxfp4,iq}-L*.safetensors) ----------
+  // On-load INT4 g128 RTN lm_head for DBlaze-2 drafter only (target verify lm_head stays exact INT8!)
+  void pack_and_upload_w4_head(CardState &S, const uint16_t *bf16_rows, int n, int k) {
+    ensure((n % 16) == 0 && (k % kernels::kW4Group) == 0, "w4 draft lm_head shape must align to 16 x 128");
+    const size_t words_per_row = static_cast<size_t>(k / 8);
+    const size_t groups_per_row = static_cast<size_t>(k / kernels::kW4Group);
+    std::vector<uint32_t> ctw(static_cast<size_t>(n) * words_per_row);
+    std::vector<uint16_t> cts(static_cast<size_t>(n) * groups_per_row);
+    const int nthr = std::min<int>(8, std::max<int>(1, env_int("XEN_NEMO_LOAD_THREADS", 12, 1, 40) / std::max(1, C_)));
+    std::vector<std::future<void>> futs;
+    const int chunk_rows = ((n / nthr) + 15) / 16 * 16;
+    for (int r0 = 0; r0 < n; r0 += chunk_rows) {
+      const int r1 = std::min(n, r0 + chunk_rows);
+      futs.push_back(std::async(std::launch::async, [&, r0, r1]() {
+        for (int r = r0; r < r1; ++r) {
+          kernels::quantize_w4_row(bf16_rows + static_cast<size_t>(r) * k, k,
+                                   ctw.data() + static_cast<size_t>(r) * words_per_row,
+                                   cts.data() + static_cast<size_t>(r) * groups_per_row, /*mse=*/false);
+        }
+      }));
+    }
+    for (auto &f : futs) f.get();
+    const size_t code_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) / 2;
+    const size_t scale_elems = static_cast<size_t>(k / kernels::kW4Group) * static_cast<size_t>(n);
+    std::vector<uint8_t> packed(code_bytes);
+    std::vector<uint16_t> scales(scale_elems);
+    futs.clear();
+    futs.push_back(std::async(std::launch::async, [&]() {
+      kernels::ct_to_gptq_scales(cts.data(), n, k, scales.data());
+    }));
+    for (int r0 = 0; r0 < n; r0 += chunk_rows) {
+      const int r1 = std::min(n, r0 + chunk_rows);
+      futs.push_back(std::async(std::launch::async, [&, r0, r1]() {
+        kernels::pack_w4_ct_rows(ctw.data(), n, k, r0, r1, packed.data());
+      }));
+    }
+    for (auto &f : futs) f.get();
+    S.df_head_w4_codes = S.alloc<uint8_t>(code_bytes);
+    S.df_head_w4_scales = S.alloc<sycl::half>(scale_elems);
+    S.q->memcpy(S.df_head_w4_codes, packed.data(), code_bytes);
+    S.q->memcpy(S.df_head_w4_scales, scales.data(), scale_elems * sizeof(uint16_t));
+    S.q->wait_and_throw();
+  }
+
   void load_pack_weights(const std::string &dir, bool use_int8, bool use_int8_full) {
     SafetensorsFile trunk((std::filesystem::path(dir) / "trunk.safetensors").string());
     is_mixed_pack_ = false;
@@ -4966,6 +6566,9 @@ class TpModel final : public TpStepModel {
           std::vector<uint16_t> shard(size_t(vpc_) * kDim);
           decode_q8_0_rows_to_bf16(ow.ptr, c * vpc_, vpc_, kDim, shard.data());
           pack_and_upload_mat(S, shard.data(), vpc_, kDim, use_int8, S.lm_head);
+          if (dflash_head_w4_) {
+            pack_and_upload_w4_head(S, shard.data(), vpc_, kDim);
+          }
         }));
       }
       for (auto &f : hfuts) f.get();
@@ -5219,8 +6822,12 @@ class TpModel final : public TpStepModel {
         std::vector<std::future<void>> hfuts;
         for (int c = 0; c < C_; ++c) {
           hfuts.push_back(std::async(std::launch::async, [&, c]() {
-            pack_and_upload_mat(cs_[static_cast<size_t>(c)], bf_ptr + size_t(c) * vpc_ * kDim, vpc_, kDim, use_int8,
-                                cs_[static_cast<size_t>(c)].lm_head);
+            auto &S = cs_[static_cast<size_t>(c)];
+            const uint16_t *wptr = bf_ptr + size_t(c) * vpc_ * kDim;
+            pack_and_upload_mat(S, wptr, vpc_, kDim, use_int8, S.lm_head);
+            if (dflash_head_w4_) {
+              pack_and_upload_w4_head(S, wptr, vpc_, kDim);
+            }
           }));
         }
         for (auto &f : hfuts) f.get();
@@ -5236,16 +6843,14 @@ public:
         kv_mode_(cfg.kv),
         graphs_on_(cfg.graphs),
         copy_lookup_(cfg.copy_lookup),
-        slot_pos_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots)), 0) {
+        slot_pos_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots)), 0),
+        tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots))) {
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");
     ensure(arch::nemochonk::context_supported(ctx_, 128), "unsupported context");
     is_pack_ = std::filesystem::exists(std::filesystem::path(cfg.dir) / "trunk.safetensors");
     model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
-    batch_ = env_int("XEN_NEMO_BATCH", C_ == 1 ? 128 : 512, 1, 1024);
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
-    dsa_tile_ = (ctx_ > 262144) ? 16 : std::min(batch_, kDsaSeg);
-    copy_max_rows_ = std::min(16, batch_);
     max_head_rows_ = std::max({num_slots_, 16});
 
     const bool use_int8 = env_flag("XEN_NEMO_INT8", true);
@@ -5259,12 +6864,28 @@ public:
     mxfp4_fallback_ = env_flag("XEN_NEMO_MXFP4_FALLBACK", true);
     wire_i8_ = (C_ == 2 || C_ == 4) && env_flag("XEN_NEMO_WIRE_I8", true);
     wire_bf16_ = (C_ > 1) && (wire_i8_ || env_flag("XEN_NEMO_WIRE_BF16", true));
+    expert_a8_ = env_flag("XEN_NEMO_EXPERT_A8", true);
     gpu_sample_on_ = env_flag("XEN_NEMO_GPU_SAMPLE", true);
+    dsa_xmx_ = env_flag("XEN_NEMO_DSA_XMX", true);
+    gdp_xmx_ = env_flag("XEN_NEMO_GDP_XMX", true);
+    iq_xmx_on_ = env_flag("XEN_NEMO_IQ_XMX", true);
+    dflash_head_w4_ = !cfg.dflash_dir.empty() && (cfg.dflash_dense_bytes == 4) &&
+                      env_flag("XEN_NEMO_DRAFTER_HEAD_W4", true);
+    ep_decode_max_rows_ = env_int("XEN_NEMO_EP_DECODE_MAX", 4, 1, 16);
 
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     std::vector<size_t> ranks(static_cast<size_t>(C_));
     std::iota(ranks.begin(), ranks.end(), 0);
     fab_ = std::make_unique<Fabric>(*loader_, ranks, /*profiling=*/false);
+
+    const uint64_t card0_vram = fab_->device(0).get_info<sycl::info::device::global_mem_size>();
+    const bool b70_b4096_ok = (card0_vram >= (28ull << 30)) &&
+                              (C_ >= 4 || (num_slots_ == 1 && ctx_ <= 262144 && kv_mode_ != arch::nemochonk::KvMode::fp16));
+    const int def_batch = (C_ == 1) ? 128 : (b70_b4096_ok ? 4096 : (card0_vram >= (28ull << 30) ? 2048 : 512));
+    batch_ = env_int("XEN_NEMO_BATCH", def_batch, 1, 4096);
+    const int max_dsa_tile = (ctx_ > 262144) ? 16 : ((card0_vram >= (28ull << 30) && dsa_xmx_) ? 256 : kDsaSeg);
+    dsa_tile_ = std::min(batch_, max_dsa_tile);
+    copy_max_rows_ = std::min(16, batch_);
 
     cs_.clear();
     for (int c = 0; c < C_; ++c)
@@ -5304,7 +6925,12 @@ public:
         S.q->memset(S.wire_err, 0, 64 * sizeof(uint32_t));
       }
 
-      S.pos_d = S.alloc<int32_t>(4);
+      S.pos_d = S.alloc<int32_t>(arch::nemochonk::kMaxSlots);
+      S.tree_parent_d = S.alloc<int32_t>(kMaxTreeVerifyRows);
+      S.tree_mask_d = S.alloc<uint32_t>(kMaxTreeVerifyRows);
+      build_tree_masks(nullptr, kMaxTreeVerifyRows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
+      S.q->memcpy(S.tree_parent_d, tree_parent_h_.data(), kMaxTreeVerifyRows * sizeof(int32_t));
+      S.q->memcpy(S.tree_mask_d, tree_mask_h_.data(), kMaxTreeVerifyRows * sizeof(uint32_t));
       S.emb_d = S.alloc<bf16>(size_t(batch_) * kDim);
       S.streams = S.alloc<float>(size_t(batch_) * kDim * 3);
       S.x = S.alloc<float>(size_t(batch_) * kDim);
@@ -5334,8 +6960,14 @@ public:
       S.r_ids = S.alloc<int>(size_t(batch_) * kRoutes);
       S.r_weights = S.alloc<float>(size_t(batch_) * kRoutes);
       S.z = S.alloc<float>(size_t(batch_) * kLatent);
-      S.exp_bins = S.alloc<int>(1 + size_t(batch_) * kRoutes * 16);
+      S.z_q8 = S.alloc<int8_t>(size_t(batch_) * kLatent);
+      S.z_sc = S.alloc<float>(size_t(batch_) * (kLatent / 32));
+      S.z_sorted_q8 = S.alloc<int8_t>(size_t(batch_) * kRoutes * kLatent);
+      S.z_sorted_sc = S.alloc<float>(size_t(batch_) * kRoutes * (kLatent / 32) + 32);
+      S.exp_bins = S.alloc<int>(4 + size_t(batch_) * kRoutes * 16);
+      S.exp_routes = S.alloc<int>(size_t(batch_) * kRoutes);
       S.exp_hid = S.alloc<bf16>(size_t(batch_) * kRoutes * kExpHidden);
+      S.exp_hid_sc = S.alloc<float>(size_t(batch_) * kRoutes * (kExpHidden / 32) + 32);
       S.exp_val = S.alloc<float>(size_t(batch_) * kRoutes * kLatent);
 
       S.gdp_qkvg = S.alloc<float>(size_t(batch_) * gdp_qkvg_n);
@@ -5346,6 +6978,16 @@ public:
       S.gdp_gram = S.alloc<float>(gdp_gram_n);
       S.gdp_res = S.alloc<float>(size_t(batch_) * lh_gdp * kGdpVal);
       S.gdp_res_bf16 = S.alloc<bf16>(size_t(batch_) * lh_gdp * kGdpVal);
+      if (gdp_xmx_) {
+        const size_t g_units = kernels::nemo_gdp::max_units(std::min(batch_, 512), lh_gdp);
+        S.gdp_xmx.wk = S.alloc<bf16>(g_units * kernels::nemo_gdp::kSteps * kernels::nemo_gdp::kKeyDim);
+        S.gdp_xmx.qg = S.alloc<bf16>(g_units * kernels::nemo_gdp::kChunk * kernels::nemo_gdp::kKeyDim);
+        S.gdp_xmx.kt = S.alloc<bf16>(g_units * kernels::nemo_gdp::kSteps * kernels::nemo_gdp::kKeyDim);
+        S.gdp_xmx.kt_lo = S.alloc<bf16>(g_units * kernels::nemo_gdp::kSteps * kernels::nemo_gdp::kKeyDim);
+        S.gdp_xmx.mt = S.alloc<bf16>(g_units * kernels::nemo_gdp::kChunk * kernels::nemo_gdp::kSteps);
+        S.gdp_xmx.uv = S.alloc<float>(g_units * kernels::nemo_gdp::kValDim * kernels::nemo_gdp::kSteps);
+        S.gdp_xmx.gcv = S.alloc<float>(g_units);
+      }
 
       S.dsa_q = S.alloc<float>(size_t(batch_) * lh_dsa * kDsaDim);
       S.dsa_k = S.alloc<float>(size_t(batch_) * kDsaDim);
@@ -5357,6 +6999,8 @@ public:
       S.dsa_idx_q = S.alloc<float>(size_t(batch_) * kIdxHeads * kIdxDim);
       S.dsa_hw = S.alloc<float>(size_t(batch_) * kIdxHeads);
       S.dsa_ranks = S.alloc<uint32_t>(size_t(dsa_tile_) * ctx_);
+      if (dsa_xmx_)
+        S.dsa_bm = S.alloc<uint32_t>(size_t(dsa_tile_) * static_cast<size_t>((ctx_ + 15) / 16));
       S.dsa_sel = S.alloc<int32_t>(size_t(dsa_tile_) * (kDsaTop + 1));
 
       S.head_x_f32 = S.alloc<float>(size_t(max_head_rows_) * kDim);
@@ -5364,6 +7008,8 @@ public:
       S.logits_d = S.alloc<float>(size_t(max_head_rows_) * vpc_);
       S.pick_scratch = S.alloc<int>(size_t(max_head_rows_) * (vpc_ / 256));
       S.winners_d = S.alloc<Winner>(static_cast<size_t>(max_head_rows_));
+      S.winners_host = static_cast<Winner *>(fab_->alloc_host(size_t(max_head_rows_) * sizeof(Winner)));
+      ensure(S.winners_host != nullptr, "winners_host alloc_host failed");
     }
 
     if (C_ > 1) {
@@ -5397,12 +7043,25 @@ public:
     for (int i = 0; i < 40; ++i) { if (cs_[0].blocks[static_cast<size_t>(i)].is_dsa) ++n_dsa; else ++n_gdp; }
     ensure(n_dsa == 8 && n_gdp == 32, "expected exactly 8 DSA and 32 GDP blocks");
     ensure(emb_table_ != nullptr, "missing token_embd.weight");
-    emb_host_.resize(size_t(batch_) * kDim);
+    emb_host_pinned_ = static_cast<uint16_t *>(fab_->alloc_host(size_t(batch_) * kDim * sizeof(uint16_t)));
+    pos_host_pinned_ = static_cast<int32_t *>(fab_->alloc_host(4 * sizeof(int32_t)));
+    ensure(emb_host_pinned_ != nullptr && pos_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
 
     cap_tap_of_.fill(-1);
     for (int j = 0; j < 5; ++j)
       cap_tap_of_[static_cast<size_t>(kDefaultTapLayers[static_cast<size_t>(j)])] = j;
     dflash_feat_of_.fill(-1);
+    {
+      const char *md = std::getenv("XEN_NEMO_MULTI_DRAFT");
+      if (md && md[0] == '0' && md[1] == '\0') {
+        multi_draft_cap_ = 0;
+      } else {
+        multi_draft_cap_ =
+            env_int("XEN_NEMO_MULTI_DRAFT_CAP", arch::nemochonk::kMaxMultiVerifyRows, 0,
+                    arch::nemochonk::kMaxMultiVerifyRows);
+      }
+      multi_graphs_on_ = graphs_on_ && (env_int("XEN_NEMO_MULTI_GRAPHS", 1, 0, 1) != 0);
+    }
 
     if (!cfg.dflash_dir.empty()) {
       ensure_verify_tapes(16);
@@ -5422,8 +7081,19 @@ public:
       dop.prefill_rows = batch_;
       dop.ctx_defer = cfg.dflash_defer;
       dop.conf_cut = cfg.dflash_cut;
-      dop.tree = 0; // clean chain drafting across 32 GDP recurrent layers
+      dflash_tree_on_ = (cfg.dflash_tree > 0);
+      dop.tree = dflash_tree_on_ ? std::clamp(cfg.dflash_tree, 1, kMaxTreeVerifyRows - 1) : 0;
+      dop.tree_cut = dflash_tree_on_ ? cfg.dflash_cut : 0.0;
+      dop.tree_seqs = 1;
+      if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
+        const double tv = std::atof(te);
+        if (tv > 0.0 && tv <= 10.0) dop.tree_temp = tv;
+      }
       dop.wide = 1; // enables block_size up to 16 (draft depth 1..15)
+      dop.tree_wide = dflash_tree_on_
+                          ? std::clamp(cfg.dflash_tree_wide > 0 ? cfg.dflash_tree_wide : dop.tree, 1,
+                                       kMaxTreeVerifyRows - 1)
+                          : 15;
       dop.tree_noise = arch::tree_noise_of(cfg.dflash_tree_noise);
       dop.profile = (std::getenv("XEN_DFLASH_PROF") != nullptr);
 
@@ -5436,9 +7106,13 @@ public:
         auto &S = cs_[static_cast<size_t>(c)];
         tg.embed.push_back(emb_pinned_);
         arch::LmMat lm;
-        lm.d = kernels::DenseWeights{S.lm_head.data, S.lm_head.scale,
-                                     S.lm_head.i8 ? kernels::DenseKind::i8 : kernels::DenseKind::bf16,
-                                     S.lm_head.np, S.lm_head.k};
+        if (S.df_head_w4_codes && S.df_head_w4_scales) {
+          lm.w4 = kernels::W4Mat{S.df_head_w4_codes, S.df_head_w4_scales, S.lm_head.np, S.lm_head.k};
+        } else {
+          lm.d = kernels::DenseWeights{S.lm_head.data, S.lm_head.scale,
+                                       S.lm_head.i8 ? kernels::DenseKind::i8 : kernels::DenseKind::bf16,
+                                       S.lm_head.np, S.lm_head.k};
+        }
         lm.n = S.lm_head.np;
         lm.k = S.lm_head.k;
         tg.lm.push_back(std::move(lm));
@@ -5458,8 +7132,12 @@ public:
       }
       ensure(nf == static_cast<int>(dflash_->config().target_layers.size()) && nf > 0,
              "DBlaze-2 drafter target_layer_ids failed to map onto NemoChonk blocks 0..39");
-      const int max_d = dflash_->max_depth();
-      dflash_depth_ = (cfg.dflash_depth > 0) ? std::min(cfg.dflash_depth, max_d) : max_d;
+      const int max_d = std::min(dflash_->max_depth(), kMaxTreeVerifyRows - 1);
+      if (dflash_tree_on_) {
+        dflash_depth_ = std::min(dop.tree_wide, max_d);
+      } else {
+        dflash_depth_ = (cfg.dflash_depth > 0) ? std::min(cfg.dflash_depth, max_d) : max_d;
+      }
 
       // Allocate DFlash prefill_ctx scratch & PairRowsWire mailboxes
       const int df_hkv_local = dflash_->config().kv_heads / C_;
@@ -5504,10 +7182,12 @@ public:
             arch::DFlash::Lend{S.x_bf16, S.skip_bf16, S.part, S.df_ykv, C_ > 1 ? &S.df_pf_wire : nullptr, nullptr, 0};
       }
       std::fprintf(stderr,
-                   "NemoChonk TP%d DBlaze-2 drafter ready: dir=%s layers=%d block=%d depth=%d taps=%d dense_bytes=%d "
-                   "cut=%.3f card0_mib=%.1f\n",
-                   C_, cfg.dflash_dir.c_str(), dflash_->config().layers, dflash_->config().block, dflash_depth_, nf,
-                   dop.dense_bytes, dop.conf_cut, double(dflash_->card_bytes(0)) / (1024.0 * 1024.0));
+                   "NemoChonk TP%d DBlaze-2 drafter ready: dir=%s layers=%d block=%d depth=%d tree=%d(wide=%d,temp=%.2f) "
+                   "taps=%d dense_bytes=%d head_w4=%d cut=%.3f card0_mib=%.1f\n",
+                   C_, cfg.dflash_dir.c_str(), dflash_->config().layers, dflash_->config().block, dflash_depth_,
+                   dop.tree, dop.tree_wide, dop.tree_temp > 0 ? dop.tree_temp : 1.0, nf, dop.dense_bytes,
+                   dflash_head_w4_ ? 1 : 0, dflash_tree_on_ ? dop.tree_cut : dop.conf_cut,
+                   double(dflash_->card_bytes(0)) / (1024.0 * 1024.0));
     } else if (!cfg.mtp.empty()) {
       load_mtp_sidecar(cfg.mtp, use_int8, use_int8_full);
       set_depth(cfg.mtp_depth > 0 ? cfg.mtp_depth : 3);
@@ -5547,22 +7227,39 @@ public:
       exp_str = "int4";
     const char *wire_str = C_ == 1 ? "none" : (wire_i8_ ? "i8" : (wire_bf16_ ? "bf16" : "fp32"));
     std::fprintf(stderr,
-                 "NemoChonk TP%d/EP%d v1.4.2-rc2 ready: format=%s experts=%s(proj:mxfp4=%d,iq3s=%d,iq2s=%d,iq2xxs=%d,i4=%d) "
-                 "kv=%s ctx=%d slots=%d mtp=%d(depth=%d) copy=%d gpusample=%d graphs=%d router_bf16=%d wire=%s\n",
+                 "NemoChonk TP%d/EP%d v1.4.3 ready: format=%s experts=%s(proj:mxfp4=%d,iq3s=%d,iq2s=%d,iq2xxs=%d,i4=%d) "
+                 "kv=%s ctx=%d slots=%d batch=%d exp_a8=%d iq_xmx=%d mtp=%d(depth=%d) copy=%d gpusample=%d graphs=%d router_bf16=%d wire=%s\n",
                  C_, C_, fmt_str, exp_str.c_str(), mxfp4_tensors_.load(), iq3s_tensors_.load(), iq2s_tensors_.load(),
                  iq2xxs_tensors_.load(), i4_tensors_.load(),
-                 kv_str, ctx_, num_slots_, has_mtp_ ? 1 : 0, depth_, copy_lookup_ ? 1 : 0, gpu_sample_on_ ? 1 : 0,
-                 graphs_on_ ? 1 : 0, router_bf16_ ? 1 : 0, wire_str);
+                 kv_str, ctx_, num_slots_, batch_, expert_a8_ ? 1 : 0, iq_xmx_on_ ? 1 : 0, has_mtp_ ? 1 : 0, depth_,
+                 copy_lookup_ ? 1 : 0, gpu_sample_on_ ? 1 : 0, graphs_on_ ? 1 : 0, router_bf16_ ? 1 : 0, wire_str);
   }
 
   ~TpModel() override {
+    if (dflash_ && dflash_->stage_passes() > 0) {
+      const int np = dflash_->stage_passes();
+      const double *ms = dflash_->stage_ms();
+      const char *const *nm = arch::DFlash::stage_names();
+      double tot = 0.0;
+      for (int i = 0; i < arch::DFlash::kStages; ++i) tot += ms[i];
+      std::fprintf(stderr, "DBlaze-2 XEN_DFLASH_PROF (%d passes, total %.3f ms/pass):\n", np, tot / np);
+      for (int i = 0; i < arch::DFlash::kStages; ++i)
+        std::fprintf(stderr, "  [%d] %-28s %.3f ms/pass (%.1f%%)\n", i, nm[i], ms[i] / np, tot > 0 ? 100.0 * ms[i] / tot : 0.0);
+    }
     if (vision_q_) { vision_q_->wait(); vision_q_.reset(); }
     graphs_.clear();
+    multi_graphs_.clear();
     dflash_.reset();
     cands_.reset();
     gpu_sampler_.free_all();
-    for (auto &S : cs_)
-      S.free_all();
+    for (auto &s : cs_) {
+      s.free_all();
+      if (fab_ && s.winners_host) { fab_->release(s.winners_host); s.winners_host = nullptr; }
+    }
+    if (fab_) {
+      if (emb_host_pinned_) { fab_->release(emb_host_pinned_); emb_host_pinned_ = nullptr; }
+      if (pos_host_pinned_) { fab_->release(pos_host_pinned_); pos_host_pinned_ = nullptr; }
+    }
   }
 
   // ---------- TpStepModel extensions ----------
@@ -5597,6 +7294,7 @@ public:
       for (int c = 0; c < C_; ++c)
         cs_[static_cast<size_t>(c)].q->wait_and_throw();
       graphs_.clear();
+      multi_graphs_.clear();
     }
     cap_on_ = on;
     cap_rows_ = 0;
@@ -5667,14 +7365,24 @@ public:
   int64_t capacity() const override { return ctx_; }
   int64_t vocab() const override { return kVocab; }
   int max_rows() const override {
+    const int multi_r = (num_slots_ > 1 && multi_draft_cap_ > 0 && (dflash_ || (has_mtp_ && depth_ > 0)))
+                            ? multi_draft_cap_
+                            : 1;
     return std::max({num_slots_, has_mtp_ && depth_ ? 4 : 1, dflash_ ? (1 + dflash_depth_) : 1,
-                     cap_on_ ? 16 : 1, copy_lookup_ ? copy_max_rows_ : 1});
+                     multi_r, cap_on_ ? 16 : 1, copy_lookup_ ? copy_max_rows_ : 1});
+  }
+  int step_rows_at(int sequences) const override {
+    if (sequences <= 1)
+      return std::max({1, has_mtp_ && depth_ ? 4 : 1, dflash_ ? (1 + dflash_depth_) : 1,
+                       cap_on_ ? 16 : 1, copy_lookup_ ? copy_max_rows_ : 1});
+    if (multi_draft_cap_ > 0 && (dflash_ || (has_mtp_ && depth_ > 0)))
+      return std::min(max_rows(), multi_draft_cap_);
+    return std::max(sequences, num_slots_);
   }
   int lookup_seg_rows_max() const override { return copy_lookup_ ? copy_max_rows_ : 0; }
   int draft_depth(int sequences) const override {
-    if (sequences != 1) return 0;
-    if (dflash_) return dflash_depth_;
-    return has_mtp_ ? depth_ : 0;
+    const int base_d = dflash_ ? dflash_depth_ : (has_mtp_ ? depth_ : 0);
+    return arch::nemochonk::multi_slot_draft_depth(base_d, sequences, num_slots_, multi_draft_cap_);
   }
   int prefill_chunk() const override { return chunk_; }
   int cand_tiles() const override { return cands_ ? arch::HeadCands::max_tiles() : 0; }
@@ -5687,13 +7395,16 @@ public:
     return total;
   }
   void kv_release(int slot) override {
-    if (slot >= 0 && slot < num_slots_)
+    if (slot >= 0 && slot < num_slots_) {
       slot_pos_[static_cast<size_t>(slot)] = 0;
+      tree_parents_[static_cast<size_t>(slot)].clear();
+    }
   }
 
   // ---------- Slot lifecycle & prefill ----------
   void begin(int slot) override {
     ensure(slot >= 0 && slot < num_slots_, "invalid slot");
+    tree_parents_[static_cast<size_t>(slot)].clear();
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -5714,6 +7425,8 @@ public:
       verifying_ = 0;
       verify_multi_ = false;
       verify_slots_.clear();
+      verify_seg_row0_.clear();
+      verify_seg_rows_.clear();
       verify_used_host_tape_ = false;
     }
     if (pending_slot_ == slot) {
@@ -5721,6 +7434,8 @@ public:
       pending_row_ = -1;
     }
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
   }
 
   void prefill(int slot, const int32_t *tokens, int n, int32_t) override {
@@ -5728,15 +7443,20 @@ public:
            "invalid prefill range");
     ensure(!cap_on_ || n <= batch_, "prefill under capture_enable requires n <= capture_chunk()");
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
     const int p_start = slot_pos_[static_cast<size_t>(slot)];
+    if (prof_) prof_reset();
     for (int off = 0; off < n; off += batch_) {
       const int m = std::min(batch_, n - off);
+      double emb_t0 = prof_ ? prof_now_ms() : 0.0;
       stage_tokens_host(tokens + off, m);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
-        S.q->memcpy(S.emb_d, emb_host_.data(), size_t(m) * kDim * sizeof(uint16_t));
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(m) * kDim * sizeof(uint16_t));
         k_unpack_emb(*S.q, S.emb_d, S.streams, m);
       }
+      if (prof_) { prof_sync_all(); prof_acc_.emb += prof_now_ms() - emb_t0; prof_acc_.steps++; prof_acc_.tokens += m; }
       run_all_blocks_core(slot, p_start + off, m, /*prefill=*/true, /*graph_mode=*/false, 0, /*run_head=*/false, -1,
                           false, nullptr);
       if (dflash_)
@@ -5749,6 +7469,7 @@ public:
       pending_row_ = m - 1;
     }
     slot_pos_[static_cast<size_t>(slot)] = p_start + n;
+    if (prof_) prof_print("prefill", n);
   }
 
   int32_t prefill_pick() override {
@@ -5783,10 +7504,11 @@ public:
       const int32_t cur_pos = slot_pos_[static_cast<size_t>(s0)];
       const int sparse = cur_pos >= kDsaTop ? 1 : 0;
       const int bucket = idx_bucket_for(cur_pos, ctx_);
+      pos_host_pinned_[0] = cur_pos;
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
-        S.q->memcpy(S.emb_d, emb_host_.data(), kDim * sizeof(uint16_t));
-        S.q->fill(S.pos_d, cur_pos, 1);
+        S.q->memcpy(S.emb_d, emb_host_pinned_, kDim * sizeof(uint16_t));
+        S.q->memcpy(S.pos_d, pos_host_pinned_, sizeof(int32_t));
       }
       bool replayed = false;
       if (graphs_on_) {
@@ -5818,7 +7540,7 @@ public:
             ok = true;
             if (!graphs_logged_) {
               graphs_logged_ = true;
-              std::fprintf(stderr, "NemoChonk TP%d v1.4.2-rc2: SYCL step graph recorded (slot=%d sparse=%d bucket=%d)\n",
+              std::fprintf(stderr, "NemoChonk TP%d v1.4.3: SYCL step graph recorded (slot=%d sparse=%d bucket=%d)\n",
                            C_, s0, sparse, bucket);
             }
           } catch (const std::exception &ex) {
@@ -5853,6 +7575,8 @@ public:
       pending_row_ = 0;
       last_rows_ = 1;
       logits_ready_ = true;
+      winners_ready_rows_ = 1;
+      cached_picks_rows_ = 0;
       return;
     }
 
@@ -5860,7 +7584,7 @@ public:
     stage_tokens_host(tokens, n_seqs);
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(S.emb_d, emb_host_.data(), size_t(n_seqs) * kDim * sizeof(uint16_t));
+      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(n_seqs) * kDim * sizeof(uint16_t));
       k_unpack_emb(*S.q, S.emb_d, S.streams, n_seqs);
     }
     if (n_seqs == 1) {
@@ -5875,11 +7599,15 @@ public:
     } else {
       TpSlotMap smap{};
       smap.count = n_seqs;
+      smap.n_segs = n_seqs;
       std::vector<arch::DFlash::Seg> dsegs;
       if (dflash_) dsegs.reserve(static_cast<size_t>(n_seqs));
       for (int r = 0; r < n_seqs; ++r) {
         smap.slot[r] = slots[static_cast<size_t>(r)];
         smap.pos[r] = slot_pos_[static_cast<size_t>(smap.slot[r])];
+        smap.seg_slot[r] = smap.slot[r];
+        smap.seg_row0[r] = r;
+        smap.seg_rows[r] = 1;
         if (dflash_) dsegs.push_back(arch::DFlash::Seg{smap.slot[r], smap.pos[r], smap.pos[r] + 1, tokens[r]});
       }
       run_all_blocks_core(0, 0, n_seqs, false, false, 0, true, -1, false, &smap);
@@ -5896,28 +7624,57 @@ public:
     pending_row_ = -1;
     last_rows_ = n_seqs;
     logits_ready_ = true;
+    winners_ready_rows_ = n_seqs;
+    cached_picks_rows_ = 0;
   }
 
-  // ---------- Speculative Decoding (Native 3-Step MTP + Lossless Copy Lookup) ----------
+  // ---------- Speculative Decoding (DBlaze-2 Chain/Tree + Native MTP + Copy Lookup) ----------
+  void store_dflash_tree_parents(int slot, size_t n_drafts) {
+    auto &dst = tree_parents_[static_cast<size_t>(slot)];
+    dst.clear();
+    if (!dflash_ || n_drafts == 0) return;
+    const auto &tp = dflash_->tree_parents(0);
+    if (tp.size() < n_drafts + 1) return;
+    bool is_chain = true;
+    for (size_t i = 1; i <= n_drafts; ++i)
+      is_chain &= (tp[i] == static_cast<int>(i) - 1);
+    if (!is_chain)
+      dst.assign(tp.begin(), tp.begin() + static_cast<std::ptrdiff_t>(n_drafts + 1));
+  }
+
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
+    return slots.size() == 1 && rows.size() == 1 && rows[0] <= kMaxTreeVerifyRows;
+  }
+
+  std::vector<int> draft_parents(int slot) const override {
+    if (slot < 0 || slot >= num_slots_) return {};
+    return tree_parents_[static_cast<size_t>(slot)];
+  }
+
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
     ensure(slot >= 0 && slot < num_slots_ && sequences >= 1, "invalid first_drafts");
-    if (sequences != 1 || depth <= 0)
+    tree_parents_[static_cast<size_t>(slot)].clear();
+    const int cap_d = draft_depth(sequences);
+    if (cap_d <= 0 || depth <= 0)
       return {};
     if (dflash_) {
       const int avail = std::max(0, ctx_ - slot_pos_[static_cast<size_t>(slot)] - 1);
-      const int d = std::min({depth, dflash_depth_, avail});
+      const int d = std::min({depth, cap_d, avail});
       if (d <= 0) return {};
-      auto res = dflash_->pass({arch::DFlash::Seg{slot, 0, slot_pos_[static_cast<size_t>(slot)], first}}, 0, 1 + d, 0, 1);
+      auto res = dflash_->pass({arch::DFlash::Seg{slot, 0, slot_pos_[static_cast<size_t>(slot)], first}}, 0, 1 + d, 0,
+                               sequences);
       dflash_ms_total_ += dflash_->draft_ms();
       ++dflash_passes_;
       draft_time_ += dflash_->draft_ms() * 1e-3;
       if (res.empty()) return {};
       if (static_cast<int>(res[0].size()) > d) res[0].resize(static_cast<size_t>(d));
+      if (sequences == 1) store_dflash_tree_parents(slot, res[0].size());
+      else tree_parents_[static_cast<size_t>(slot)].clear();
       return std::move(res[0]);
     }
     if (!has_mtp_ || !depth_)
       return {};
-    return mtp_propose(slot, first, std::min(depth, depth_));
+    return mtp_propose(slot, first, std::min(depth, cap_d));
   }
 
   void verify(const std::vector<SpecSeg> &segments) override {
@@ -5925,53 +7682,168 @@ public:
            "invalid verify state");
     if (segments.size() > 1) {
       const int n_seqs = static_cast<int>(segments.size());
-      ensure(n_seqs <= num_slots_ && n_seqs <= 8, "too many verify segments");
+      ensure(n_seqs <= num_slots_ && n_seqs <= arch::nemochonk::kMaxSlots, "too many verify segments");
       uint32_t seen_slots = 0;
       std::vector<int> slots_v(static_cast<size_t>(n_seqs));
-      std::vector<int32_t> toks_v(static_cast<size_t>(n_seqs));
+      std::vector<int> row0_v(static_cast<size_t>(n_seqs));
+      std::vector<int> rows_v(static_cast<size_t>(n_seqs));
+      std::vector<int32_t> toks_v;
+      toks_v.reserve(arch::nemochonk::kMaxMultiVerifyRows);
       TpSlotMap smap{};
-      smap.count = n_seqs;
-      for (int r = 0; r < n_seqs; ++r) {
-        const auto &s = segments[static_cast<size_t>(r)];
-        ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows == 1,
-               "multi-slot verify requires 1-row segments");
+      smap.n_segs = n_seqs;
+      int total_rows = 0;
+      for (int k = 0; k < n_seqs; ++k) {
+        const auto &s = segments[static_cast<size_t>(k)];
+        ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows >= 1,
+               "invalid multi-slot verify segment");
         ensure(!(seen_slots & (1u << s.slot)), "duplicate slot in multi-slot verify");
         seen_slots |= (1u << s.slot);
         const int p0 = slot_pos_[static_cast<size_t>(s.slot)];
-        ensure(p0 > 0 && p0 < ctx_, "invalid multi-slot verify range");
-        slots_v[static_cast<size_t>(r)] = s.slot;
-        toks_v[static_cast<size_t>(r)] = s.tokens[0];
-        smap.slot[r] = s.slot;
-        smap.pos[r] = p0;
+        ensure(p0 >= (cap_on_ ? 0 : 1) && s.rows <= ctx_ - p0, "invalid multi-slot verify range");
+        ensure(total_rows + s.rows <= arch::nemochonk::kMaxMultiVerifyRows &&
+                   total_rows + s.rows <= max_head_rows_ &&
+                   total_rows + s.rows <= batch_,
+               "multi-slot verify row budget exceeded");
+        slots_v[static_cast<size_t>(k)] = s.slot;
+        row0_v[static_cast<size_t>(k)] = total_rows;
+        rows_v[static_cast<size_t>(k)] = s.rows;
+        smap.seg_slot[k] = s.slot;
+        smap.seg_row0[k] = total_rows;
+        smap.seg_rows[k] = s.rows;
+        for (int j = 0; j < s.rows; ++j) {
+          const int r = total_rows + j;
+          smap.slot[r] = s.slot;
+          smap.pos[r] = p0 + j;
+          toks_v.push_back(s.tokens[j]);
+        }
+        total_rows += s.rows;
       }
-      stage_tokens_host(toks_v.data(), n_seqs);
+      smap.count = total_rows;
+      const bool need_tape = (total_rows > n_seqs);
+      if (need_tape)
+        ensure(total_rows <= verify_tape_rows_, "multi-slot verify requires 16-row verify tape");
+
+      bool boundary_any = false;
+      uint8_t sparse_mask = 0;
+      int bucket = 0;
+      TpSegPos8 seg_p0{};
+      for (int k = 0; k < n_seqs; ++k) {
+        const int p0 = smap.pos[smap.seg_row0[k]];
+        const int sr = smap.seg_rows[k];
+        ensure(p0 >= 0 && sr >= 1 && p0 + sr <= ctx_, "multi-slot seg_p0 out of bounds");
+        seg_p0.p[k] = static_cast<int32_t>(p0);
+        if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
+        if (p0 >= kDsaTop) {
+          sparse_mask |= static_cast<uint8_t>(1u << k);
+          bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
+        }
+      }
+      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_;
+
+      stage_tokens_host(toks_v.data(), total_rows);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
-        S.q->memcpy(S.emb_d, emb_host_.data(), size_t(n_seqs) * kDim * sizeof(uint16_t));
-        k_unpack_emb(*S.q, S.emb_d, S.streams, n_seqs);
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
+        if (try_graph) {
+          // Upload live per-segment starting positions BY VALUE on EVERY call (capture & replay) before graph launch.
+          // Zero host stack pointer lifetime hazard (unlike async memcpy from stack array).
+          k_set_seg_pos(*S.q, S.pos_d, seg_p0, n_seqs);
+        }
       }
-      run_all_blocks_core(0, 0, n_seqs, false, false, 0, true, -1, false, &smap);
-      if (cap_on_) cap_rows_ = n_seqs;
+
+      bool replayed = false;
+      if (try_graph) {
+        const uint64_t sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
+        const uint8_t flags = static_cast<uint8_t>((need_tape ? 2u : 0u) | (parity_ & 1u));
+        const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
+        auto git = multi_graphs_.find(mkey);
+        if (git == multi_graphs_.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          const uint32_t par0 = parity_;
+          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+          for (int c = 0; c < C_; ++c)
+            gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
+                            cs_[static_cast<size_t>(c)].q->get_device());
+          bool ok = false;
+          try {
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true, -1,
+                                need_tape, &smap, sparse_mask);
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].end_recording();
+            GraphEntry ent;
+            ent.par_delta = parity_ - par0;
+            for (int c = 0; c < C_; ++c)
+              ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
+            parity_ = par0;
+            if (multi_graphs_.size() >= 64) {
+              for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].q->wait();
+              multi_graphs_.clear();
+            }
+            git = multi_graphs_.emplace(mkey, std::move(ent)).first;
+            ok = true;
+          } catch (const std::exception &ex) {
+            for (int c = 0; c < C_; ++c) {
+              try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
+            }
+            parity_ = par0;
+            multi_graphs_on_ = false;
+            std::fprintf(stderr, "NemoChonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
+                         C_, ex.what());
+          }
+          if (ok) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+            parity_ += git->second.par_delta;
+            replayed = true;
+          }
+        } else {
+          for (int c = 0; c < C_; ++c)
+            cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+          parity_ += git->second.par_delta;
+          replayed = true;
+        }
+      }
+      if (!replayed) {
+        for (int c = 0; c < C_; ++c)
+          k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
+                       cs_[static_cast<size_t>(c)].streams, total_rows);
+        run_all_blocks_core(0, 0, total_rows, false, false, 0, true, -1, need_tape, &smap, 0);
+      }
+      if (cap_on_) cap_rows_ = total_rows;
       verify_slots_ = std::move(slots_v);
+      verify_seg_row0_ = std::move(row0_v);
+      verify_seg_rows_ = std::move(rows_v);
       verify_inputs_ = std::move(toks_v);
       verify_multi_ = true;
-      verifying_ = n_seqs;
+      verifying_ = total_rows;
       verify_used_host_tape_ = false;
-      last_rows_ = n_seqs;
+      last_rows_ = total_rows;
       logits_ready_ = true;
+      winners_ready_rows_ = total_rows;
+      cached_picks_rows_ = 0;
       return;
     }
     const auto &s = segments.front();
-    ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows >= 1, "invalid verify segment");
+    ensure(s.slot >= 0 && s.slot < num_slots_ && s.tokens && s.rows >= 1, "invalid verify segment");
     const int p0 = slot_pos_[static_cast<size_t>(s.slot)];
     ensure(p0 >= (cap_on_ ? 0 : 1) && s.rows <= ctx_ - p0 && s.rows <= max_head_rows_, "invalid verify range");
 
     verify_multi_ = false;
     verify_slots_.clear();
+    verify_seg_row0_.clear();
+    verify_seg_rows_.clear();
     verify_slot_ = s.slot;
     verifying_ = s.rows;
     verify_inputs_.assign(s.tokens, s.tokens + s.rows);
     verify_used_host_tape_ = (s.rows > verify_tape_rows_);
+    verify_is_tree_ = (s.parent != nullptr);
+    ensure(!verify_is_tree_ || (!verify_used_host_tape_ && s.rows <= kMaxTreeVerifyRows),
+           "tree verify requires rows <= 16 and on-device verify tape");
+    if (!verify_used_host_tape_) {
+      build_tree_masks(s.parent, s.rows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
+    }
 
     if (verify_used_host_tape_) {
       // Save GDP state to host for rollback if needed
@@ -6007,11 +7879,22 @@ public:
     const int32_t cur_pos = static_cast<int32_t>(p0);
     const int sparse = (p0 >= kDsaTop) ? 1 : 0;
     const int bucket = sparse ? idx_bucket_for(p0 + s.rows - 1, ctx_) : 0;
+    TpTreeMeta16 tree_meta_val{};
+    if (!verify_used_host_tape_) {
+      for (int r = 0; r < s.rows; ++r) {
+        tree_meta_val.parent[r] = tree_parent_h_[static_cast<size_t>(r)];
+        tree_meta_val.mask[r] = tree_mask_h_[static_cast<size_t>(r)];
+      }
+    }
+    if (try_graph) pos_host_pinned_[0] = cur_pos;
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(S.emb_d, emb_host_.data(), size_t(s.rows) * kDim * sizeof(uint16_t));
+      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(s.rows) * kDim * sizeof(uint16_t));
+      if (!verify_used_host_tape_) {
+        k_set_tree_meta(*S.q, S.tree_parent_d, S.tree_mask_d, tree_meta_val, s.rows);
+      }
       if (try_graph)
-        S.q->fill(S.pos_d, cur_pos, 1);
+        S.q->memcpy(S.pos_d, pos_host_pinned_, sizeof(int32_t));
     }
     bool replayed = false;
     if (try_graph) {
@@ -6043,7 +7926,7 @@ public:
           }
           git = graphs_.emplace(gkey, std::move(ent)).first;
           ok = true;
-          std::fprintf(stderr, "NemoChonk TP%d v1.4.2-rc2: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d)\n",
+          std::fprintf(stderr, "NemoChonk TP%d v1.4.3: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d)\n",
                        C_, s.slot, s.rows, sparse, bucket);
         } catch (const std::exception &ex) {
           for (int c = 0; c < C_; ++c) {
@@ -6076,63 +7959,143 @@ public:
     if (cap_on_) cap_rows_ = s.rows;
     last_rows_ = s.rows;
     logits_ready_ = true;
+    winners_ready_rows_ = s.rows;
+    cached_picks_rows_ = 0;
   }
 
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override {
     if (verify_multi_) {
+      for (int sl : verify_slots_) tree_parents_[static_cast<size_t>(sl)].clear();
       const int n_seqs = static_cast<int>(verify_slots_.size());
-      ensure(static_cast<int>(accepted.size()) == n_seqs && verifying_ == n_seqs, "invalid multi-slot accept");
+      ensure(static_cast<int>(accepted.size()) == n_seqs && verifying_ > 0 &&
+                 static_cast<int>(verify_seg_row0_.size()) == n_seqs &&
+                 static_cast<int>(verify_seg_rows_.size()) == n_seqs,
+             "invalid multi-slot accept");
       const int max_d = active_draft_depth();
       for (int k = 0; k < n_seqs; ++k) {
         const auto &a = accepted[static_cast<size_t>(k)];
-        ensure(!a.path && a.next && a.n == 1 && a.depth >= 0 && a.depth <= max_d, "invalid multi-slot accept item");
+        const int r0 = verify_seg_row0_[static_cast<size_t>(k)];
+        const int sr = verify_seg_rows_[static_cast<size_t>(k)];
+        ensure(!a.path && a.next && a.n >= 1 && a.n <= sr && a.depth >= 0 && a.depth <= max_d,
+               "invalid multi-slot accept item");
+        ensure(std::equal(a.next, a.next + a.n - 1, verify_inputs_.begin() + r0 + 1),
+               "non-prefix multi-slot acceptance");
       }
-      if (dflash_) {
-        std::vector<arch::DFlash::Seg> dsegs;
-        dsegs.reserve(static_cast<size_t>(n_seqs));
-        for (int k = 0; k < n_seqs; ++k) {
-          const int sl = verify_slots_[static_cast<size_t>(k)];
-          const int p0 = slot_pos_[static_cast<size_t>(sl)];
-          dsegs.push_back(arch::DFlash::Seg{sl, p0, p0 + 1, accepted[static_cast<size_t>(k)].next[0]});
+
+      // Build fused multi-slot GDP rollback map (submitted asynchronously AFTER dflash_->pass() so
+      // rollback never blocks DBlaze-2 drafting; same in-order queue guarantees strict ordering).
+      TpRollbackMap rmap{};
+      rmap.count = 0;
+      for (int k = 0; k < n_seqs; ++k) {
+        const int sr = verify_seg_rows_[static_cast<size_t>(k)];
+        const int an = accepted[static_cast<size_t>(k)].n;
+        if (an >= sr) continue;
+        rmap.slot[rmap.count] = verify_slots_[static_cast<size_t>(k)];
+        rmap.tape_row[rmap.count] = verify_seg_row0_[static_cast<size_t>(k)] + (an - 1);
+        ++rmap.count;
+      }
+      auto submit_multi_rollback = [&]() {
+        if (rmap.count <= 0) return;
+        const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
+          k_gdp_rollback_all_layers(*S.q, S.gdp_hist_ptrs_d, S.gdp_state_ptrs_d, S.gdp_hist_tape_ptrs_d,
+                                    S.gdp_state_tape_ptrs_d, S.gdp_layer_count, hsz, ssz, rmap);
         }
-        dflash_->pass(dsegs, 1, 0, 0, n_seqs);
-      }
+      };
+
       if (has_mtp_ && depth_ > 0) {
         for (int k = 0; k < n_seqs; ++k) {
           const int sl = verify_slots_[static_cast<size_t>(k)];
-          mtp_prime_row(sl, slot_pos_[static_cast<size_t>(sl)], verify_inputs_[static_cast<size_t>(k)], k);
+          const int p0 = slot_pos_[static_cast<size_t>(sl)];
+          const int r0 = verify_seg_row0_[static_cast<size_t>(k)];
+          const int an = accepted[static_cast<size_t>(k)].n;
+          for (int j = 0; j < an; ++j)
+            mtp_prime_row(sl, p0 + j, verify_inputs_[static_cast<size_t>(r0 + j)], r0 + j);
         }
       }
+
       const std::vector<int> slots_done = verify_slots_;
-      for (int k = 0; k < n_seqs; ++k)
-        slot_pos_[static_cast<size_t>(slots_done[static_cast<size_t>(k)])] += 1;
+      const std::vector<int> row0_done = verify_seg_row0_;
+      const int total_done = verifying_;
+      std::vector<int> p0_done(static_cast<size_t>(n_seqs));
+      std::vector<int> keep_done(static_cast<size_t>(n_seqs));
+      for (int k = 0; k < n_seqs; ++k) {
+        const int sl = slots_done[static_cast<size_t>(k)];
+        p0_done[static_cast<size_t>(k)] = slot_pos_[static_cast<size_t>(sl)];
+        keep_done[static_cast<size_t>(k)] = accepted[static_cast<size_t>(k)].n;
+        slot_pos_[static_cast<size_t>(sl)] = p0_done[static_cast<size_t>(k)] + keep_done[static_cast<size_t>(k)];
+      }
       verifying_ = 0;
       verify_multi_ = false;
       verify_slots_.clear();
+      verify_seg_row0_.clear();
+      verify_seg_rows_.clear();
       verify_used_host_tape_ = false;
       logits_ready_ = false;
+      winners_ready_rows_ = 0;
+      cached_picks_rows_ = 0;
+
       std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_seqs));
-      for (int k = 0; k < n_seqs; ++k) {
-        const auto &a = accepted[static_cast<size_t>(k)];
-        if (a.depth <= 0) continue;
-        const int sl = slots_done[static_cast<size_t>(k)];
-        if (dflash_) {
+      if (dflash_) {
+        std::vector<int> want_d(static_cast<size_t>(n_seqs), 0);
+        std::map<int, std::vector<int>> groups; // block_rows -> segment indices (0 = context-only)
+        for (int k = 0; k < n_seqs; ++k) {
+          const auto &a = accepted[static_cast<size_t>(k)];
+          const int sl = slots_done[static_cast<size_t>(k)];
           const int avail = std::max(0, ctx_ - slot_pos_[static_cast<size_t>(sl)] - 1);
-          const int d = std::min({a.depth, dflash_depth_, avail});
-          if (d > 0) {
-            auto res = dflash_->pass({arch::DFlash::Seg{sl, 0, slot_pos_[static_cast<size_t>(sl)], a.next[0]}},
-                                     0, 1 + d, 0, 1);
+          const int d = (a.depth > 0) ? std::min({a.depth, dflash_depth_, avail}) : 0;
+          want_d[static_cast<size_t>(k)] = d;
+          const int blk = (d >= 1) ? (1 + d) : 0;
+          groups[blk].push_back(k);
+        }
+        dflash_->save_step_features(total_done);
+        for (const auto &[blk, grp] : groups) {
+          const auto chunks = arch::nemochonk::plan_dflash_chunks(
+              grp, p0_done, keep_done, blk, ctx_, arch::nemochonk::kMaxMultiVerifyRows, kernels::kMaxSegs);
+          for (const auto &ch : chunks) {
+            const int cn = static_cast<int>(ch.seg_idx.size());
+            int map[arch::DFlash::kRows] = {};
+            std::vector<arch::DFlash::Seg> dsegs;
+            dsegs.reserve(static_cast<size_t>(cn));
+            for (int idx = 0; idx < cn; ++idx) {
+              const int s = ch.seg_idx[static_cast<size_t>(idx)];
+              const int sl = slots_done[static_cast<size_t>(s)];
+              const int p0 = p0_done[static_cast<size_t>(s)];
+              const int an = keep_done[static_cast<size_t>(s)];
+              dsegs.push_back(arch::DFlash::Seg{sl, p0, p0 + an, accepted[static_cast<size_t>(s)].next[an - 1]});
+              for (int r = 0; r < ch.ctx_rows; ++r)
+                map[idx * ch.ctx_rows + r] = row0_done[static_cast<size_t>(s)] + std::min(r, an - 1);
+            }
+            dflash_->stage_step_features(map, cn * ch.ctx_rows);
+            // step_seqs = n_seqs (total sequences in this engine step, matching qwen38/model.cpp)
+            auto res = dflash_->pass(dsegs, ch.ctx_rows, blk, 0, n_seqs);
             dflash_ms_total_ += dflash_->draft_ms();
-            ++dflash_passes_;
+            if (blk > 0) ++dflash_passes_;
             draft_time_ += dflash_->draft_ms() * 1e-3;
-            if (!res.empty()) {
-              if (static_cast<int>(res[0].size()) > d) res[0].resize(static_cast<size_t>(d));
-              out[static_cast<size_t>(k)] = std::move(res[0]);
+            if (blk > 0) {
+              for (int idx = 0; idx < cn && idx < static_cast<int>(res.size()); ++idx) {
+                const int s = ch.seg_idx[static_cast<size_t>(idx)];
+                const int d = want_d[static_cast<size_t>(s)];
+                if (static_cast<int>(res[static_cast<size_t>(idx)].size()) > d)
+                  res[static_cast<size_t>(idx)].resize(static_cast<size_t>(d));
+                tree_parents_[static_cast<size_t>(slots_done[static_cast<size_t>(s)])].clear();
+                out[static_cast<size_t>(s)] = std::move(res[static_cast<size_t>(idx)]);
+              }
             }
           }
-        } else if (has_mtp_ && depth_ > 0) {
-          out[static_cast<size_t>(k)] = mtp_propose(sl, a.next[0], std::min(a.depth, depth_));
         }
+        submit_multi_rollback();
+      } else if (has_mtp_ && depth_ > 0) {
+        submit_multi_rollback();
+        for (int k = 0; k < n_seqs; ++k) {
+          const auto &a = accepted[static_cast<size_t>(k)];
+          if (a.depth <= 0) continue;
+          const int sl = slots_done[static_cast<size_t>(k)];
+          out[static_cast<size_t>(k)] = mtp_propose(sl, a.next[a.n - 1], std::min(a.depth, depth_));
+        }
+      } else {
+        submit_multi_rollback();
       }
       return out;
     }
@@ -6141,52 +8104,102 @@ public:
     const int slot = verify_slot_;
     const int p0 = slot_pos_[static_cast<size_t>(slot)];
     const int max_d = active_draft_depth();
-    ensure(!a.path && a.next && a.n >= 1 && a.n <= verifying_ && a.depth >= 0 && a.depth <= max_d, "invalid accept");
-    ensure(std::equal(a.next, a.next + a.n - 1, verify_inputs_.begin() + 1), "non-prefix acceptance");
+    ensure(a.next && a.n >= 1 && a.n <= verifying_ && a.depth >= 0 && a.depth <= max_d, "invalid accept");
+    ensure(!a.path || verify_is_tree_, "accept path without tree verify");
+    ensure(!verify_is_tree_ || a.path || a.n == 1, "tree verify accept >1 requires path");
+    bool need_compact = false;
+    TreeCompactMap cmap{};
+    cmap.n = a.n;
+    if (a.path) {
+      ensure(a.path[0] == 0, "accept path must start at root 0");
+      cmap.src[0] = 0;
+      for (int i = 1; i < a.n; ++i) {
+        const int r = a.path[i];
+        ensure(r > a.path[i - 1] && r < verifying_, "accept path must strictly ascend within verify rows");
+        ensure(tree_parent_h_[static_cast<size_t>(r)] == a.path[i - 1], "accept path does not follow tree parent");
+        ensure(a.next[i - 1] == verify_inputs_[static_cast<size_t>(r)], "accept path token mismatch");
+        cmap.src[i] = r;
+        if (r != i) need_compact = true;
+      }
+    } else {
+      ensure(std::equal(a.next, a.next + a.n - 1, verify_inputs_.begin() + 1), "non-prefix acceptance");
+      for (int i = 0; i < a.n; ++i) cmap.src[i] = i;
+    }
 
-    if (a.n < verifying_) {
-      const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
-      if (verify_used_host_tape_) {
+    const int leaf = a.path ? a.path[a.n - 1] : (a.n - 1);
+    const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
+    const bool need_dev_rollback = (leaf != verifying_ - 1) && !verify_used_host_tape_;
+    if (leaf != verifying_ - 1 && verify_used_host_tape_) {
+      ensure(!a.path, "tree verify cannot use host-tape fallback");
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        const float *src = copy_snap_gdp_[static_cast<size_t>(c)].data();
+        for (int i = 0; i < 40; ++i) {
+          auto &b = S.blocks[static_cast<size_t>(i)];
+          if (b.is_dsa) continue;
+          S.q->memcpy(b.gdp_history + size_t(slot) * hsz, src, hsz * sizeof(float));
+          S.q->memcpy(b.gdp_state + size_t(slot) * ssz, src + hsz, ssz * sizeof(float));
+          src += hsz + ssz;
+        }
+        if (has_mtp_)
+          S.q->memcpy(mtp_slot_hist(S, slot), copy_snap_mtp_hist_[static_cast<size_t>(c)].data(), kDim * sizeof(float)).wait_and_throw();
+      }
+      stage_tokens_host(verify_inputs_.data(), a.n);
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(a.n) * kDim * sizeof(uint16_t));
+        k_unpack_emb(*S.q, S.emb_d, S.streams, a.n);
+      }
+      run_all_blocks_core(slot, p0, a.n, false, false, 0, false, -1, false, nullptr);
+    }
+    auto submit_single_rollback = [&]() {
+      if (need_dev_rollback) {
+        TpRollbackMap rmap{};
+        rmap.slot[0] = slot;
+        rmap.tape_row[0] = leaf;
+        rmap.count = 1;
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
-          const float *src = copy_snap_gdp_[static_cast<size_t>(c)].data();
+          k_gdp_rollback_all_layers(*S.q, S.gdp_hist_ptrs_d, S.gdp_state_ptrs_d, S.gdp_hist_tape_ptrs_d,
+                                    S.gdp_state_tape_ptrs_d, S.gdp_layer_count, hsz, ssz, rmap);
+        }
+      }
+      if (need_compact) {
+        // Compact accepted tree path rows into contiguous DSA KV + index slots [p0 .. p0 + a.n - 1]
+        const size_t base_off = size_t(slot) * ctx_;
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
           for (int i = 0; i < 40; ++i) {
             auto &b = S.blocks[static_cast<size_t>(i)];
-            if (b.is_dsa) continue;
-            S.q->memcpy(b.gdp_history + size_t(slot) * hsz, src, hsz * sizeof(float));
-            S.q->memcpy(b.gdp_state + size_t(slot) * ssz, src + hsz, ssz * sizeof(float));
-            src += hsz + ssz;
-          }
-          if (has_mtp_)
-            S.q->memcpy(mtp_slot_hist(S, slot), copy_snap_mtp_hist_[static_cast<size_t>(c)].data(), kDim * sizeof(float)).wait_and_throw();
-        }
-        stage_tokens_host(verify_inputs_.data(), a.n);
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          S.q->memcpy(S.emb_d, emb_host_.data(), size_t(a.n) * kDim * sizeof(uint16_t));
-          k_unpack_emb(*S.q, S.emb_d, S.streams, a.n);
-        }
-        run_all_blocks_core(slot, p0, a.n, false, false, 0, false, -1, false, nullptr);
-      } else {
-        // O(1) device-to-device copy from verify tape[a.n - 1] (zero recompute, bit-exact!)
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          for (int i = 0; i < 40; ++i) {
-            auto &b = S.blocks[static_cast<size_t>(i)];
-            if (b.is_dsa) continue;
-            S.q->memcpy(b.gdp_history + size_t(slot) * hsz, b.gdp_hist_tape + size_t(a.n - 1) * hsz, hsz * sizeof(float));
-            S.q->memcpy(b.gdp_state + size_t(slot) * ssz, b.gdp_state_tape + size_t(a.n - 1) * ssz, ssz * sizeof(float));
+            if (!b.is_dsa) continue;
+            if (kv_mode_ == arch::nemochonk::KvMode::int4)
+              k_compact_int4_kv(*S.q, b.int4_kv, b.index_keys_fp8, base_off, p0, cmap);
+            else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+              k_compact_packed_kv(*S.q, b.packed_kv, b.index_keys, base_off, p0, cmap);
+            else
+              k_compact_half_kv(*S.q, b.half_kv, b.index_keys, base_off, p0, cmap);
           }
         }
       }
-    }
+    };
     if (has_mtp_ && depth_ > 0)
       mtp_prime(slot, p0, verify_inputs_.data(), a.n);
+    const int prev_verifying = verifying_;
     slot_pos_[static_cast<size_t>(slot)] = p0 + a.n;
     verifying_ = 0;
+    verify_is_tree_ = false;
     verify_used_host_tape_ = false;
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
+    tree_parents_[static_cast<size_t>(slot)].clear();
     if (dflash_) {
+      if (need_compact) {
+        dflash_->save_step_features(prev_verifying);
+        int fmap[arch::DFlash::kRows]{};
+        for (int i = 0; i < a.n; ++i) fmap[i] = cmap.src[i];
+        dflash_->stage_step_features(fmap, a.n);
+      }
       const int avail = std::max(0, ctx_ - (p0 + a.n) - 1);
       const int d = (a.depth > 0) ? std::min({a.depth, dflash_depth_, avail}) : 0;
       const int block_rows = (d >= 1) ? (1 + d) : 0;
@@ -6195,10 +8208,15 @@ public:
       dflash_ms_total_ += dflash_->draft_ms();
       ++dflash_passes_;
       draft_time_ += dflash_->draft_ms() * 1e-3;
+      // Submit 1-kernel batched GDP rollback asynchronously AFTER dflash_->pass() returns!
+      // Same in-order SYCL queue guarantees strict ordering before any next verify/step/snap/spill.
+      submit_single_rollback();
       if (block_rows == 0 || res.empty()) return {{}};
       if (static_cast<int>(res[0].size()) > d) res[0].resize(static_cast<size_t>(d));
+      store_dflash_tree_parents(slot, res[0].size());
       return {std::move(res[0])};
     }
+    submit_single_rollback();
     if (has_mtp_ && depth_ > 0 && a.depth > 0)
       return {mtp_propose(slot, a.next[a.n - 1], std::min(a.depth, depth_))};
     return {{}};
@@ -6207,7 +8225,14 @@ public:
   // ---------- Picks, Logits, HeadCands, On-Device GPU Sampling ----------
   void picks(int rows, int32_t *out) override {
     ensure(logits_ready_ && rows >= 1 && rows <= last_rows_, "picks without logits");
-    merge_picks(rows, out);
+    if (rows <= GpuSampler::kMaxRows) {
+      merge_picks_with_max(rows, out, cached_rmax_.data());
+      for (int r = 0; r < rows; ++r) cached_picks_[static_cast<size_t>(r)] = out[r];
+      cached_picks_rows_ = rows;
+    } else {
+      merge_picks(rows, out);
+      cached_picks_rows_ = 0;
+    }
   }
 
   void logits(int rows, std::vector<float> &out) override {
@@ -6235,13 +8260,14 @@ public:
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override {
     if (!gpu_sample_on_ || !logits_ready_ || rows < 1 || rows > last_rows_ || rows > GpuSampler::kMaxRows)
       return false;
-    std::array<int32_t, GpuSampler::kMaxRows> gpicks{};
-    std::array<float, GpuSampler::kMaxRows> rmax{};
-    merge_picks_with_max(rows, gpicks.data(), rmax.data());
+    if (cached_picks_rows_ != rows) {
+      merge_picks_with_max(rows, cached_picks_.data(), cached_rmax_.data());
+      cached_picks_rows_ = rows;
+    }
     std::vector<const float *> lptrs(static_cast<size_t>(C_));
     for (int c = 0; c < C_; ++c)
       lptrs[static_cast<size_t>(c)] = cs_[static_cast<size_t>(c)].logits_d;
-    return gpu_sampler_.sample(lptrs, vpc_, rows, reqs, rmax.data(), gpicks.data(), out);
+    return gpu_sampler_.sample(lptrs, vpc_, rows, reqs, cached_rmax_.data(), cached_picks_.data(), out);
   }
 
   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override {
@@ -6258,10 +8284,13 @@ public:
   }
   void resume(int slot) override {
     ensure(snap_live(slot), "no live prefix");
+    tree_parents_[static_cast<size_t>(slot)].clear();
     draft_time_ = 0.0;
     pending_slot_ = -1;
     pending_row_ = -1;
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
   }
 
   int snap_save(int slot) override {
@@ -6325,6 +8354,7 @@ public:
   void snap_restore(int slot, int id) override {
     ensure(slot >= 0 && slot < num_slots_ && id >= 0 && id < snap_capacity() && snaps_[static_cast<size_t>(id)].live,
            "invalid snap_restore");
+    tree_parents_[static_cast<size_t>(slot)].clear();
     const auto &sn = snaps_[static_cast<size_t>(id)];
     if (dflash_ && static_cast<int>(sn.dflash_ring.size()) == C_)
       dflash_->settle(slot, 0);
@@ -6359,14 +8389,19 @@ public:
     verifying_ = 0;
     verify_multi_ = false;
     verify_slots_.clear();
+    verify_seg_row0_.clear();
+    verify_seg_rows_.clear();
     verify_used_host_tape_ = false;
     pending_slot_ = -1;
     pending_row_ = -1;
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
   }
 
   void snap_fork(int dst, int src, int id) override {
     ensure(dst >= 0 && dst < num_slots_, "invalid snap_fork dst");
+    tree_parents_[static_cast<size_t>(dst)].clear();
     if (id >= 0) {
       snap_restore(dst, id);
       return;
@@ -6396,10 +8431,14 @@ public:
     verifying_ = 0;
     verify_multi_ = false;
     verify_slots_.clear();
+    verify_seg_row0_.clear();
+    verify_seg_rows_.clear();
     verify_used_host_tape_ = false;
     pending_slot_ = -1;
     pending_row_ = -1;
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
   }
 
   void snap_free(int id) override {
@@ -6437,7 +8476,7 @@ public:
         return false;
       }
     }
-    // Records outlive the process, so the tag also names the pack: another pack's record must not match.
+    // Records outlive the process, so the tag also names the pack: another pack's record must not match (PR #82).
     // By its canonical path: ./pack and /abs/pack are the same one.
     std::error_code path_ec;
     const auto canonical = std::filesystem::weakly_canonical(model_dir_, path_ec);
@@ -6699,10 +8738,14 @@ public:
     verifying_ = 0;
     verify_multi_ = false;
     verify_slots_.clear();
+    verify_seg_row0_.clear();
+    verify_seg_rows_.clear();
     verify_used_host_tape_ = false;
     pending_slot_ = -1;
     pending_row_ = -1;
     logits_ready_ = false;
+    winners_ready_rows_ = 0;
+    cached_picks_rows_ = 0;
     return true;
   }
 
@@ -6778,8 +8821,14 @@ public:
     const int p = (slot >= 0 && slot < num_slots_) ? slot_pos_[static_cast<size_t>(slot)] : 0;
     return spill_write_slot(slot, tokens > 0 ? static_cast<int>(tokens) : p);
   }
-  bool kv_restore(int slot, uint64_t key, int64_t tokens) override { return spill_read_slot(slot, key, tokens); }
-  bool snap_restore_disk(int slot, uint64_t key) override { return spill_read_slot(slot, key, 0); }
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override {
+    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
+    return spill_read_slot(slot, key, tokens);
+  }
+  bool snap_restore_disk(int slot, uint64_t key) override {
+    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
+    return spill_read_slot(slot, key, 0);
+  }
 };
 
 } // namespace

@@ -25,6 +25,8 @@ struct DFlashParams {
   int dense_bytes = 1;
   double cut = 0.02;
   int defer = 64;
+  int tree = 0;
+  int tree_wide = 0;
   std::string tree_noise = "auto";
 };
 class Model final : public core::StepModel {
@@ -94,6 +96,8 @@ public:
   void capture_take(int rows, std::vector<uint16_t> &taps, std::vector<uint16_t> &head_input,
                     std::vector<int32_t> *picks = nullptr, std::vector<float> *top1_logp = nullptr);
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
+  std::vector<int> draft_parents(int slot) const override;
   void verify(const std::vector<SpecSeg> &segments) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;
   int prefill_chunk() const override;

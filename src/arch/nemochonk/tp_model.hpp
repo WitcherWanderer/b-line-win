@@ -37,6 +37,8 @@ struct TpConfig {
   int dflash_dense_bytes = 1;    // 1 = int8, 2 = bf16, 4 = int4
   double dflash_cut = 0.02;      // confidence cut (0 = disabled)
   int dflash_defer = 64;         // deferred context rows
+  int dflash_tree = 0;           // > 0: DFlash-2 tree budget (0 = chain)
+  int dflash_tree_wide = 0;      // single-stream wide tree node budget (1..15)
   std::string dflash_tree_noise = "auto";
 };
 

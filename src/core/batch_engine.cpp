@@ -708,8 +708,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     for (int k = 0; k < N && all_ok; ++k) {
       const Req &r = *active_[dec[static_cast<size_t>(k)]];
       if (!r.host) continue;
-      if (is_tree[static_cast<size_t>(k)] || !r.sampler || r.constraint || r.params.logprobs >= 0 ||
-          !r.sampler->gpu_sample_ok())
+      if (!r.sampler || r.constraint || r.params.logprobs >= 0 || !r.sampler->gpu_sample_ok())
         all_ok = false;
     }
     if (all_ok) {
@@ -730,8 +729,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
             g.top_p = sp.top_p;
             g.top_k = sp.top_k;
             g.min_p = sp.min_p;
+            uint64_t depth_j = static_cast<uint64_t>(j);
+            if (is_tree[static_cast<size_t>(k)]) {
+              uint64_t d = 0;
+              for (int x = j; x > 0 && d < static_cast<uint64_t>(rk); x = r.tree[static_cast<size_t>(x)]) ++d;
+              depth_j = d;
+            }
             g.rng_key = r.sampler->key();
-            g.rng_pos = r.sampler->n_out() + static_cast<uint64_t>(j);
+            g.rng_pos = r.sampler->n_out() + depth_j;
             g.coupled = r.sampler->coupled();
           }
         }
@@ -849,7 +854,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       for (int j = 0;;) {
         const size_t row_i = static_cast<size_t>(off[k]) + static_cast<size_t>(j);
         int32_t tok = dev[row_i];
-        if (r.sampler) {  // the sampler's draw at this row (prepared along the row's path)
+        if (r.sampler && !gpu_sampled) {  // the sampler's draw at this row (prepared along the row's path)
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
         }
