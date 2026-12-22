@@ -805,6 +805,7 @@ int parse(int argc, char **argv, serve::Options &o) {
     o.draft_vocab_explicit = given("--draft-vocab");
     o.drafter_tree_explicit = given("--drafter-tree");
     o.drafter_tree_wide_explicit = given("--drafter-tree-wide");
+    o.drafter_wide_explicit = given("--drafter-wide");
     if (!given("--drafter-cut"))
       if (const char *v = std::getenv("XEN_DRAFTER_CUT"); v && v[0] != '\0') {
         char *end = nullptr;

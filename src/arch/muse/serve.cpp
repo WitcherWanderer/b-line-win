@@ -24,9 +24,16 @@
 namespace xenithium::arch::muse {
 namespace {
 
-// the drafter's depth: Muse uses --drafter-wide N as its fixed chain depth (drafts per pass, 1..15; default 7 = the
-// 8-row verify the competitor's n_max 6 also lands on)
-int drafter_depth_of(const serve::Options &o) { return o.drafter_wide > 0 ? o.drafter_wide : 15; }
+// Muse DBlaze-2 block-16 drafter depth: default 15 (full block-16) unless explicitly overridden via --drafter-wide.
+int drafter_depth_of(const serve::Options &o) {
+  return o.drafter_wide_explicit ? (o.drafter_wide > 0 ? o.drafter_wide : 15) : 15;
+}
+
+bool muse_needs_col_split(const serve::Options &o) {
+  const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
+  return o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
+         !o.engram_graft.empty() || (o.drafter != 0 && !o.drafter_model.empty());
+}
 
 void check(const serve::Options &o) {
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
@@ -34,11 +41,11 @@ void check(const serve::Options &o) {
   if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4")
     throw serve::OptionError("Muse serves --kv bf16, int8, or int4 (int4 KV: all 52 layers rotated g64 asym int4 K/V, 4.5 bits/elem)");
   const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
-  const bool tp2_row = o.tp == 2 && (!tp2_row_env || std::string(tp2_row_env) != "0");
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
-  if (tp2_row && (o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
-                  (o.drafter != 0 && !o.drafter_model.empty())))
-    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, or a drafter; set XEN_MUSE_TP2_ROW=0 for TP2 weight split with --kv int8|int4 / --slots > 1 / --vision / --kv-spill-dir / --drafter-model");
+  const bool need_col = muse_needs_col_split(o);
+  const bool tp2_row = o.tp == 2 && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
+  if (tp2_row && need_col)
+    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, engram-graft, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
   if (o.slots < 1 || o.slots > 8) throw serve::OptionError("Muse serves --slots 1..8");
   if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP layer (use --drafter-model for the DFlash 2 drafter)");
   if (vision_on) {
@@ -109,15 +116,16 @@ class Backend final : public serve::Backend {
     eo.prefill_chunk = chunk_of(o);
     eo.threads = o.threads;
     eo.kv = o.kv;
+    eo.force_col_split = muse_needs_col_split(o);
     const Config cfg_m = Config::load(o.model_dir);
     eo.snapshots = snapshots_of(o, cfg_m);
     if (o.drafter != 0 && !o.drafter_model.empty()) {
       eo.drafter_dir = o.drafter_model;
       eo.drafter_depth = drafter_depth_of(o);
       eo.drafter_tree = o.drafter_tree;
-      eo.drafter_tree_wide = o.drafter_tree_wide;
+      eo.drafter_tree_wide = o.drafter_tree_wide_explicit ? o.drafter_tree_wide : 23;
       eo.draft_vocab = o.draft_vocab_explicit ? o.draft_vocab : 0;
-      eo.drafter_cut = o.drafter_cut;
+      eo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.0;
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;
     }
@@ -234,6 +242,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.seqs = o.slots;
   p.kv_bytes = o.kv == "bf16" ? 2 : 1;
   p.kv_v4 = o.kv == "int4";
+  p.force_col_split = muse_needs_col_split(o);
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;
   m.arch = "muse";

@@ -41,6 +41,7 @@ struct EngineOptions {
   double drafter_cut = 0.0;  // chain confidence cut (DFlashOptions::conf_cut; 0 = every draft)
   int drafter_dense_bytes = 1;  // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 RTN at load
   bool copy_lookup = false;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
+  bool force_col_split = false; // TP2: force column/weight split (e.g. vision, kv-spill-dir)
   // Optional v1.5 clean-room Layer-1 Engram graft metadata (off when engram_graft_sha256 is empty)
   std::string engram_graft_path;
   std::string engram_tables_dir;

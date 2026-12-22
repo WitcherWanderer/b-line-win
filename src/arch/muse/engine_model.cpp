@@ -223,6 +223,7 @@ struct EngineModel::Impl {
   const bf16 *cap_src = nullptr;
   int cap_rows = 0;
   std::vector<int32_t> picks_host;
+  std::vector<float> vals_host;
   int picks_n = 0;
   std::vector<int> verify_slots;
   std::vector<int64_t> verify_p0s;
@@ -779,9 +780,10 @@ struct EngineModel::Impl {
     kv_i4 = opts.kv == "int4";
     {
       const char *e = std::getenv("XEN_MUSE_TP2_ROW");
-      row_split = C == 2 && (!e || std::string(e) != "0");
-      if (row_split && (kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty()))
-        fail("--kv int8/int4, --slots > 1, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (XEN_MUSE_TP2_ROW=0)");
+      const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() || !opts.engram_graft_path.empty();
+      row_split = C == 2 && (e && *e ? std::string(e) != "0" : !need_col);
+      if (row_split && need_col)
+        fail("--kv int8/int4, --slots > 1, --engram-graft, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0)");
       if (row_split && cfg.heads % 2) fail("TP2 row split needs an even q head count");
       if (C > 1 && !row_split) {
         const int hkv_l = kv_heads_local();
@@ -871,7 +873,7 @@ struct EngineModel::Impl {
       if (opts.snapshots > 0) snaps.resize(static_cast<size_t>(opts.snapshots));
     }
     if (C > 1) wire_init();
-    if (C == 4) lane_init();
+    if (C == 2 || C == 4) lane_init();
     for (int c = 0; c < C; ++c) {
       kernels::w4_set_device_integrated(fab.compute(static_cast<size_t>(c)).get_device(),
                                         arch::card_integrated(fab.ze_device(static_cast<size_t>(c))));
@@ -1039,6 +1041,10 @@ struct EngineModel::Impl {
       fail("Muse TP4 requires XEN_MUSE_QAT_FULL=1 with oneDNN QAT g256 pack (leave XEN_MUSE_QAT_ONEDNN unset or 1)");
     model::DeployParams dp;
     dp.cards = C;
+    dp.kv_bytes = (kv_i8 || kv_i4) ? 1 : 2;
+    dp.kv_v4 = kv_i4;
+    dp.seqs = num_slots;
+    dp.force_col_split = !row_split;
     auto plan = arch->dense_plan(ck, dp);
     if (qat_full) {
       std::vector<model::DenseSpec> keep;
@@ -1518,6 +1524,7 @@ struct EngineModel::Impl {
     dop.tree = opts.drafter_tree;
     dop.tree_cut = 0.0;
     dop.tree_seqs = 1;
+    dop.tree_temp = (wide_tree_rows > 16) ? 1.4 : 1.0;
     if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
       const double tv = std::atof(te);
       if (tv > 0.0 && tv <= 10.0) dop.tree_temp = tv;
@@ -1739,20 +1746,28 @@ struct EngineModel::Impl {
     }
     row_host.assign(static_cast<size_t>(wide_tree_rows) * V, 0.0f);
     picks_host.assign(static_cast<size_t>(std::max({16, wide_tree_rows, copy_max_rows})), 0);
+    vals_host.assign(static_cast<size_t>(std::max({16, wide_tree_rows, copy_max_rows})), 0.0f);
   }
 
   void lane_init() {
+    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0;
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
-    lane_n = e ? std::atoi(e) : 0;
+    lane_n = (e && *e) ? std::atoi(e) : (lane_elig ? (C == 2 ? 2 : 4) : 0);
     if (lane_n < 1) { lane_n = 0; return; }
-    if (C != 4 || row_split || !cs[0].wire.i8 || !qat_on || !qat_onednn || mix_on || cfg.hidden % 256 != 0) {
-      std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP4 column split, int8 wire, QAT oneDNN)\n");
+    if (!lane_elig) {
+      if (e && *e)
+        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN)\n");
       lane_n = 0;
       return;
     }
     lane_n = std::min(lane_n, 8);
-    { const char *w = std::getenv("XEN_MUSE_PF_WAVE"); wave_n = w ? std::min(8, std::max(0, std::atoi(w))) : 0;
-      const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1; }
+    if (C == 4) {
+      const char *w = std::getenv("XEN_MUSE_PF_WAVE"); wave_n = w ? std::min(8, std::max(0, std::atoi(w))) : 0;
+      const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1;
+    } else {
+      wave_n = 0;
+      wave_skew = 1;
+    }
     lane_stride_b = kernels::muse_lane_stride(cfg.hidden);
     const size_t R = static_cast<size_t>(rows_max), B = lane_stride_b;
     std::vector<uint32_t> tab(4096 * 4);
@@ -1761,10 +1776,10 @@ struct EngineModel::Impl {
     for (int c = 0; c < C; ++c) {
       LaneCard &L = lx[static_cast<size_t>(c)];
       L.send1 = alloc<uint8_t>(c, R * B);
-      L.send2 = alloc<uint8_t>(c, R * B);
+      if (C == 4) L.send2 = alloc<uint8_t>(c, R * B);
       for (int p = 0; p < 2; ++p) {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
-        L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
+        if (C == 4) L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
       }
       L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 2 * 2 * 8 * 4 * 4));
       L.tab = alloc<uint32_t>(c, tab.size());
@@ -1774,7 +1789,7 @@ struct EngineModel::Impl {
       qc.memset(L.flags, 0, 2 * 2 * 8 * 4 * 4).wait();
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
     }
-    std::fprintf(stderr, "muse: TP4 prefill lane exchange on: %d lanes, blob %zu B/row\n", lane_n, B);
+    std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row (XEN_MUSE_PF_LANES=0 disables)\n", C, lane_n, B);
   }
 
   // One QAT g256 projection on rows [r0, r0 + m) of the activation scratch (aq/sa/rs rows are k, k/256, ng_pad(k) wide).
@@ -1813,7 +1828,7 @@ struct EngineModel::Impl {
             L.have1[t] = true;
           }
       }
-      if (t >= 1 && t - 1 < N) {
+      if (C == 4 && t >= 1 && t - 1 < N) {
         const int i = t - 1; int r0, m; rng(i, r0, m);
         if (m > 0)
           for (int c = 0; c < C; ++c) {
@@ -1828,6 +1843,7 @@ struct EngineModel::Impl {
           }
       }
     }
+    const int wait_hop = (C == 4) ? 1 : 0;
     for (int i = 0; i < N; ++i) {
       {
         int r0, m; rng(i, r0, m);
@@ -1837,9 +1853,11 @@ struct EngineModel::Impl {
             LaneCard &L = lx[static_cast<size_t>(c)];
             sycl::queue &q = fab.compute(static_cast<size_t>(c));
             const LaneTail tl = tail_of(c);
-            kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
+            const uint8_t *own_b = (C == 4 ? L.send2 : L.send1) + static_cast<size_t>(r0) * B;
+            const uint8_t *peer_b = (C == 4 ? L.recv2[par] : L.recv1[par]) + static_cast<size_t>(r0) * B;
+            kernels::muse_lane_wait(q, L.flags + lane_flag_off(wait_hop, par, i), val, lane_err(c));
             kernels::muse_lane_post_norm_rmsnorm_qat(
-                q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post,
+                q, own_b, peer_b, S.res + static_cast<size_t>(r0) * D, tl.post,
                 tl.next, D, cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
                 tl.qat ? S.qat_aq + static_cast<size_t>(r0) * D : nullptr, tl.qat ? S.qat_sa + static_cast<size_t>(r0) * ng : nullptr,
                 tl.qat ? S.qat_rs + static_cast<size_t>(r0) * static_cast<size_t>(ng_pad_D) : nullptr, ng_pad_D);
@@ -2121,7 +2139,7 @@ struct EngineModel::Impl {
     //   0 qkvg GEMM   1 qk_prep + attention + gate   2 o GEMM + quant + send1   3 wait1 + pair requant + send2   4 wait2 + tail (post-norm, rmsnorm, prequant)
     //   5 gate/up GEMM + swiglu   6 down GEMM + quant + send1   7 wait1 + requant + send2   8 wait2 + tail
     // Each lane owns a private qat_aq/sa/rs region (row r0 at r0 * maxK) so no lane's prequant aliases another lane's GEMM input.
-    const bool wave_ok = !graft_on && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
+    const bool wave_ok = !graft_on && C == 4 && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
         !sp.multi_slot && !sp.is_tree && qat_used(rows) && [&] {
           for (int l = 0; l < cfg.layers; ++l)
             for (int c = 0; c < C; ++c) {
@@ -2709,7 +2727,7 @@ struct EngineModel::Impl {
           } else {
             gemm(0, L.head, nullptr, &L.head_m, L.xn, ld, rows, V);
           }
-          gpu::softcap_argmax_rows(fab.compute(0), ld, rows, V, cfg.output_multiplier, cfg.logit_softcap, L.picks_d, nullptr);
+          gpu::softcap_argmax_rows(fab.compute(0), ld, rows, V, cfg.output_multiplier, cfg.logit_softcap, L.picks_d, L.vals_d);
         }
       }
       qat_ready_head = {false, false, false, false};
@@ -2815,10 +2833,15 @@ struct EngineModel::Impl {
             }
           }
           picks_host[static_cast<size_t>(r)] = best_id;
+          vals_host[static_cast<size_t>(r)] = best_val;
         }
       } else {
-        fab.compute(0).memcpy(cs[0].picks_h, L.picks_d, static_cast<size_t>(rows) * sizeof(int32_t)).wait();
+        sycl::queue &q0 = fab.compute(0);
+        q0.memcpy(cs[0].picks_h, L.picks_d, static_cast<size_t>(rows) * sizeof(int32_t));
+        q0.memcpy(cs[0].vals_h, L.vals_d, static_cast<size_t>(rows) * sizeof(float));
+        q0.wait();
         std::memcpy(picks_host.data(), cs[0].picks_h, static_cast<size_t>(rows) * sizeof(int32_t));
+        std::memcpy(vals_host.data(), cs[0].vals_h, static_cast<size_t>(rows) * sizeof(float));
       }
       if (do_p) { auto t1 = now(); PA.head_ms += ms(t0, t1); PA.step_card_ms += ms(t_step0, t1); PA.steps += 1; PA.rows_sum += rows; }
       picks_n = rows;
@@ -3503,7 +3526,18 @@ bool EngineModel::sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
   std::vector<const float *> lptrs(static_cast<size_t>(impl_->C));
   for (int c = 0; c < impl_->C; ++c)
     lptrs[static_cast<size_t>(c)] = impl_->verify_logits_in_gu ? impl_->cs[static_cast<size_t>(c)].gu_f : impl_->cs[static_cast<size_t>(c)].logits_d;
-  return impl_->gpu_sampler->sample(lptrs, Vl, rows, reqs, nullptr, nullptr, out, /*round_bf16=*/false);
+  static const bool use_cached_rmax = [] {
+    const char *e = std::getenv("XEN_MUSE_CACHED_RMAX");
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  }();
+  const bool have_cached = use_cached_rmax && rows <= impl_->picks_n &&
+                           static_cast<int>(impl_->vals_host.size()) >= rows &&
+                           static_cast<int>(impl_->picks_host.size()) >= rows;
+  return impl_->gpu_sampler->sample(lptrs, Vl, rows, reqs,
+                                    have_cached ? impl_->vals_host.data() : nullptr,
+                                    have_cached ? impl_->picks_host.data() : nullptr,
+                                    out, /*round_bf16=*/false);
 }
 
 bool EngineModel::prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) {
