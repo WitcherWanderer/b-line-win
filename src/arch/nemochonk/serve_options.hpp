@@ -52,9 +52,9 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
     throw serve::OptionError("NemoChonk has fixed per-slot KV caches of --context * --slots tokens");
 }
 
-// NemoChonk-only MoE-optimal DBlaze-2 defaults (tree=7, wide=7, cut=0.25) when the user omits
-// --drafter-tree-wide / --drafter-cut, avoiding the 512-expert wide=15/cut=0.02 verify cliff while
-// keeping Muse/Qwen35 global options untouched and honoring every explicit CLI/env override.
+// NemoChonk-only MoE-optimal DBlaze-2 defaults (tree=7, wide=7, cut=0.30 on TP1/TP2 or 0.25 on TP4)
+// when the user omits --drafter-tree-wide / --drafter-cut, avoiding the 512-expert wide=15/cut=0.02
+// verify cliff while keeping Muse/Qwen35 global options untouched and honoring every explicit CLI/env override.
 inline int resolve_dflash_tree(const serve::Options &o) {
   constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1;
   if (o.drafter_depth > 0 && !o.drafter_tree_explicit)
@@ -72,7 +72,7 @@ inline int resolve_dflash_tree_wide(const serve::Options &o) {
 
 inline double resolve_dflash_cut(const serve::Options &o) {
   if (!o.drafter_cut_explicit && o.drafter_depth <= 0 && resolve_dflash_tree(o) > 0)
-    return 0.25;
+    return (o.tp <= 2) ? 0.30 : 0.25;
   return std::clamp(o.drafter_cut, 0.0, 1.0);
 }
 

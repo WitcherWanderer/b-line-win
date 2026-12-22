@@ -473,12 +473,21 @@ static void check_dblaze_16row_gpusample() {
 
   // Check resolve_dflash_depth for --drafter-depth and --drafter-tree-wide (11..15 and clamp above 15).
   {
-    // Zero-flag NemoChonk MoE-optimal defaults: tree=7, wide=7, cut=0.25, depth=7 (avoids wide=15/cut=0.02 cliff)
+    // Zero-flag NemoChonk MoE-optimal defaults: tree=7, wide=7, depth=7; cut=0.30 on TP1/TP2, 0.25 on TP4
     serve::Options z;
+    z.tp = 2;
     check(arch::nemochonk::resolve_dflash_tree(z) == 7, "zero-flag default tree == 7");
     check(arch::nemochonk::resolve_dflash_tree_wide(z) == 7, "zero-flag default tree_wide == 7");
     check(arch::nemochonk::resolve_dflash_depth(z) == 7, "zero-flag default depth == 7");
-    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "zero-flag default cut == 0.25");
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.30) < 1e-9, "zero-flag TP2 default cut == 0.30");
+    z.tp = 1;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.30) < 1e-9, "zero-flag TP1 default cut == 0.30");
+    z.tp = 4;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "zero-flag TP4 default cut == 0.25");
+    z.tp = 2;
+    z.drafter_cut = 0.25;
+    z.drafter_cut_explicit = true;
+    check(std::fabs(arch::nemochonk::resolve_dflash_cut(z) - 0.25) < 1e-9, "explicit --drafter-cut 0.25 wins on TP2");
 
     // Explicit --drafter-tree 0 disables tree mode and keeps global chain cut default (0.02)
     {

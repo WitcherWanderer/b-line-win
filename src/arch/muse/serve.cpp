@@ -48,9 +48,15 @@ void check(const serve::Options &o) {
   if (!o.drafter_model.empty() && o.drafter != 0) {
     if (!DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + " is not a DFlash 2 / DSpine checkpoint (the Muse assistant is)");
-    const auto dc = DFlashConfig::load(o.drafter_model, 16);
-    if (dc.block != 16 || dc.kind != arch::DFlashConfig::Kind::dflash2)
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": the Muse assistant is a DFlash 2 block-16 drafter");
+    try {
+      const auto dc = DFlashConfig::load(o.drafter_model, 16);
+      if (dc.block != 16 || dc.kind != arch::DFlashConfig::Kind::dflash2)
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": the Muse assistant is a DFlash 2 block-16 drafter");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }

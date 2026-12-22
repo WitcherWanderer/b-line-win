@@ -165,11 +165,21 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   need(c.window >= 2, "sliding_window");
   // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
   if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
-    need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
+    const std::string qm = ModelConfig::str_or(*q, "quant_method", "");
     const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
-    need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
-    need(!act || !act->is_bool() || !act->b, "quantization_config: desc_act true (act order) is not implemented");
+    const bool gptq_ok = (qm == "gptq") &&
+                         (ModelConfig::int_or(*q, "bits", -1) == 4) &&
+                         (ModelConfig::int_or(*q, "group_size", -1) == k::kW4Group) &&
+                         (sym && sym->is_bool() && sym->b) &&
+                         (!act || !act->is_bool() || !act->b);
+    if (!gptq_ok) {
+      const std::string kind = qm.empty() ? "unknown" : qm;
+      throw std::runtime_error(
+          "dflash: unsupported pre-quantized drafter checkpoint (quant_method='" + kind +
+          "'; only BF16/FP16 safetensors or symmetric GPTQ 4-bit group_size=128 without desc_act are supported). "
+          "Pass a standard BF16 safetensors drafter (e.g. DBlaze-P8 / DBlaze-P7 or the BF16 assistant) "
+          "with --drafter-int4 1 to quantize on load.");
+    }
   }
   return c;
 }

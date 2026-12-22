@@ -41,9 +41,15 @@ void check(const serve::Options &o) {
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + " is not a DFlash-2 / DBlaze-2 checkpoint");
-    const auto dc = DFlashConfig::load(o.drafter_model, 16);
-    if (dc.hidden != 3072 || dc.vocab != 262144)
-      throw serve::OptionError("NemoChonk --drafter-model mismatch: expected hidden=3072 vocab=262144");
+    try {
+      const auto dc = DFlashConfig::load(o.drafter_model, 16);
+      if (dc.hidden != 3072 || dc.vocab != 262144)
+        throw serve::OptionError("NemoChonk --drafter-model mismatch: expected hidden=3072 vocab=262144");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + ": " + e.what());
+    }
     if (o.lookup)
       throw serve::OptionError("NemoChonk DBlaze-2 drafter requires --lookup 0");
   }
