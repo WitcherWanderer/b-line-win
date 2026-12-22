@@ -1,4 +1,5 @@
 // Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
+#include <filesystem>
 // xenithium-server: the OpenAI-compatible HTTP server over the serving engine.
 // xenithium-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
 // xenithium-server --stub --model DIR... GPU-less: a scripted engine behind the real server
@@ -157,6 +158,11 @@ class MemWatch {
 std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok) {
   std::string src;
   auto out = text::resolve_eos_ids(dir, tok, &src);
+  if (out.empty() && std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors") &&
+      std::filesystem::exists(std::filesystem::path(dir) / "tekken.json")) {
+    out = {2};
+    src = "nemochonk pack default </s>";
+  }
   if (out.empty())
     std::fprintf(stderr, "server: WARNING no end-of-reply token id found in %s (generation_config.json eos_token_id, tokenizer_config.json eos_token): replies will run to max_tokens\n", dir.c_str());
   else

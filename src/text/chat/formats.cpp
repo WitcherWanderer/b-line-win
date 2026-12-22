@@ -498,6 +498,10 @@ class JinjaChat final : public text::ChatFormat {
   const Value *effort_for(const text::ChatOptions &opt, Value &store) const override { return base_->effort_for(opt, store); }
   std::vector<std::string_view> reasoning_efforts() const override { return base_->reasoning_efforts(); }
   std::string_view default_reasoning_effort() const override { return base_->default_reasoning_effort(); }
+  std::shared_ptr<const core::ConstraintSpec> content_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                 const text::Tokenizer &tok) const override {
+    return base_->content_constraint(std::move(inner), tok);
+  }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;

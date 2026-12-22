@@ -12,11 +12,11 @@ xenithium_kernel_family(gemm
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp
-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp
+  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
   REF     qsa_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
-  XL      gdn_scan.cpp gdn_core16.cpp)
+  XL      gdn_scan.cpp gdn_core16.cpp nemo_gdp_xmx.cpp)
 xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp

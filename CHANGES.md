@@ -20,7 +20,7 @@ variables.
 
 ## Native Windows build (b-line-win, 20 Dec 2026)
 
-Not part of nxtlvltech's B-Line. Based on B-Line v1.4.1.
+Not part of nxtlvltech's B-Line. Based on B-Line v1.4.3.
 
 - New `win/` folder: Windows stand-ins for the POSIX calls, a Schannel TLS client, a Windows image decoder, build and start
   scripts, tests. See [win/README.md](win/README.md).

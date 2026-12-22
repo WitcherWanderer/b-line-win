@@ -12,7 +12,7 @@ fl=com.split()+['-O1','-fp-model=precise','-fms-runtime-lib=dll','-include',q(W/
 h=lambda *n:['obj/host/'+x+'.obj' for x in n]
 U=h('src_util_fetch','win_server_tls_win','win_server_wic','win_server_media_stub','win_posix_net','win_posix_win','src_util_image','src_util_image_png','src_util_image_jpeg','src_util_json')
 L=['-lws2_32','-lsecur32','-lwindowscodecs','-lole32']
-J={'fetch':(B/'t/test_fetch.cpp',['-include',q(W/'tests/test_extra.hpp')],U),'image':(S/'tests/test_image.cpp',[],U),
+J={'fetch':(B/'t/test_fetch.cpp',['-include',q(W/'tests/test_extra.hpp')],U),'image':(S/'tests/test_image.cpp',['-Dpopen=_popen','-Dpclose=_pclose'],U),
    'vision_host':(S/'tests/test_vision_host.cpp',[],U+h('src_model_vision','src_model_config','src_kernels_pack')),
    'image_prefix':(S/'tests/test_image_prefix_host.cpp',[],U+h('src_core_batch_engine','src_core_engine','src_core_sampler','src_model_kv_spill')),
    'chat_muse':(S/'tests/test_chat_muse.cpp',[],U+h(*['src_text_'+x for x in 'tokenizer unicode json_constraint json_regex jinja chat_registry'.split()],

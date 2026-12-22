@@ -55,7 +55,7 @@ void check(const serve::Options &o) {
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
 
-int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 1024; }
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
 
 bool is_tp2_row(const serve::Options &o) {
   const char *e = std::getenv("XEN_MUSE_TP2_ROW");
@@ -124,7 +124,7 @@ class Backend final : public serve::Backend {
       auto enc = std::make_unique<MuseVisionEncoder>(cpu_offload ? nullptr : fab_.get(), pack_dir, cpu_offload, o.threads);
       const VisionStats vst = enc->stats();
       vision_store_ = std::make_unique<MuseVisionStore>(std::move(enc), model_->vocab(), o.vision_max_pixels, o.vision_images);
-      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<MuseMediaHook>(*vision_store_, o.vision_ffmpeg);
       model_->set_vision_store(vision_store_.get());
       constexpr double G = 1073741824.0;
       std::fprintf(stderr,

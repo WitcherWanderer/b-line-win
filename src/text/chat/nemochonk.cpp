@@ -155,7 +155,7 @@ class NemoChat final : public ChatFormat {
     out.clear();
     if (opt.spans) opt.spans->clear();
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, false)) return false;
+    if (!normalise_messages(messages, msgs, err, true, true)) return false;
     string_view effort = default_reasoning_effort();
     Value alias;
     if (const Value *e = effort_for(opt, alias); e && !e->is_null())
@@ -209,10 +209,27 @@ class NemoChat final : public ChatFormat {
         token("[INST]");
         bool seen = false;
         for (;; ++i) {
-          const std::string text = msgs[i].content();
-          if (!text.empty()) {
+          const auto &um = msgs[i];
+          bool has_any = false;
+          for (size_t p = 0; p < um.parts.size(); ++p) {
+            const uint8_t kind = p < um.image.size() ? um.image[p] : 0;
+            if (kind == 1 || kind == 2 || !um.parts[p].empty()) {
+              has_any = true;
+              break;
+            }
+          }
+          if (has_any) {
             if (seen) data("\n\n");
-            data(text);
+            for (size_t p = 0; p < um.parts.size(); ++p) {
+              const uint8_t kind = p < um.image.size() ? um.image[p] : 0;
+              if (kind == 1) {
+                token("[IMG]");
+              } else if (kind == 2) {
+                return fail(err, "NemoChonk does not support video input.");
+              } else if (!um.parts[p].empty()) {
+                data(um.parts[p]);
+              }
+            }
             seen = true;
           }
           if (i + 1 == msgs.size() || msgs[i + 1].role != "user") break;
