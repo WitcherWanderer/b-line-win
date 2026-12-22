@@ -447,6 +447,56 @@ int main(int argc, char **argv) {
         parser_case(*nat, c);
         ++q4_parser;
       }
+      {  // Tool results arrive in reverse call order. Media keeps the run in input order.
+        json::Value msgs;
+        json::parse(R"([
+          {"role":"user","content":"Look"},
+          {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"before"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"after"}]},
+          {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}
+        ])", msgs);
+        json::Value media;
+        json::parse(R"([
+          {"role":"user","content":"Look"},
+          {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"clip","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"preview","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"start"},
+            {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}},{"type":"text","text":"end"}]},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+            {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}
+        ])", media);
+        const std::string image = "<|vision_start|><|image_pad|><|vision_end|>";
+        const std::string video = "<|vision_start|><|video_pad|><|vision_end|>";
+        for (const text::ChatFormat *f : {nat.get(), jin.get()}) {
+          text::ChatOptions opt;
+          std::vector<text::TextSpan> spans;
+          opt.images = true;
+          opt.spans = &spans;
+          std::string out, err;
+          const std::string renderer = f == nat.get() ? " (built-in)" : " (Jinja)";
+          auto special_count = [&](const std::string &token) {
+            int count = 0;
+            for (const auto &span : spans)
+              if (span.special && span.begin <= out.size() && token.size() <= out.size() - span.begin &&
+                  out.compare(span.begin, token.size(), token) == 0) ++count;
+            return count;
+          };
+          const std::string turns = "<|im_start|>tool\nbefore" + image + "after\n<|im_end|>\n<|im_start|>tool\none\ntwo\n<|im_end|>\n";
+          check(f->render(msgs, nullptr, opt, out, err) && special_count(image) == 1 && out.find(turns) != std::string::npos,
+                "qwen4: tool image stays a placeholder between text parts, text-only result joins with newlines" + renderer);
+          const bool ok = f->render(media, nullptr, opt, out, err);
+          check(ok && out.find("<|im_start|>tool\nstart" + video + "end\n<|im_end|>\n") != std::string::npos,
+                "qwen4: tool video stays a placeholder between text parts" + renderer);
+          check(ok && out.find("<|im_start|>tool\n" + image + video + "\n<|im_end|>\n") != std::string::npos,
+                "qwen4: media-only tool result keeps image and video adjacent and in order" + renderer);
+          check(ok && special_count(image) == 1 && special_count(video) == 2,
+                "qwen4: tool image and both videos have special spans" + renderer);
+        }
+      }
       json::Value store;
       const json::Value none = json::Value::string("none"), med = json::Value::string("Medium"), bogus = json::Value::string("bogus"), n = json::Value::integer(1);
       // the JSON false / 0 as well (the server's thinking switch reads them as off): off, not a 400
