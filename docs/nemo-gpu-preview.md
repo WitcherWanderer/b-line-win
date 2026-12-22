@@ -1,89 +1,93 @@
-# NemoChonk-Nano-95B-A7B on Intel Arc Pro B70 & B60 (`v1.4.2`)
+# NemoChonk-Nano-95B-A7B on Intel Arc Pro B70 & B60 (`v1.4.3`)
 
-Full SOTA GPU serving for Mistral 5 Nano (**`NemoChonk-Nano-95B-A7B-Preview`**) on **4× B70, 2× B70, 2× B60 (24 GB), and 1× B70 (experimental)** GPUs in B-Line (`v1.4.2`) — built on the community GPU port by **`@TanWeiXuan`** (`#51`) and **`@deriknel`** (`#53`, `#54`, `#55`, `#56`, `#72`).
+Full SOTA GPU serving for Mistral 5 Nano (**`NemoChonk-Nano-95B-A7B-Preview`**) on **4× B70, 2× B70, 2× B60 (24 GB), and 1× B70 (experimental)** GPUs in B-Line (`v1.4.3`) — built on the community GPU work by **`@TanWeiXuan`** (`#51`), **`@deriknel`** (`#53–#56`, `#72`, `#82`, `#83`), **`@gregnetau`** (`#75`, `#79`), and **`@nicois`** (`#70`).
 
 <p align="center">
-  <img src="images/nemo-b70-hero.png" alt="NemoChonk-Nano-95B-A7B v1.4.2 on Intel Arc Pro B70 &amp; B60" width="100%">
+  <img src="images/nemo-b70-hero.png" alt="NemoChonk-Nano-95B-A7B v1.4.3 on Intel Arc Pro B70 &amp; B60" width="100%">
 </p>
 
-## What's New in `v1.4.2`
+## What's New in `v1.4.3`
 
-- **5-Layer `DBlaze-2 V2` Speculative Drafter (`--drafter 1 --drafter-model DIR --drafter-depth 5`):** Zero-contamination drafter trained on `48,000` on-policy trajectories (`safetensors` + cross-platform `llama.cpp` GGUF `bf16` / `q8_0` / `q4_k_m`), beating both Plain decode (`+14.0–14.5%`) and Native MTP-3 (`+12.1–12.4%`) at model-card **`T=1.0, top_p=0.95`** (Copy Lookup OFF) across 2× B70, 4× B70, and 2× B60.
-- **16-Row On-Device SYCL `GpuSampler` (`XEN_NEMO_GPU_SAMPLE=1`, `kMaxRows=16`):** Eliminates host `262K`-vocab logit D2H + CPU softmax overhead across all verify depths up to 16 rows (`+0.08 ms/row` linear scaling, removing the prior `kMaxRows=8` `+11 ms/step` fallback cliff; `0.000 GiB` VRAM).
-- **Pareto-Leading `2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`):** Per-projection mixed `MXFP4` (24 up-proj) + `IQ3_S` / `IQ2_S` with `ReLU²` Zero-Sign Dither + `Q6_K` dense trunk, beating Unsloth `UD-IQ3_XXS` (`KL 0.07035`) while fitting under **`22.8 GiB/card`** at full **`128K --kv int4`** context with `DBlaze-2 V2` active.
-- **Native `MXFP4 + Q8_0` Safetensors Pack (`51.3 GiB` incl. `mtp/`, `KL = 0.00467` vs BF16):** Bit-exact copy of all `28/28` Mistral OCP `MXFP4` expert layers (`57,344` tensors) + `Q8_0` dense trunk + exact `BF16` DSA sparse indexers & routers + `F32` norms (`-42.4%` active decode bytes/tok). Also remains compatible with legacy GGUF/`.i4` packs.
-- **4-Card `WireQuad` INT8-g32 + 72-Barrier Fusion (`XEN_NEMO_WIRE_I8=1`):** Cuts `TP4` allreduce wire traffic and boosts `TP4` prefill by `+17–30%` (exact BF16 fallback with `XEN_NEMO_WIRE_I8=0`).
-- **Full `1M` Context (`1,048,576`) via Rotated 4-Bit KV (`--kv int4`) + Native FP8 E4M3 Indexer:** Cuts `1M` KV+GDP footprint by `-68%` (`10.03 → 3.19 GiB` total), running `1M` live on both `2×` and `4×` B70 (`13.8–16.0 GiB/card` on `4× B70`).
-- **All 4 Issue `#72` Fixes & Multi-Slot Concurrency (`--slots 1..8`, `--graphs 1`):** Clean `--drafter 0` disable even when `mtp/` is present, seamless single-slot graphed drafting ↔ concurrent batched decode transitions, EOS fallback, and strict option checks + PR `#65` KV metrics (`vllm:kv_cache_usage_perc`, `xenithium:kv_used_tokens`).
-- **Prefix Cache (`snap_fork`), Tier-2 RAM/NVMe Swap & Lossless Copy Lookup:** `--prefix-cache 1`, `--kv-spill-dir ram|/path` (CRC32-verified), and `--copy-lookup 1` (`0.000 GiB` VRAM, bit-exact).
-- **30-Layer Pixtral Vision Tower (`1.684 GiB` `Q8-g128`, `--vision-model DIR`):** Fast Card-0 GPU (`--vision 1`, `+1.71 GiB` on Card 0 only, `~84 ms` warm encode, `1.09 s` OCR) or zero-VRAM CPU offload (`--vision-cpu 1`, `+0.000 GiB` GPU VRAM, `2.73 s` OCR), crediting `@deriknel` PR `#55`.
-- **Single-Card `1× B70` (`--tp 1`, Experimental):** GPU `IQ2_XXS`/`IQ2_S` loader + `--kv int4` + zero-VRAM CPU Vision (`--vision-cpu 1`). *(Note: sub-4-bit re-quantization from Mistral's native `MXFP4` incurs double-quantization error; flagship `< 0.25` KL at `< 29 GiB` awaits an upstream BF16 release.)*
-- **Full API Compatibility & Toolchain:** Serves **OpenAI Chat Completions (`/v1/chat/completions`, `/v1/completions`)**, **OpenAI Responses (`/v1/responses`)**, and **Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`)**; supports Intel **oneAPI `2026.2+`** (including `2026.3+`).
+- **Adaptive Wide-Tree Speculative Drafting (`tree=7, tree_wide=7, cut=0.25` default out of the box):** Full tree-aware verification across all 32 recurrent GDP layers (unified 1-kernel 32L rollback `k_gdp_rollback_all_layers`, reused for tree `leaf` commit) and all 8 sparse DSA layers (tree-masked indexer & SDPA, in-place KV compaction, GPU tree sampling), pushing **`4× B70` to `212.9 tok/s` (`+54.9%` vs `v1.4.2`)**, **`2× B70` to `158.4–159.9 tok/s` (`+36.8%`)**, and **`2× B60` Mixed Pack to `115.7 tok/s` (`+28.7%`)** at model-card **`T=1.0, top_p=0.95` (Copy Lookup OFF)**.
+- **Zero-Flag MoE-Optimal Defaults:** Omitting `--drafter-tree-wide` / `--drafter-cut` automatically selects NemoChonk's MoE-optimal `tree=7, tree_wide=7, cut=0.25` (avoiding the 512-expert `wide=15, cut=0.02` verify cliff while honoring every explicit CLI/env override) and automatically selects `batch=4096` on 32 GB B70 (single-slot `<=256K`), `2048` on multi-slot B70, and `1024` on 24 GB B60 — zero hidden env vars required.
+- **`5.3×–8.8×` Wide XMX Prefill (`+74.2%` Faster Than `xe-serve` at `256K`):** 128-GRF `Bin=64, N=16` XMX `s8×s8` MXFP4 MoE prefill + CSR-binned 128-GRF XMX `IQ3_S`/`IQ2_S` prefill (`0` extra VRAM, `5.3×` on `2× B60`) + 256-GRF XMX FP8 indexer & online-softmax SDPA (`nemo_dsa_xmx.cpp`) + Chunk-16 WY XMX GDP recurrence (`nemo_gdp_xmx.cpp`) + zero-barrier ESIMD `k_gdp_conv` + `kMoeArN=4096` INT8 wire.
+- **Zero-Atomic `TpGpuSampler` (`-1.5 ms/step`) & On-Load INT4 Drafter + `HEAD_W4` (`-0.58 ms/step`):** Work-group local histograms (`launch_hist_fast`) with pinned async D2H readback, plus `--drafter-int4 1` on-load INT4 draft linear weights & draft `lm_head` (`XEN_NEMO_DRAFTER_HEAD_W4=1`, target `lm_head` untouched).
+- **Multi-Slot `C=1..8` Scaling (`1→N→1` Auto-Fallback):** Solo requests run Wide-Tree (`verifies_trees()`); concurrent bursts seamlessly switch to multi-slot shared chain drafting (`4× B70 C=8` **`580.0 tok/s`**, `98/user`; `2× B70 C=8` **`349.3` wall / `586.1` sum-of-streams dec**) and resume Wide-Tree when bursts drain (`0` leaked slots).
+- **Community PRs Merged:** **`#70`** (`@nicois`: HEIC/HEIF/AVIF still + tile-grid compositing + animated WebP), **`#75`** (`@gregnetau`: opt-in Muse TP4 prefill overlap), **`#79`** (`@gregnetau`: 16-bit ESIMD `E2M1 → bf16` widen), **`#82`** (`@deriknel`: persistent `--kv-spill-dir` restart reload, verified `3/3` byte-exact), **`#83`** (`@deriknel`: decode-once FP8 indexer scoring).
+- **Full Stack Preserved:** Native bit-exact `MXFP4 + Q8_0` (`KL = 0.00467`), Pareto-leading `2× B60` Mixed Pack (`41.38 GiB`, `KL = 0.05681`), `1M` Context (`--kv int4`, **`1M` NIAH `4/4 PASS` at `1,245 tok/s`**), 30-layer Pixtral Vision (`1.09 s` GPU / `2.73 s` CPU), OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`) APIs, and Intel **oneAPI `2026.2+`**.
 
 ---
 
-## 1. Verified `v1.4.2` Master Benchmarks (`RELEASE-CONDITIONS.md`, `FAULT_DELTA = 0`)
+## 1. Verified `v1.4.3` Master Benchmarks (`RELEASE-CONDITIONS.md`, `FAULT_DELTA = 0`)
 
-Primary headline follows [`docs/RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md): **`T=1.0, top_p=0.95` with Copy Lookup OFF (`--lookup 0 --copy-lookup 0`)** across 10 held-out 5-domain prompts (`2× Math, 2× Code, 2× Tool, 2× Prose, 2× Chat`, `max_tokens=512`) on `xenithium-server`, `FAULT_DELTA = 0` (`SEL`, `errsrc`, `PCIe AER`, `xe` kernel log). Greedy (`T=0.0`) and Copy Lookup ON (`--copy-lookup 1`) are measured and labeled separately.
+All primary decode numbers follow [`docs/RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md): **`T=1.0, top_p=0.95` with Copy Lookup OFF (`--lookup 0 --copy-lookup 0`)** across 10 held-out 5-domain prompts (`2× Math, 2× Code, 2× Tool, 2× Prose, 2× Chat`, `max_tokens=512`) on `xenithium-server`, `FAULT_DELTA = 0` (`SEL`, `errsrc`, `PCIe AER`, `xe` kernel log), and **`10/10` byte-exact lossless verification (`ndiff = 0`)**. Greedy (`T=0.0`) and Copy Lookup ON (`--copy-lookup 1`) are measured and labeled separately.
 
-### 1A. `2× B70` & `4× B70` Head-to-Head (`nemo-sota-mxfp4-q8`, `KL = 0.00467`)
+### 1A. `4× B70`, `2× B70`, `2× B60` & `1× B70` Headline Decode (Copy Lookup OFF)
 
-| Topology | Mode | Peak VRAM / Card | **`T=1.0, p=0.95` Decode / Wall `tok/s`** *(vs Plain / vs MTP-3)* | `T=1.0` `tok/step` | `T=1.0` `ms/step` | *Greedy `T=0.0` Decode / Wall `tok/s` (Separate)* |
-|---|---|---:|---|---:|---:|---:|
-| 2× B70 `TP2` | Plain (`--drafter 0`, Copy OFF) | `25.21 GiB` | `102.0` / `100.6` *(base)* | `1.002` | `9.82 ms` | `110.2` / `108.6` *(base)* |
-| 2× B70 `TP2` | Native MTP-3 (`--mtp-depth 3`, Copy OFF) | `26.16 GiB` | `104.3` / `102.5` *(+2.2%)* | `1.932` | `18.52 ms` | `125.2` / `122.8` *(+13.7%)* |
-| 2× B70 `TP2` | **DBlaze-2 V2** (`d=5, cut=0.05`, Copy OFF) | `26.14 GiB` | **`116.9`** / `114.7` *(**+14.5%** / **+12.1%** vs MTP-3)* | `1.797` | `15.37 ms` | **`133.4`** / `130.7` *(+21.1%)* |
-| 2× B70 `TP2` | *Separate:* DBlaze-2 V2 + **Copy Lookup ON** | `26.16 GiB` | `117.4` / `115.2` *(+15.0% / +12.6% vs MTP-3)* | `1.812` | `15.43 ms` | `136.1` / `133.2` *(+23.5%)* |
-| 4× B70 `TP4` | Plain (`--drafter 0`, Copy OFF) | `13.06 GiB` | `120.7` / `119.1` *(base)* | `1.002` | `8.31 ms` | `132.8` / `131.0` *(base)* |
-| 4× B70 `TP4` | Native MTP-3 (`--mtp-depth 3`, Copy OFF) | `13.56 GiB` | `122.3` / `120.4` *(+1.4%)* | `1.921` | `15.68 ms` | `145.3` / `142.7` *(+9.4%)* |
-| 4× B70 `TP4` | **DBlaze-2 V2** (`d=5, cut=0.02`, Copy OFF) | `13.76 GiB` | **`137.5`** / `135.1` *(**+14.0%** / **+12.4%** vs MTP-3)* | `1.767` | `12.84 ms` | **`155.8`** / `152.8` *(+17.3%)* |
-| 4× B70 `TP4` | *Separate:* DBlaze-2 V2 + **Copy Lookup ON** | `13.77 GiB` | `140.9` / `138.4` *(+16.8% / +15.2% vs MTP-3)* | `1.779` | `12.61 ms` | `158.5` / `155.4` *(+19.3%)* |
+| Setup | Pack & Mode | Peak VRAM / Card | **`T=1.0, p=0.95` Decode / Wall `tok/s`** | vs `v1.4.2` Chain | *Greedy `T=0.0` (Separate)* |
+|---|---|---:|---|---:|---:|
+| **4× B70 `TP4`** | `MXFP4+Q8`, **Wide-Tree `tw7`** (`cut=0.25, dint4=1`) | `15.04 GiB` | **`212.9`** / `197.5` *(real `tw7` `208.0` / `191.3`; Math `271.4`, Tool `270.8`, Code `232.3`)* | **`+54.9%`** *(+76.5% vs Plain `120.7`)* | **`226.9–237.2`** *(Copy ON `242.3`)* |
+| **2× B70 `TP2`** | `MXFP4+Q8`, **Wide-Tree `tw7`** (`cut=0.30, dint4=1`) | `27.66 GiB` | **`158.4–159.9`** / `147.4` *(Tool `231.5`, Math `206.5`, Code `162.3`)* | **`+36.8%`** *(+56.7% vs Plain `102.0`)* | **`183.5–185.5`** *(Copy ON `163.0` `T=1.0`)* |
+| **2× B60 `24 GB`*** | `2×B60 Mixed` (`41.38 GiB`, `KL 0.0568`), **Wide-Tree `tw7`** (`batch=1024`) | **`22.76 GiB`** | **`115.7`** / `106.7` *(Tool `162.8`, Math `140.8`, Code `116.6`, Prose `99.7`, Chat `105.6`)* | **`+28.7%`** *(+33.4% vs Plain `86.7`)* | **`123.9`** / `114.0` *(+24.4% vs `99.6`)* |
+| **1× B70 `TP1`** (exp.) | `IQ2_S` (`28.5 GiB`, `36K --kv int4`), `iq_xmx=1` | `30.48 GiB` | **`57.8`** | — | **`61.2`** *(`5/5` exact)* |
 
-### 1B. Per-Domain Breakdown (`T=1.0, top_p=0.95`, Copy Lookup OFF — Decode `tok/s`)
+*\*`2× B60` Mixed Pack measured on `2× B70` confirming resident VRAM strictly `<= 22.76 GiB/card` (`<= 23.0 GiB/card`, leaving `>= 1.24 GiB/card` headroom on 24 GB B60) for both Wide-Tree decode and `128K` prefill (`22.02 GiB/card`). Real Wide-Tree width sweep on `4× B70` confirmed `tw7` (`208.00 tok/s`) beats `tw9` (`203.32`) and `tw11` (`202.02`) at `T=1.0`.*
 
-| Topology | Domain | Plain `tok/s` | Native MTP-3 `tok/s` (`tok/step`) | **DBlaze-2 V2 `tok/s` (`tok/step`)** | vs Plain | vs MTP-3 |
-|---|---|---:|---:|---:|---:|---:|
-| 2× B70 `TP2` | Math | `101.3` | `122.4` (`2.299`) | **`150.1`** (`2.655`) | `+48.2%` | `+22.6%` |
-| 2× B70 `TP2` | Code | `101.3` | `114.3` (`2.160`) | **`119.6`** (`1.848`) | `+18.0%` | `+4.7%` |
-| 2× B70 `TP2` | Tool | `102.0` | `133.7` (`2.494`) | `133.6` (`2.087`) | `+31.0%` | `-0.1%` |
-| 2× B70 `TP2` | Prose | `103.0` | `89.8` (`1.635`) | **`100.8`** (`1.475`) | `-2.1%` | `+12.3%` |
-| 2× B70 `TP2` | Chat | `102.6` | `93.0` (`1.708`) | **`104.1`** (`1.528`) | `+1.4%` | `+11.9%` |
-| 4× B70 `TP4` | Math | `120.2` | `146.5` (`2.294`) | **`177.1`** (`2.614`) | `+47.4%` | `+20.9%` |
-| 4× B70 `TP4` | Code | `119.6` | `130.9` (`2.067`) | **`145.5`** (`1.891`) | `+21.6%` | `+11.2%` |
-| 4× B70 `TP4` | Tool | `121.4` | `166.9` (`2.565`) | `150.5` (`2.037`) | `+24.0%` | `-9.9%` |
-| 4× B70 `TP4` | Prose | `121.5` | `104.5` (`1.638`) | **`122.2`** (`1.513`) | `+0.6%` | `+16.9%` |
-| 4× B70 `TP4` | Chat | `121.2` | `109.5` (`1.724`) | **`116.4`** (`1.396`) | `-3.9%` | `+6.3%` |
+### 1B. Multi-Slot Concurrency (`--slots 8 --graphs 1`, `ctx=16K`, `max_tokens=256`, Copy Lookup OFF)
 
-### 1C. `2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`, `128K --kv int4`)
+Solo `C=1` runs Wide-Tree (`tw7`); `C=2..8` automatically engages shared multi-slot chain drafting (`0` crashes, `0` leaked slots, verified clean `C=8 → C=1` Wide-Tree resumption at `182.6 tok/s` decode on `2× B70`).
+
+| Topology (Peak VRAM / Card) | Concurrency | **`T=1.0` Agg Decode `tok/s`** (`per-user`) | **`T=1.0` Agg Wall `tok/s`** (`per-user`) | *Greedy `T=0.0` Agg Decode / Wall `tok/s`* |
+|---|---:|---:|---:|---:|
+| **4× B70 `TP4`** (`15.73 GiB/card`) | `C=1` | **`249.7`** (`249.7/u`) | `176.6` (`176.6/u`) | `256.4` dec |
+| **4× B70 `TP4`** (`15.73 GiB/card`) | `C=2` | **`349.7`** (`200.1/u`) | `263.4` (`131.7/u`) | `418.0` dec (`246.2/u`) |
+| **4× B70 `TP4`** (`15.73 GiB/card`) | `C=4` | **`470.5`** (`147.4/u`) | `364.4` (`91.1/u`) | `503.1` dec (`165.1/u`) |
+| **4× B70 `TP4`** (`15.73 GiB/card`) | `C=8` | **`580.0`** (`98.4/u`) | `439.5` (`54.9/u`) | **`626.0`** dec (`101.3/u`) |
+| **2× B70 `TP2`** (`27.71 GiB/card`) | `C=1` | **`202.6`** (`202.6/u`) | **`168.2`** (`168.2/u`) | `184.6` dec / `156.2` wall |
+| **2× B70 `TP2`** (`27.71 GiB/card`) | `C=2` | **`324.6`** (`162.3/u`) | **`235.1`** (`117.6/u`) | `310.5` dec / `235.1` wall |
+| **2× B70 `TP2`** (`27.71 GiB/card`) | `C=4` | **`430.4`** (`107.6/u`) | **`284.0`** (`71.0/u`) | `438.5` dec / `301.2` wall |
+| **2× B70 `TP2`** (`27.71 GiB/card`) | `C=8` | **`586.1`** (`73.3/u`) | **`349.3`** (`43.7/u`) | `582.2` dec / **`381.4`** wall |
+
+*(On `2× B70` `C=8`, two tool prompts finished naturally early at 134 and 119 tokens while 6 streams ran to 256 tokens, so Wall Agg `349.3 tok/s` is the conservative end-to-end throughput and Sum-of-Streams Decode `586.1 tok/s` reflects active per-stream decode speed.)*
+
+### 1C. Cold Prompt Prefill Ladder (`4K → 256K` & `1M` NIAH `4/4 PASS`, `--kv int4`)
 
 <p align="center">
   <img src="images/nemo-quant-pareto.png" alt="NemoChonk-Nano-95B-A7B Quantization Quality vs Size Pareto Frontier" width="100%">
 </p>
 
-Measured on `2× B70` verifying all three modes stay strictly under **`23.0 GiB/card`** at full **`128K`** context (exact `EMERALD-739418` NIAH recall `PASS` on an `83,688`-token haystack at `21.83 GiB/card`):
+| Prompt Length | **`2× B70` `MXFP4+Q8`** (`27.47 GiB/card`, `b4096`) | `xe-serve` `2× B70` Ref | `2× B70` vs `xe-serve` | **`4× B70` `MXFP4+Q8`** (`b4096`) | **`2× B60` Mixed** (`22.02 GiB/card`, `b1024`) |
+|---:|---:|---:|---:|---:|---:|
+| **`4K`** (`4,096`) | **`4,508 tok/s`** (`0.91 s`) | `6,791` | `-33.6%` | **`4,775 tok/s`** | **`3,557 tok/s`** (`1.15 s`) |
+| **`32K`** (`32,768`) | **`4,052 tok/s`** (`8.09 s`) | `6,117` | `-33.8%` | — | **`3,235 tok/s`** (`10.13 s`) |
+| **`64K`** (`65,536`) | **`3,829 tok/s`** (`17.12 s`) | `5,497` | `-30.3%` | — | — |
+| **`128K`** (`131,072`) | **`3,615 tok/s`** (`36.25 s`) | `3,730` | `-3.1%` | **`3,819 tok/s`** | **`2,921 tok/s`** (`44.88 s`, **`5.3×`** vs `v1.4.2`) |
+| **`256K`** (`262,144`) | **`3,330 tok/s`** (`78.72 s`) | `1,912` | **`+74.2%` (`1.74×`)** | — | — |
 
-| Mode (`128K --kv int4`, Copy OFF) | Peak VRAM / Card | Fits `2× B60` (`<= 23.0 GiB`) | `T=1.0` Decode / Wall `tok/s` | `T=1.0` `tok/step` | `T=1.0` `ms/step` | *Greedy `T=0.0` Decode / Wall `tok/s`* |
-|---|---:|:---:|---:|---:|---:|---:|
-| Plain (`--drafter 0`) | **`21.83 GiB`** | **YES** | `86.7` / `83.2` | `1.003` | `11.57 ms` | `92.4` / `88.4` |
-| Native MTP-3 (`--mtp-depth 3`) | **`22.81 GiB`** | **YES** | `78.3` / `75.2` | `1.918` | `24.46 ms` | `90.9` / `86.7` |
-| **DBlaze-2 V2** (`d=5, cut=0.05`) | **`22.79 GiB`** | **YES** | **`89.9`** / `85.8` *(**+3.7%** vs Plain, **+14.8%** vs MTP-3)* | `1.755` | `19.49 ms` | **`99.6`** / `94.7` *(+7.7% vs Plain)* |
+- **`1M` Context NIAH (`--kv int4`, `2× B70`):** **`4/4 PASS`** exact recall across the full `1,048,576`-token window (`1,245 tok/s` prefill at `1M`).
+- **`1× B70` `IQ2_S` Prefill (`28.5 GiB`):** `4K` **`458 tok/s`** (`1.85×` vs `v1.4.2`), `32K` **`452 tok/s`**.
+- **Top-1 Parity:** `2× B60` Mixed (`b1024` & `b4096`) and `2× B70` `MXFP4+Q8` produce identical top-1 picks (`1032 / 1032 / 21449`) across `4K / 32K / 128K`.
 
-### 1D. Lossless Verification & Issue `#72` Multi-Slot + Graphs Smoke
+### 1D. Lossless Parity & PR `#82` Persistent Tier-2 KV Spill Restart
 
-- **Deterministic Lossless Parity (`LL10`, `max_tokens=32`, `2× B70`):** **`10/10` exact byte-for-byte match** (`DBlaze-2 V2` vs Plain, `0` diffs) at `222.6 tok/s` (`3.297 tok/step`, `+89.9%` vs Plain `117.2 tok/s`).
-- **Issue `#72` Multi-Slot + Graphs Smoke (`--slots 4 --graphs 1` w/ `DBlaze-2 V2`, `2× B70`):** **`PASS`** (`0` crashes, `0` leaked slots) — `C=1` lone `122.2 tok/s` (`2.429 tok/step`) → `C=4` concurrent **`234.6 tok/s` aggregate** (`58.1–59.5 tok/s` per user) → `C=1` return `103.6 tok/s` (`2.016 tok/step`, graphed drafting cleanly resumed).
+- **Real Wide-Tree `LL10` Lossless Parity (`tree=7(wide=7)` vs chain, `4× B70`):** **`10/10` exact match (`ndiff = 0`)**, `2.805 tok/step`, `7.823 ms/step`.
+- **PR `#82` Tier-2 KV Spill Cold Restart (`--kv-spill-dir`, `2× B70`):** **`3/3` byte-exact output match (`0` mismatch)** after full server restart (`114.46 MiB` spilled across 3 `2,607`-token prompts, restored cleanly from `index.bin` with `0` skipped files).
 
 ---
 
 ## 2. Download Verified Packs (Hugging Face)
 
-- **Main Weight Pack (`51.3 GiB` incl. `mtp/`, for `2×`/`4×` B70):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8) (`KL = 0.00467` vs BF16, `SHA256SUMS` included)
-- **30-Layer Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8) (`0.9974` GPU / `0.9997` CPU cosine, `SHA256SUMS` included)
-- **`DBlaze-2 V2` Drafter & `2× B60` Mixed Pack:** Published alongside `v1.4.2` in the [B-Line Hugging Face Organization](https://huggingface.co/nxtlvltech) (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`/`q4_k_m`, `SHA256SUMS` included).
+- **Primary `2×/4× B70` Weight Pack (`51.3 GiB` incl. `mtp/`, `KL = 0.00467`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8)
+- **`2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed)
+- **Cross-Platform `DBlaze-2 V2` Drafter (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`/`q4_k_m`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2)
+- **30-Layer Pixtral Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
 
 ```bash
 hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8 --local-dir ~/models/nemo-mxfp4-q8
 (cd ~/models/nemo-mxfp4-q8 && sha256sum -c SHA256SUMS && cd mtp && sha256sum -c SHA256SUMS)
+
+hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2 --local-dir ~/models/nemochonk-dblaze2-v2
+(cd ~/models/nemochonk-dblaze2-v2 && sha256sum -c SHA256SUMS)
 
 # Optional Vision Tower (GPU Card-0 or zero-VRAM CPU offload)
 hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8 --local-dir ~/models/nemo-vision-q8
@@ -103,21 +107,23 @@ cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test
 
 ---
 
-## 4. Launch Commands
+## 4. Launch Commands (Zero Hidden Env Vars Required)
 
-### 4× Arc Pro B70 (`TP4`) with `DBlaze-2 V2` (`137.5 tok/s` `T=1.0`, `1M` Context Capable)
+In `v1.4.3`, Wide-Tree (`tree=7, tree_wide=7, cut=0.25`), on-load INT4 drafter + `HEAD_W4`, zero-atomic `TpGpuSampler`, XMX prefill (`MXFP4`, `IQ3_S`/`IQ2_S`, `DSA`, `GDP`), INT8 wire, and VRAM-safe auto prefill batching (`4096` / `2048` on B70, `1024` on B60) are all **enabled by default**.
+
+### 4× Arc Pro B70 (`TP4`) with `DBlaze-2 V2` (`212.9 tok/s` solo `T=1.0`, `580 tok/s` @ `C=8`, `1M` Capable)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1,2,3"
 build/xenithium-server \
   --model ~/models/nemo-mxfp4-q8 \
   --host 127.0.0.1 --port 8000 \
-  --tp 4 --kv int4 --context 131072 --slots 4 \
+  --tp 4 --kv int4 --context 131072 --slots 8 \
   --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
-  --drafter-depth 5 --drafter-cut 0.02 --lookup 0 --graphs 1 --warmup 1
+  --lookup 0 --graphs 1 --warmup 1
 ```
-*(Set `--context 1048576 --slots 1` for full `1M` context in `13.8–16.0 GiB/card`.)*
+*(Set `--context 1048576 --slots 1` for full `1M` context in `15.0 GiB/card`.)*
 
-### 2× Arc Pro B70 (`TP2`) with `DBlaze-2 V2` (`116.9 tok/s` `T=1.0`)
+### 2× Arc Pro B70 (`TP2`) with `DBlaze-2 V2` (`159.9 tok/s` solo `T=1.0`, `349 wall / 586 dec` @ `C=8`)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
 build/xenithium-server \
@@ -125,11 +131,11 @@ build/xenithium-server \
   --host 127.0.0.1 --port 8000 \
   --tp 2 --kv int4 --context 131072 --slots 4 \
   --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
-  --drafter-depth 5 --drafter-cut 0.05 --lookup 0 --graphs 1 --warmup 1
+  --lookup 0 --graphs 1 --warmup 1
 ```
-*(Omit `--drafter-model` and pass `--mtp-depth 3` to use the built-in 3-step MTP sidecar; pass `--drafter 0` to run plain decode even when `mtp/` is present in the pack.)*
+*(Pass `--drafter-cut 0.30` if you want the exact `158.4–159.9` `TP2` tuning; pass `--drafter-tree 0 --drafter-depth 5` to force chain mode; omit `--drafter-model` and pass `--mtp-depth 3` for built-in MTP-3; pass `--drafter 0` for plain decode.)*
 
-### 2× Arc Pro B60 (`24 GB`) Mixed Pack (`89.9 tok/s` `T=1.0`, `128K` Context in `22.8 GiB/card`)
+### 2× Arc Pro B60 (`24 GB`) Mixed Pack (`115.7 tok/s` `T=1.0`, `128K` Prefill `2,921 tok/s` in `<= 22.8 GiB/card`)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
 build/xenithium-server \
@@ -137,40 +143,41 @@ build/xenithium-server \
   --host 127.0.0.1 --port 8000 \
   --tp 2 --kv int4 --context 131072 --slots 1 \
   --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
-  --drafter-depth 5 --drafter-cut 0.05 --lookup 0 --graphs 1 --warmup 1
+  --lookup 0 --graphs 1 --warmup 1
 ```
+*(Real 24 GB B60 hardware automatically selects `batch=1024`; when simulating B60 VRAM on 32 GB B70 cards, pass `XEN_NEMO_BATCH=1024` to enforce the exact `<= 22.76 GiB/card` cap.)*
 
-### Full `1M` Context, Multi-Slot (`--slots 8`), RAM Swap & Lossless Copy Lookup
+### Full `1M` Context, Persistent Tier-2 KV Spill & Lossless Copy Lookup
 ```bash
 # Full 1M context (1,048,576 tokens) on 2x or 4x B70
 build/xenithium-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 \
   --kv int4 --context 1048576 --slots 1 --drafter 0 --graphs 1 --warmup 1
 
-# 8 concurrent users + Prefix Cache + Tier-2 Host-RAM Swap + Lossless Copy Lookup
+# Persistent disk Tier-2 KV spill (PR #82, survives server restarts) + Copy Lookup
 build/xenithium-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 \
-  --kv int4 --context 32768 --slots 8 --drafter 0 \
-  --prefix-cache 1 --kv-spill-dir ram --copy-lookup 1 --graphs 1 --warmup 1
+  --kv int4 --context 32768 --slots 8 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
+  --prefix-cache 1 --kv-spill-dir /var/cache/bline-spill --copy-lookup 1 --graphs 1 --warmup 1
 ```
 
-### 30-Layer Pixtral Vision (GPU Card-0 or Zero-VRAM CPU Offload)
+### 30-Layer Pixtral Vision (GPU Card-0 or Zero-VRAM CPU Offload + PR `#70` HEIC/AVIF/WebP)
 ```bash
 # GPU Card-0 Vision (+1.71 GiB VRAM on Card 0 only, ~84 ms warm encode / 1.09 s OCR)
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
 build/xenithium-server \
-  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int8-v4 --drafter 0 --graphs 1 \
-  --vision 1 --vision-model ~/models/nemo-vision-q8
+  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int4 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
+  --graphs 1 --vision 1 --vision-model ~/models/nemo-vision-q8
 
 # Zero-VRAM CPU Vision (+0.000 GiB GPU VRAM across all cards, 2.73 s OCR)
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1;opencl:cpu"
 build/xenithium-server \
-  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int8-v4 --drafter 0 --graphs 1 \
-  --vision-cpu 1 --vision-model ~/models/nemo-vision-q8
+  --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int4 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
+  --graphs 1 --vision-cpu 1 --vision-model ~/models/nemo-vision-q8
 ```
 
 ---
 
 ## Credits & Licensing
 
-Built on the community NemoChonk GPU work by **`@TanWeiXuan`** (`#51`) and **`@deriknel`** (`#53–#56`, `#72`). Model weights follow the **Mistral 5 Ecosystem Open-Weight License** (`2026 - Mistral`). **B-Line** (Apache-2.0, see [LICENSE](../LICENSE) and [NOTICE](../NOTICE)) is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, not endorsed).
+Built on the community NemoChonk and B-Line work by **`@TanWeiXuan`** (`#51`), **`@deriknel`** (`#53–#56`, `#72`, `#82`, `#83`), **`@gregnetau`** (`#75`, `#79`), and **`@nicois`** (`#70`). Model weights follow the **Mistral 5 Ecosystem Open-Weight License** (`2026 - Mistral`). **B-Line** (Apache-2.0, see [LICENSE](../LICENSE) and [NOTICE](../NOTICE)) is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, not endorsed).
