@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace xenithium::kernels::nemo_gdp {
@@ -27,8 +28,10 @@ constexpr size_t kKtE = static_cast<size_t>(kU) * kDk;  // 6144 bf16
 constexpr size_t kMtE = static_cast<size_t>(kC) * kU;   // 768 bf16
 constexpr size_t kUvE = static_cast<size_t>(kDv) * kU;  // 3072 float
 
-class NemoGdpPreK;
+template <bool FastBf16> class NemoGdpPreK;
 class NemoGdpScanK;
+template <bool FastBf16> class NemoGdpScanParK;
+class NemoGdpNormK;
 
 template <class T, int N>
 SYCL_ESIMD_FUNCTION inline esimd::simd<T, N> sld(uint32_t off) {
@@ -69,7 +72,7 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N>
 }  // namespace
 
 void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const float *cout, const float *decay,
-                     const float *beta, const float *norm, float *state, const GdpXmxScratch &sc, bf16 *result_bf16) {
+                     const float *beta, const float *norm, float *state, const GdpXmxScratch &sc, bf16 *result_bf16, float *res_scratch) {
   if (rows <= 0)
     return;
   if (lh <= 0 || !qkvg || !cout || !decay || !beta || !norm || !state || !result_bf16 ||
@@ -91,10 +94,16 @@ void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const 
   float *uv = sc.uv;
   float *gcv = sc.gcv;
 
-  // ---- Kernel 1: NemoGdpPreK (one WG of 8 ESIMD threads per (chunk, head)) ----
-  q.parallel_for<NemoGdpPreK>(
-      sycl::nd_range<1>(static_cast<size_t>(n_chunks) * lh * kItems, kItems),
-      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  static const int gdp_fast_mode = []() {
+    const char *e = std::getenv("XEN_NEMO_GDP_FAST_BF16");
+    return e ? std::atoi(e) : 0;
+  }();
+
+  // ---- Kernel 1: NemoGdpPreK<FastBf16> (one WG of 8 ESIMD threads per (chunk, head)) ----
+  auto launch_pre = [&]<bool FastBf16>() {
+    q.parallel_for<NemoGdpPreK<FastBf16>>(
+        sycl::nd_range<1>(static_cast<size_t>(n_chunks) * lh * kItems, kItems),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         // SLM layout (total = 48,128 B < 64 KB):
         // kKRawH / kKRawL: row-major K [48][128] bf16 hi & lo -> 12288 B each (24576 B)
         //   (reused as kKh / kKl VNNI [cb 8][jb 3] x 512 B = 12288 B each? Wait: let's keep K VNNI in place by
@@ -260,11 +269,13 @@ void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const 
             for (int jb = 0; jb < 3; ++jb) {
               const uint32_t off = static_cast<uint32_t>((cb * 3 + jb) * 512);
               esimd::simd<bf16, 256> bh = sld<bf16, 256>(kKh + off);
-              esimd::simd<bf16, 256> bl = sld<bf16, 256>(kKl + off);
               esimd::simd<float, 128> a = acc.template select<128, 1>(jb * 128);
               a = xmx::dpas<8, 8, float, float, bf16, bf16>(a, bh, ah);
-              a = xmx::dpas<8, 8, float, float, bf16, bf16>(a, bl, ah);
-              a = xmx::dpas<8, 8, float, float, bf16, bf16>(a, bh, al);
+              if constexpr (!FastBf16) {
+                esimd::simd<bf16, 256> bl = sld<bf16, 256>(kKl + off);
+                a = xmx::dpas<8, 8, float, float, bf16, bf16>(a, bl, ah);
+                a = xmx::dpas<8, 8, float, float, bf16, bf16>(a, bh, al);
+              }
               acc.template select<128, 1>(jb * 128) = a;
             }
           }
@@ -416,11 +427,13 @@ void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const 
             for (int ib = 0; ib < 3; ++ib) {
               const uint32_t toff = static_cast<uint32_t>((lb * 3 + ib) * 512);
               esimd::simd<bf16, 256> th = sld<bf16, 256>(kTh + toff);
-              esimd::simd<bf16, 256> tl = sld<bf16, 256>(kTl + toff);
               esimd::simd<float, 128> xa = au.template select<128, 1>(ib * 128);
               xa = xmx::dpas<8, 8, float, float, bf16, bf16>(xa, th, uh);
-              xa = xmx::dpas<8, 8, float, float, bf16, bf16>(xa, tl, uh);
-              xa = xmx::dpas<8, 8, float, float, bf16, bf16>(xa, th, ul);
+              if constexpr (!FastBf16) {
+                esimd::simd<bf16, 256> tl = sld<bf16, 256>(kTl + toff);
+                xa = xmx::dpas<8, 8, float, float, bf16, bf16>(xa, tl, uh);
+                xa = xmx::dpas<8, 8, float, float, bf16, bf16>(xa, th, ul);
+              }
               au.template select<128, 1>(ib * 128) = xa;
             }
           }
@@ -462,11 +475,13 @@ void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const 
               for (int ib = 0; ib < 3; ++ib) {
                 const uint32_t toff = static_cast<uint32_t>((lb * 3 + ib) * 512);
                 esimd::simd<bf16, 256> th = sld<bf16, 256>(kTh + toff);
-                esimd::simd<bf16, 256> tl = sld<bf16, 256>(kTl + toff);
                 esimd::simd<float, 128> ya = aw.template select<128, 1>(ib * 128);
                 ya = xmx::dpas<8, 8, float, float, bf16, bf16>(ya, th, wh);
-                ya = xmx::dpas<8, 8, float, float, bf16, bf16>(ya, tl, wh);
-                ya = xmx::dpas<8, 8, float, float, bf16, bf16>(ya, th, wl);
+                if constexpr (!FastBf16) {
+                  esimd::simd<bf16, 256> tl = sld<bf16, 256>(kTl + toff);
+                  ya = xmx::dpas<8, 8, float, float, bf16, bf16>(ya, tl, wh);
+                  ya = xmx::dpas<8, 8, float, float, bf16, bf16>(ya, th, wl);
+                }
                 aw.template select<128, 1>(ib * 128) = ya;
               }
             }
@@ -486,6 +501,165 @@ void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const 
             gcv[unit] = exp1(glast);
         }
       });
+  };
+  if (gdp_fast_mode >= 1)
+    launch_pre.template operator()<true>();
+  else
+    launch_pre.template operator()<false>();
+
+  // ---- Kernel 2 (v1.4.4): 256-GRF Zero-Spill Parallel (head, v_block, k_block) NemoGdpScanParK + NemoGdpNormK ----
+  static const bool use_par_scan = []() {
+    const char *e = std::getenv("XEN_NEMO_GDP_PAR");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (use_par_scan && res_scratch != nullptr) {
+    constexpr int kVBlocks = kDv / kVRows;  // 8
+    auto launch_scan_par = [&]<bool FastBf16>() {
+      q.parallel_for<NemoGdpScanParK<FastBf16>>(
+          sycl::nd_range<1>(static_cast<size_t>(lh) * kVBlocks * kItems, kItems),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          constexpr uint32_t kSlmYPart = 0;
+          constexpr uint32_t kSlmXPart = 4096;
+          constexpr uint32_t kSlmDh = 16384;
+          constexpr uint32_t kSlmDl = 17152;
+          constexpr uint32_t kSlmOut = 17920;
+          esimd::slm_init<19968>();
+
+          const int wg = static_cast<int>(it.get_group(0));
+          const int h = wg / kVBlocks;
+          const int vb = wg % kVBlocks;
+          const int r0 = vb * kVRows;
+          const int cb = static_cast<int>(it.get_local_id(0));
+
+          float *Sp = state + (static_cast<size_t>(h) * kDv + r0) * kDk + cb * 16;
+          esimd::simd<float, 128> Sa;
+#pragma unroll
+          for (int rr = 0; rr < kVRows; ++rr)
+            Sa.template select<16, 1>(rr * 16) = esimd::block_load<float, 16>(Sp + rr * kDk);
+
+          const esimd::simd<uint32_t, kC> t_scat = esimd::simd<uint32_t, kC>(0u, 8u) + static_cast<uint32_t>(cb);
+          const esimd::simd<uint32_t, kC> t_scat_b = t_scat * 4u;
+
+          for (int chunk_id = 0; chunk_id < n_chunks; ++chunk_id) {
+            const int base = chunk_id * kC;
+            const size_t unit = static_cast<size_t>(chunk_id) * lh + h;
+
+            const esimd::simd<bf16, 128> ah(Sa);
+            {
+              const esimd::simd<bf16, 256> bq = esimd::block_load<bf16, 256>(qg + unit * kQgE + cb * 256);
+              const esimd::simd<float, 128> yp = xmx::dpas<8, 8, float, float, bf16, bf16>(esimd::simd<float, 128>(0.f), bq, ah);
+              sst<float, 128>(kSlmYPart + static_cast<uint32_t>(cb * 512), yp);
+            }
+#pragma unroll
+            for (int ib = 0; ib < 3; ++ib) {
+              const esimd::simd<bf16, 256> bw = esimd::block_load<bf16, 256>(wk + unit * kWkE + (ib * 8 + cb) * 256);
+              const esimd::simd<float, 128> xp = xmx::dpas<8, 8, float, float, bf16, bf16>(esimd::simd<float, 128>(0.f), bw, ah);
+              sst<float, 128>(kSlmXPart + static_cast<uint32_t>((ib * 8 + cb) * 512), xp);
+            }
+            esimd::barrier();
+
+            if (cb == 0) {
+              esimd::simd<float, 128> ysum = sld<float, 128>(kSlmYPart);
+#pragma unroll
+              for (int t = 1; t < 8; ++t)
+                ysum += sld<float, 128>(kSlmYPart + static_cast<uint32_t>(t * 512));
+              sst<float, 128>(kSlmOut, ysum);
+            } else if (cb <= 3) {
+              const int ib = cb - 1;
+              esimd::simd<float, 128> xsum = sld<float, 128>(kSlmXPart + static_cast<uint32_t>(ib * 8 * 512));
+#pragma unroll
+              for (int t = 1; t < 8; ++t)
+                xsum += sld<float, 128>(kSlmXPart + static_cast<uint32_t>((ib * 8 + t) * 512));
+              const float *uu = uv + unit * kUvE + r0 * kU + ib * 16;
+              esimd::simd<float, 128> df;
+#pragma unroll
+              for (int rr = 0; rr < kVRows; ++rr)
+                df.template select<16, 1>(rr * 16) = esimd::block_load<float, 16>(uu + rr * kU);
+              df -= xsum;
+              const esimd::simd<bf16, 128> dh(df);
+              const esimd::simd<bf16, 128> dl(df - esimd::simd<float, 128>(dh));
+              sst<bf16, 128>(kSlmDh + static_cast<uint32_t>(ib * 256), dh);
+              sst<bf16, 128>(kSlmDl + static_cast<uint32_t>(ib * 256), dl);
+              const esimd::simd<bf16, 256> bm = esimd::block_load<bf16, 256>(mt + unit * kMtE + ib * 256);
+              esimd::simd<float, 128> om(0.f);
+              om = xmx::dpas<8, 8, float, float, bf16, bf16>(om, bm, dh);
+              if constexpr (!FastBf16)
+                om = xmx::dpas<8, 8, float, float, bf16, bf16>(om, bm, dl);
+              sst<float, 128>(kSlmOut + static_cast<uint32_t>((ib + 1) * 512), om);
+            }
+            esimd::barrier();
+
+            const float gc = gcv[unit];
+            Sa *= gc;
+#pragma unroll
+            for (int jb = 0; jb < 3; ++jb) {
+              const size_t koff = unit * kKtE + static_cast<size_t>(cb * 3 + jb) * 256;
+              const esimd::simd<bf16, 256> kh = esimd::block_load<bf16, 256>(kt + koff);
+              const esimd::simd<bf16, 128> dh = sld<bf16, 128>(kSlmDh + static_cast<uint32_t>(jb * 256));
+              Sa = xmx::dpas<8, 8, float, float, bf16, bf16>(Sa, kh, dh);
+              if constexpr (!FastBf16) {
+                const esimd::simd<bf16, 256> kl = esimd::block_load<bf16, 256>(ktl + koff);
+                const esimd::simd<bf16, 128> dl = sld<bf16, 128>(kSlmDl + static_cast<uint32_t>(jb * 256));
+                Sa = xmx::dpas<8, 8, float, float, bf16, bf16>(Sa, kl, dh);
+                Sa = xmx::dpas<8, 8, float, float, bf16, bf16>(Sa, kh, dl);
+              }
+            }
+
+            {
+              const uint32_t roff = static_cast<uint32_t>(cb * 64);
+              const esimd::simd<float, 16> orow =
+                  esimd::slm_block_load<float, 16>(kSlmOut + 0u + roff) +
+                  esimd::slm_block_load<float, 16>(kSlmOut + 512u + roff) +
+                  esimd::slm_block_load<float, 16>(kSlmOut + 1024u + roff) +
+                  esimd::slm_block_load<float, 16>(kSlmOut + 1536u + roff);
+              esimd::slm_scatter<float, 16>(kSlmYPart + t_scat_b, orow);
+            }
+            esimd::barrier();
+
+#pragma unroll
+            for (int dt = 0; dt < 2; ++dt) {
+              const int t = cb * 2 + dt;
+              const int r = base + t;
+              if (r < rows) {
+                const esimd::simd<float, 8> ov = esimd::slm_block_load<float, 8>(kSlmYPart + static_cast<uint32_t>(t * 32));
+                const esimd::simd<float, 8> gv = esimd::block_load<float, 8>(
+                    qkvg + static_cast<size_t>(r) * stride_qkvg + ch + h * kDv + r0);
+                const esimd::simd<float, 8> gated = ov * (0.08838834764831845f * (gv * sigmoid_v(gv)));
+                esimd::block_store<float, 8>(res_scratch + static_cast<size_t>(r) * v_w + h * kDv + r0, gated);
+              }
+            }
+            if (chunk_id + 1 < n_chunks)
+              esimd::barrier();
+          }
+
+#pragma unroll
+          for (int rr = 0; rr < kVRows; ++rr)
+            esimd::block_store<float, 16>(Sp + rr * kDk, Sa.template select<16, 1>(rr * 16));
+        });
+    };
+    if (gdp_fast_mode >= 2)
+      launch_scan_par.template operator()<true>();
+    else
+      launch_scan_par.template operator()<false>();
+
+    const size_t total_rh = static_cast<size_t>(rows) * static_cast<size_t>(lh);
+    constexpr size_t kNormWg = 64;
+    const size_t norm_global = ((total_rh + kNormWg - 1) / kNormWg) * kNormWg;
+    q.parallel_for<NemoGdpNormK>(
+        sycl::nd_range<1>(norm_global, kNormWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const size_t idx = it.get_global_id(0);
+          if (idx >= total_rh)
+            return;
+          const size_t h_idx = idx % static_cast<size_t>(lh);
+          const esimd::simd<float, kDv> v = esimd::block_load<float, kDv>(res_scratch + idx * kDv);
+          const esimd::simd<float, kDv> nw = esimd::block_load<float, kDv>(norm + h_idx * kDv);
+          const float ss = esimd::reduce<float>(v * v, std::plus<>{});
+          const float inv = esimd::rsqrt(esimd::simd<float, 1>(ss / float(kDv) + 1e-5f))[0];
+          const esimd::simd<bf16, kDv> out_b(v * inv * nw);
+          esimd::block_store<bf16, kDv>(result_bf16 + idx * kDv, out_b);
+        });
+    return;
+  }
 
   // ---- Kernel 2: NemoGdpScanK (one WG of 8 ESIMD threads per head; each thread owns 8 value rows of S) ----
   q.parallel_for<NemoGdpScanK>(

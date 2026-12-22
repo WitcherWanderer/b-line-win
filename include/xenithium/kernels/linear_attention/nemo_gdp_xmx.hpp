@@ -34,6 +34,6 @@ inline size_t max_units(int rows_max, int lh) {
 // Runs the Chunk-16 WY XMX prefill recurrence + fused 1/sqrt(128) scale, SiLU gate, and per-head RMSNorm -> result_bf16.
 // Requires cout, decay, beta already populated by the parallel conv+norm kernel (rows > 4).
 void gdp_chunk16_xmx(sycl::queue &q, int lh, int rows, const float *qkvg, const float *cout, const float *decay,
-                     const float *beta, const float *norm, float *state, const GdpXmxScratch &sc, bf16 *result_bf16);
+                     const float *beta, const float *norm, float *state, const GdpXmxScratch &sc, bf16 *result_bf16, float *res_scratch = nullptr);
 
 }  // namespace xenithium::kernels::nemo_gdp
