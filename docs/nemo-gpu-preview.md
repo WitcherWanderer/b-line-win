@@ -102,19 +102,20 @@ hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8 --local-dir ~/mod
 source scripts/oneapi-env.sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
   -DXENITHIUM_NEMOCHONK=ON -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test-nemochonk-host -j8
+cmake --build build --target bline-server xenithium-nemochonk xenithium-test-nemochonk-host -j8
 ```
+*(`build/bline-server` symlinks to `build/xenithium-server`, which remains available as a compatible binary for existing scripts.)*
 
 ---
 
 ## 4. Launch Commands (Zero Hidden Env Vars Required)
 
-In `v1.4.3`, Wide-Tree (`tree=7, tree_wide=7, cut=0.25`), on-load INT4 drafter + `HEAD_W4`, zero-atomic `TpGpuSampler`, XMX prefill (`MXFP4`, `IQ3_S`/`IQ2_S`, `DSA`, `GDP`), INT8 wire, and VRAM-safe auto prefill batching (`4096` / `2048` on B70, `1024` on B60) are all **enabled by default**.
+In `v1.4.4`, Wide-Tree (`tree=7, tree_wide=7`, `cut=0.30` on `TP1`/`TP2` and `0.25` on `TP4`), on-load INT4 drafter + `HEAD_W4`, zero-atomic `TpGpuSampler`, XMX prefill (`MXFP4`, `IQ3_S`/`IQ2_S`, `DSA`, `GDP`), INT8 wire, and VRAM-safe auto prefill batching (`4096` / `2048` on B70, `1024` on B60) are all **enabled by default**.
 
 ### 4× Arc Pro B70 (`TP4`) with `DBlaze-2 V2` (`212.9 tok/s` solo `T=1.0`, `580 tok/s` @ `C=8`, `1M` Capable)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1,2,3"
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 \
   --host 127.0.0.1 --port 8000 \
   --tp 4 --kv int4 --context 131072 --slots 8 \
@@ -126,19 +127,19 @@ build/xenithium-server \
 ### 2× Arc Pro B70 (`TP2`) with `DBlaze-2 V2` (`159.9 tok/s` solo `T=1.0`, `349 wall / 586 dec` @ `C=8`)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 \
   --host 127.0.0.1 --port 8000 \
   --tp 2 --kv int4 --context 131072 --slots 4 \
   --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
   --lookup 0 --graphs 1 --warmup 1
 ```
-*(Pass `--drafter-cut 0.30` if you want the exact `158.4–159.9` `TP2` tuning; pass `--drafter-tree 0 --drafter-depth 5` to force chain mode; omit `--drafter-model` and pass `--mtp-depth 3` for built-in MTP-3; pass `--drafter 0` for plain decode.)*
+*(Pass `--drafter-cut 0.25` to override the `TP2` `0.30` default; pass `--drafter-tree 0 --drafter-depth 5` to force chain mode; omit `--drafter-model` and pass `--mtp-depth 3` for built-in MTP-3; pass `--drafter 0` for plain decode.)*
 
 ### 2× Arc Pro B60 (`24 GB`) Mixed Pack (`115.7 tok/s` `T=1.0`, `128K` Prefill `2,921 tok/s` in `<= 22.8 GiB/card`)
 ```bash
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-2xb60-mixed \
   --host 127.0.0.1 --port 8000 \
   --tp 2 --kv int4 --context 131072 --slots 1 \
@@ -152,12 +153,12 @@ build/xenithium-server \
 ### Full `1M` Context, Persistent Tier-2 KV Spill & Lossless Copy Lookup
 ```bash
 # Full 1M context (1,048,576 tokens) on 2x or 4x B70
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 \
   --kv int4 --context 1048576 --slots 1 --drafter 0 --graphs 1 --warmup 1
 
 # Persistent disk Tier-2 KV spill (PR #82, survives server restarts) + Copy Lookup
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 \
   --kv int4 --context 32768 --slots 8 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
   --prefix-cache 1 --kv-spill-dir /var/cache/bline-spill --copy-lookup 1 --graphs 1 --warmup 1
@@ -167,13 +168,13 @@ build/xenithium-server \
 ```bash
 # GPU Card-0 Vision (+1.71 GiB VRAM on Card 0 only, ~84 ms warm encode / 1.09 s OCR)
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1"
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int4 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
   --graphs 1 --vision 1 --vision-model ~/models/nemo-vision-q8
 
 # Zero-VRAM CPU Vision (+0.000 GiB GPU VRAM across all cards, 2.73 s OCR)
 export ONEAPI_DEVICE_SELECTOR="level_zero:0,1;opencl:cpu"
-build/xenithium-server \
+build/bline-server \
   --model ~/models/nemo-mxfp4-q8 --tp 2 --kv int4 --drafter 1 --drafter-model ~/models/nemochonk-dblaze2-v2 \
   --graphs 1 --vision-cpu 1 --vision-model ~/models/nemo-vision-q8
 ```

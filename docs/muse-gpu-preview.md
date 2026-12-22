@@ -27,9 +27,10 @@ For the CPU-only reference forward, see [muse-glimmer.md](muse-glimmer.md). For 
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-muse-engine xenithium-test-chat-muse -j8
+cmake --build build --target bline-server xenithium-muse-engine xenithium-test-chat-muse -j8
 ./build/xenithium-test-chat-muse   # 200 passed, 0 failed
 ```
+*(`build/bline-server` symlinks to `build/xenithium-server`, which remains available as a compatible binary for existing scripts.)*
 
 To build the QAT `g256` overlay yourself from Meta's official INT4 checkpoint:
 ```bash
@@ -49,7 +50,7 @@ export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
 export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
 export XEN_DFLASH_TREE_TEMP=1.4
 
-./build/xenithium-server \
+./build/bline-server \
   --model /path/to/muse-text-w4g32 \
   --drafter 1 --drafter-model /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
   --drafter-int4 1 --draft-vocab 0 \
@@ -66,7 +67,7 @@ export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
 export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
 export XEN_MUSE_WIRE_I8=1 XEN_MUSE_TP2_ROW=0
 
-./build/xenithium-server \
+./build/bline-server \
   --model /path/to/muse-text-w4g32 \
   --drafter 1 --drafter-model /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
   --drafter-int4 1 --draft-vocab 0 \

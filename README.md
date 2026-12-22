@@ -137,10 +137,10 @@ scripts/install.sh               # installs driver, builds engine, downloads ver
 ```bash
 git clone https://github.com/nxtlvlyt/b-line && cd b-line
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-muse-engine xenithium-test-chat-muse -j8
+cmake --build build --target bline-server xenithium-muse-engine xenithium-test-chat-muse -j8
 ```
 
-See **[docs/muse-gpu-preview.md](docs/muse-gpu-preview.md)** for ready-to-paste `1×`, `2×`, and `4×` B70 launch commands and `scripts/muse/build_qat_pack.py`.
+`build/bline-server` and `build/bline-bench` are created automatically alongside the compatible `xenithium-server` and `xenithium-bench` binaries. See **[docs/muse-gpu-preview.md](docs/muse-gpu-preview.md)** for ready-to-paste `1×`, `2×`, and `4×` B70 launch commands and `scripts/muse/build_qat_pack.py`.
 
 ---
 
@@ -177,7 +177,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | [muse-gpu-preview.md](docs/muse-gpu-preview.md) | Muse-Glimmer 1.5 `v1.4.1` build, `TP1`/`TP2`/`TP4`, Vision, 4-bit KV &amp; launch commands |
 | [install.md](docs/install.md) | Installer flags, day-2 updates, rollback &amp; safety checks ([SECURITY.md](SECURITY.md)) |
 | [connect.md](docs/connect.md) | OpenAI (`/v1/chat/completions`, `/v1/responses`) &amp; Anthropic (`/v1/messages`) API + coding tools |
-| [bench-guide.md](docs/bench-guide.md) | Running reproducible `xenithium-bench` suites &amp; comparing servers |
+| [bench-guide.md](docs/bench-guide.md) | Running reproducible `bline-bench` (`xenithium-bench`) suites &amp; comparing servers |
 | [drafting.md](docs/drafting.md) | DFlash-2 &amp; DBlaze speculative decoding details |
 | [troubleshooting.md](docs/troubleshooting.md) | PCIe topology, chipset slots (`XEN_P2P_MODE=host`), kernels, RAM &amp; containers |
 | [upstream-reference.md](docs/upstream-reference.md) | Archived upstream reference tables, kernel map &amp; architecture overview |
