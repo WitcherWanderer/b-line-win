@@ -6428,8 +6428,11 @@ public:
       }
     }
     // Records outlive the process, so the tag also names the pack: another pack's record must not match.
+    // By its canonical path: ./pack and /abs/pack are the same one.
+    std::error_code path_ec;
+    const auto canonical = std::filesystem::weakly_canonical(model_dir_, path_ec);
     uint64_t h = 0xCBF29CE484222325ull; // FNV-1a
-    for (const unsigned char ch : model_dir_)
+    for (const unsigned char ch : path_ec ? model_dir_ : canonical.string())
       h = (h ^ ch) * 0x100000001B3ull;
     spill_tag_ = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
     if (!spill_ram_on_)
@@ -6441,6 +6444,7 @@ public:
   // Takes over the records an earlier run left in spill_dir_, oldest first so the newest is evicted last. A file of
   // another pack or layout, or one cut short, is left alone and never restored. The CRC is checked on restore.
   void spill_scan() {
+    ensure(spill_map_.empty(), "spill_scan needs an empty store");
     namespace fs = std::filesystem;
     std::vector<std::pair<fs::file_time_type, SpillEntry>> found;
     int skipped = 0;
@@ -6448,7 +6452,7 @@ public:
     for (fs::directory_iterator it(spill_dir_, ec), end; !ec && it != end; it.increment(ec)) {
       const std::string name = it->path().filename().string();
       unsigned long long key = 0;
-      if (std::sscanf(name.c_str(), "tp_spill_%llu.bin", &key) != 1 || key == 0 ||
+      if (std::sscanf(name.c_str(), "tp_spill_%llu.bin", &key) != 1 || key == 0 || key == UINT64_MAX ||
           name != "tp_spill_" + std::to_string(key) + ".bin")
         continue;
       spill_next_key_ = std::max<uint64_t>(spill_next_key_, key + 1);
@@ -6476,7 +6480,8 @@ public:
       found.emplace_back(time, std::move(ent));
     }
     std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    for (auto &[time, ent] : found) {
+    for (auto &record : found) {
+      SpillEntry &ent = record.second;
       const uint64_t key = ent.key;
       spill_used_ += ent.bytes;
       spill_lru_.push_front(key);
