@@ -160,6 +160,7 @@ struct Options {
   bool drafter_tree_explicit = false;
   bool drafter_tree_wide_explicit = false;
   bool drafter_wide_explicit = false;
+  bool drafter_feat_tap_explicit = false;
   // With a block drafter: the block drafter drafts steps of fewer sequences than this, the checkpoint's MTP layer
   // steps from this many on (the default 9: the block drafter for 1-8 sequences)
   int drafter_mtp_from = 9;

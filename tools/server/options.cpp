@@ -775,8 +775,13 @@ int parse(int argc, char **argv, serve::Options &o) {
   // --drafter-feat-tap / --drafter-feat-shift on the command line win (also an explicit 0). Anything but 0 / 1 is refused.
   {
     const auto bit = [](const char *v) { return std::string_view(v) == "1" ? 1 : std::string_view(v) == "0" ? 0 : -1; };
+    o.drafter_feat_tap_explicit = given("--drafter-feat-tap");
     if (!given("--drafter-feat-tap"))
-      if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
+      if (const char *v = std::getenv("XEN_DRAFTER_FEAT_TAP"); v && v[0] != '\0') {
+        const int b = bit(v);
+        o.drafter_feat_tap = b;
+        if (b >= 0) o.drafter_feat_tap_explicit = true;
+      }
     if (!given("--drafter-feat-shift"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
     // Opt-in test-time MoE top-k the same way (flags win, also an explicit 0 / none). A non-integer is refused by validate().
