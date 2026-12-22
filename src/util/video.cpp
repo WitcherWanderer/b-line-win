@@ -106,8 +106,13 @@ std::string forced_demuxer(std::string_view b) {
 // refuses the input before spawning ffmpeg.
 std::string forced_image_demuxer(std::string_view b) {
   if (b.size() < 4) return {};
-  // RIFF....WEBP: a WebP container.
-  if (b.compare(0, 4, "RIFF") == 0 && b.size() >= 12 && b.compare(8, 4, "WEBP") == 0) return "webp_pipe";
+  // RIFF....WEBP: a WebP container. An animated WebP leads with a VP8X chunk whose flags byte (offset 20)
+  // carries the animation bit (0x02); webp_pipe cannot read one (ffprobe reports 0x0), so it goes to
+  // webp_anim, which refuses a static file -- the two demuxers partition the format, as the VP8X flag does.
+  if (b.compare(0, 4, "RIFF") == 0 && b.size() >= 12 && b.compare(8, 4, "WEBP") == 0) {
+    if (b.size() >= 21 && b.compare(12, 4, "VP8X") == 0 && (static_cast<uint8_t>(b[20]) & 0x02) != 0) return "webp_anim";
+    return "webp_pipe";
+  }
   // GIF8: a GIF.
   if (b.compare(0, 4, "GIF8") == 0) return "gif";
   // BM: a BMP.
