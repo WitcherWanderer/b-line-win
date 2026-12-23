@@ -423,7 +423,7 @@ int main() {
   }
 
 
-  // 9. Cascade3VisionBridge exact safetensors load + BF16 projection & 2D layout parity
+  // 9. Cascade3PostVisionGraft exact safetensors load + 2D sincos + encode_visual_kv + forward_from_kv parity
   {
     namespace fs = std::filesystem;
     using namespace xenithium::arch::nemotron_h;
@@ -440,20 +440,15 @@ int main() {
       std::memcpy(&f, &u, 4);
       return f;
     };
-    auto rbf16 = [&](float f) -> float { return bf16_to_f32(f32_to_bf16(f)); };
 
-    const int I = 32, O = 48, M = 24;
-    const float eps = 1e-6f;
-    const fs::path tmp_dir = fs::temp_directory_path() / "xen_test_cascade3_vision_bridge";
-    const fs::path vb_dir = tmp_dir / "vision-bridge";
-    fs::create_directories(vb_dir);
+    const int I = 24, Dv = 16, Vh = 2, Vff = 24, D = 32, Dca = 16, Nh = 2, Dff = 16, P = 16;
+    const int Vlayers = 2, Nlayers = 2;
+    const fs::path tmp_dir = fs::temp_directory_path() / "xen_test_cascade3_post_vision_graft";
+    fs::remove_all(tmp_dir);
+    const fs::path vg_dir = tmp_dir / "vision-graft";
+    fs::create_directories(vg_dir);
 
-    {
-      std::ofstream cf(vb_dir / "config.json");
-      cf << "{\"architecture\":\"Cascade3InklingVisionBridge\",\"in_dim\":32,\"out_dim\":48,\"hidden_dim\":24,\"target_rms\":0.015,\"eps\":1e-6}\n";
-    }
-
-    auto make_vec = [&](int n, float scale, int seed) {
+    auto make_bf16 = [&](int n, float scale, int seed) {
       std::vector<uint16_t> v(static_cast<size_t>(n));
       for (int i = 0; i < n; ++i) {
         const float x = std::sin(static_cast<float>(i * 13 + seed * 7 + 1) * 0.37f) * scale;
@@ -461,171 +456,364 @@ int main() {
       }
       return v;
     };
-
-    const auto pre_n = make_vec(I, 1.0f, 1);
-    const auto res_w = make_vec(O * I, 0.15f, 2);
-    const auto gate_w = make_vec(M * I, 0.15f, 3);
-    const auto up_w = make_vec(M * I, 0.15f, 4);
-    const auto dn_w = make_vec(O * M, 0.15f, 5);
-    const auto post_n = make_vec(O, 0.02f, 6);
-    const auto st_e = make_vec(O, 0.02f, 7);
-    const auto sep_e = make_vec(O, 0.02f, 8);
-    const auto end_e = make_vec(O, 0.02f, 9);
-
-    struct Rec { std::string name; std::vector<int64_t> sh; const std::vector<uint16_t> *v; };
-    const std::vector<Rec> recs = {
-        {"pre_norm.weight", {I}, &pre_n},
-        {"res_proj.weight", {O, I}, &res_w},
-        {"gate_proj.weight", {M, I}, &gate_w},
-        {"up_proj.weight", {M, I}, &up_w},
-        {"down_proj.weight", {O, M}, &dn_w},
-        {"post_norm.weight", {O}, &post_n},
-        {"vision_start_emb", {O}, &st_e},
-        {"vision_row_sep_emb", {O}, &sep_e},
-        {"vision_end_emb", {O}, &end_e},
+    auto make_f32 = [&](int n, float scale, int seed) {
+      std::vector<float> v(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i)
+        v[static_cast<size_t>(i)] = std::cos(static_cast<float>(i * 11 + seed * 5 + 3) * 0.29f) * scale;
+      return v;
     };
-    std::string hdr = "{";
-    uint64_t off = 0;
-    for (size_t idx = 0; idx < recs.size(); ++idx) {
-      if (idx) hdr += ",";
-      const uint64_t nb = recs[idx].v->size() * 2ULL;
-      hdr += "\"" + recs[idx].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
-      for (size_t d = 0; d < recs[idx].sh.size(); ++d) {
-        if (d) hdr += ",";
-        hdr += std::to_string(recs[idx].sh[d]);
-      }
-      hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
-      off += nb;
-    }
-    hdr += "}";
 
-    const fs::path st_file = vb_dir / "cascade3_inkling_vision_graft_v1.safetensors";
-    {
-      std::ofstream sf(st_file, std::ios::binary);
+    struct StTensor {
+      std::string name;
+      std::string dtype;
+      std::vector<int64_t> sh;
+      std::vector<uint8_t> bytes;
+    };
+    auto add_bf16 = [](std::vector<StTensor> &ts, const std::string &name,
+                       const std::vector<int64_t> &sh, const std::vector<uint16_t> &v) {
+      StTensor t{name, "BF16", sh, {}};
+      t.bytes.resize(v.size() * 2);
+      std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+      ts.push_back(std::move(t));
+    };
+    auto add_f32 = [](std::vector<StTensor> &ts, const std::string &name,
+                      const std::vector<int64_t> &sh, const std::vector<float> &v) {
+      StTensor t{name, "F32", sh, {}};
+      t.bytes.resize(v.size() * 4);
+      std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+      ts.push_back(std::move(t));
+    };
+    auto write_st = [](const fs::path &file, const std::vector<StTensor> &ts) {
+      std::string hdr = "{";
+      uint64_t off = 0;
+      for (size_t idx = 0; idx < ts.size(); ++idx) {
+        if (idx) hdr += ",";
+        const uint64_t nb = ts[idx].bytes.size();
+        hdr += "\"" + ts[idx].name + "\":{\"dtype\":\"" + ts[idx].dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < ts[idx].sh.size(); ++d) {
+          if (d) hdr += ",";
+          hdr += std::to_string(ts[idx].sh[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+        off += nb;
+      }
+      hdr += "}";
+      std::ofstream sf(file, std::ios::binary);
       const uint64_t hlen = hdr.size();
       sf.write(reinterpret_cast<const char *>(&hlen), 8);
       sf.write(hdr.data(), static_cast<std::streamsize>(hlen));
-      for (const auto &r : recs)
-        sf.write(reinterpret_cast<const char *>(r.v->data()), static_cast<std::streamsize>(r.v->size() * 2));
-      CHECK(sf.good());
-    }
+      for (const auto &t : ts)
+        sf.write(reinterpret_cast<const char *>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+      if (!sf.good()) throw std::runtime_error("write_st failed");
+    };
 
-    // Verify auto-discovery under <model_dir>/vision-bridge/
+    auto write_graft_dir = [&](const fs::path &dir, bool zero_out_projs) {
+      fs::create_directories(dir);
+      {
+        std::ofstream cf(dir / "config.json");
+        cf << "{\"architecture\":\"Cascade3PostVisionGraft\",\"version\":\"1.0\","
+           << "\"n_layers\":" << Nlayers << ",\"vis_layers\":" << Vlayers
+           << ",\"in_dim\":" << I << ",\"d_vis\":" << Dv << ",\"vis_heads\":" << Vh
+           << ",\"vis_ff\":" << Vff << ",\"d_model\":" << D << ",\"d_ca\":" << Dca
+           << ",\"n_heads\":" << Nh << ",\"d_ff\":" << Dff << ",\"pos_dim\":" << P << "}\n";
+      }
+      std::vector<StTensor> ts;
+      add_f32(ts, "vis_mean", {I}, make_f32(I, 0.25f, 1));
+      add_bf16(ts, "vis_in_ln.weight", {I}, make_bf16(I, 1.0f, 2));
+      add_bf16(ts, "vis_in_ln.bias", {I}, make_bf16(I, 0.1f, 3));
+      add_bf16(ts, "vis_in_proj.weight", {Dv, I}, make_bf16(Dv * I, 0.15f, 4));
+      add_bf16(ts, "pos_proj.weight", {Dv, P}, make_bf16(Dv * P, 0.08f, 5));
+      for (int ml = 0; ml < Vlayers; ++ml) {
+        const std::string p = "vis_mixer." + std::to_string(ml) + ".";
+        const int s = 10 + ml * 10;
+        add_bf16(ts, p + "norm1.weight", {Dv}, make_bf16(Dv, 1.0f, s + 1));
+        add_bf16(ts, p + "qkv.weight", {3 * Dv, Dv}, make_bf16(3 * Dv * Dv, 0.12f, s + 2));
+        add_bf16(ts, p + "proj.weight", {Dv, Dv}, make_bf16(Dv * Dv, 0.12f, s + 3));
+        add_bf16(ts, p + "norm2.weight", {Dv}, make_bf16(Dv, 1.0f, s + 4));
+        add_bf16(ts, p + "gate_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 5));
+        add_bf16(ts, p + "up_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 6));
+        add_bf16(ts, p + "down_proj.weight", {Dv, Vff}, make_bf16(Dv * Vff, 0.12f, s + 7));
+      }
+      for (int b = 0; b < Nlayers; ++b) {
+        const std::string p = "blocks." + std::to_string(b) + ".";
+        const int s = 50 + b * 20;
+        add_bf16(ts, p + "q_norm.weight", {D}, make_bf16(D, 1.0f, s + 1));
+        add_bf16(ts, p + "kv_norm.weight", {Dv}, make_bf16(Dv, 1.0f, s + 2));
+        add_bf16(ts, p + "q_proj.weight", {Dca, D}, make_bf16(Dca * D, 0.12f, s + 3));
+        add_bf16(ts, p + "k_proj.weight", {Dca, Dv}, make_bf16(Dca * Dv, 0.12f, s + 4));
+        add_bf16(ts, p + "v_proj.weight", {Dca, Dv}, make_bf16(Dca * Dv, 0.12f, s + 5));
+        add_bf16(ts, p + "o_proj.weight", {D, Dca},
+                 zero_out_projs ? std::vector<uint16_t>(static_cast<size_t>(D * Dca), 0)
+                                : make_bf16(D * Dca, 0.12f, s + 6));
+        add_bf16(ts, p + "ff_norm.weight", {D}, make_bf16(D, 1.0f, s + 7));
+        add_bf16(ts, p + "ff_gate.weight", {Dff, D}, make_bf16(Dff * D, 0.12f, s + 8));
+        add_bf16(ts, p + "ff_up.weight", {Dff, D}, make_bf16(Dff * D, 0.12f, s + 9));
+        add_bf16(ts, p + "ff_down.weight", {D, Dff},
+                 zero_out_projs ? std::vector<uint16_t>(static_cast<size_t>(D * Dff), 0)
+                                : make_bf16(D * Dff, 0.12f, s + 10));
+      }
+      write_st(dir / "cascade3_inkling_vision_graft_v1.safetensors", ts);
+    };
+
+    write_graft_dir(vg_dir, false);
     const std::string resolved = resolve_cascade3_vision_bridge_file(tmp_dir.string(), "");
-    CHECK(resolved == st_file.string());
+    CHECK(resolved == (vg_dir / "cascade3_inkling_vision_graft_v1.safetensors").string());
 
-    Cascade3VisionBridge bridge(resolved, 4);
-    CHECK(bridge.config().in_dim == I);
-    CHECK(bridge.config().out_dim == O);
-    CHECK(bridge.config().hidden_dim == M);
-    CHECK(bridge.config().image_token_id == 998);
+    Cascade3PostVisionGraft graft(resolved, 4);
+    CHECK(graft.config().n_layers == Nlayers);
+    CHECK(graft.config().vis_layers == Vlayers);
+    CHECK(graft.config().in_dim == I);
+    CHECK(graft.config().d_vis == Dv);
+    CHECK(graft.config().d_model == D);
+    CHECK(graft.config().d_ca == Dca);
+    CHECK(graft.config().d_ff == Dff);
+    CHECK(graft.config().image_token_id == 998);
 
-    for (auto [ht, wt] : std::vector<std::pair<int, int>>{{1, 1}, {3, 4}, {4, 2}}) {
-      const int n_vis = ht * wt;
-      const auto vis = make_vec(n_vis * I, 0.8f, 100 + ht * 10 + wt);
-      std::vector<uint16_t> got;
-      bridge.project(vis.data(), ht, wt, got);
-      const int64_t expect_rows = static_cast<int64_t>(ht) * (wt + 1) + 1;
-      CHECK(Cascade3VisionBridge::output_tokens(ht, wt) == expect_rows);
-      CHECK(static_cast<int64_t>(got.size()) == expect_rows * O);
-
-      // Reference computation
-      std::vector<std::vector<uint16_t>> y_ref(static_cast<size_t>(n_vis), std::vector<uint16_t>(static_cast<size_t>(O)));
-      for (int r = 0; r < n_vis; ++r) {
-        std::vector<float> xn(static_cast<size_t>(I));
-        double ss = 0.0;
-        for (int i = 0; i < I; ++i) { const double v = bf16_to_f32(vis[static_cast<size_t>(r) * I + i]); ss += v * v; }
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss / I + eps));
-        for (int i = 0; i < I; ++i)
-          xn[static_cast<size_t>(i)] = rbf16(rbf16(bf16_to_f32(vis[static_cast<size_t>(r) * I + i]) * inv) * bf16_to_f32(pre_n[static_cast<size_t>(i)]));
-
-        std::vector<float> hb(static_cast<size_t>(M));
-        for (int m = 0; m < M; ++m) {
-          float sg = 0.0f, su = 0.0f;
-          for (int i = 0; i < I; ++i) {
-            sg += bf16_to_f32(gate_w[static_cast<size_t>(m) * I + i]) * xn[static_cast<size_t>(i)];
-            su += bf16_to_f32(up_w[static_cast<size_t>(m) * I + i]) * xn[static_cast<size_t>(i)];
-          }
-          const float gb = rbf16(sg), ub = rbf16(su);
-          hb[static_cast<size_t>(m)] = rbf16(rbf16(gb / (1.0f + std::exp(-gb))) * ub);
-        }
-        std::vector<float> yp(static_cast<size_t>(O));
-        for (int o = 0; o < O; ++o) {
-          float sr = 0.0f, sd = 0.0f;
-          for (int i = 0; i < I; ++i) sr += bf16_to_f32(res_w[static_cast<size_t>(o) * I + i]) * xn[static_cast<size_t>(i)];
-          for (int m = 0; m < M; ++m) sd += bf16_to_f32(dn_w[static_cast<size_t>(o) * M + m]) * hb[static_cast<size_t>(m)];
-          yp[static_cast<size_t>(o)] = rbf16(rbf16(sr) + rbf16(sd));
-        }
-        double ss2 = 0.0;
-        for (int o = 0; o < O; ++o) ss2 += static_cast<double>(yp[static_cast<size_t>(o)]) * yp[static_cast<size_t>(o)];
-        const float inv2 = static_cast<float>(1.0 / std::sqrt(ss2 / O + eps));
-        for (int o = 0; o < O; ++o)
-          y_ref[static_cast<size_t>(r)][static_cast<size_t>(o)] = f32_to_bf16(rbf16(yp[static_cast<size_t>(o)] * inv2) * bf16_to_f32(post_n[static_cast<size_t>(o)]));
+    // Verify 2D sincos boundary values for (1, 1)
+    {
+      std::vector<float> p11;
+      make_2d_sincos(1, 1, P, p11);
+      CHECK(static_cast<int>(p11.size()) == P);
+      const int q = P / 4;
+      for (int i = 0; i < q; ++i) {
+        CHECK(std::fabs(p11[static_cast<size_t>(i)]) < 1e-6f);
+        CHECK(std::fabs(p11[static_cast<size_t>(q + i)] - 1.0f) < 1e-6f);
+        CHECK(std::fabs(p11[static_cast<size_t>(2 * q + i)]) < 1e-6f);
+        CHECK(std::fabs(p11[static_cast<size_t>(3 * q + i)] - 1.0f) < 1e-6f);
       }
-
-      // Verify exact 2D layout interleaving: [start, row_0, sep, ..., row_{ht-1}, end]
-      int64_t row_cursor = 0;
-      for (int o = 0; o < O; ++o) CHECK(got[static_cast<size_t>(row_cursor * O + o)] == st_e[static_cast<size_t>(o)]);
-      ++row_cursor;
-      for (int hr = 0; hr < ht; ++hr) {
-        for (int wc = 0; wc < wt; ++wc) {
-          const int idx = hr * wt + wc;
-          for (int o = 0; o < O; ++o)
-            CHECK(got[static_cast<size_t>(row_cursor * O + o)] == y_ref[static_cast<size_t>(idx)][static_cast<size_t>(o)]);
-          ++row_cursor;
-        }
-        if (hr + 1 < ht) {
-          for (int o = 0; o < O; ++o) CHECK(got[static_cast<size_t>(row_cursor * O + o)] == sep_e[static_cast<size_t>(o)]);
-          ++row_cursor;
-        }
-      }
-      for (int o = 0; o < O; ++o) CHECK(got[static_cast<size_t>(row_cursor * O + o)] == end_e[static_cast<size_t>(o)]);
-      CHECK(row_cursor + 1 == expect_rows);
     }
 
-    // 10. Cascade3VisionStore ring allocation, lease release, and Cascade3MediaHook
+    // Encode visual KV for (1,1) and (3,4), verify thread determinism (1 vs 4 threads) and text-only bypass
+    Cascade3PostVisionGraft graft_1t(resolved, 1);
+    for (auto [ht, wt] : std::vector<std::pair<int, int>>{{1, 1}, {3, 4}}) {
+      const auto vis = make_bf16(ht * wt * I, 0.7f, 100 + ht * 10 + wt);
+      CachedVisualKV kv4, kv1;
+      graft.encode_visual_kv(vis.data(), ht, wt, kv4);
+      graft_1t.encode_visual_kv(vis.data(), ht, wt, kv1);
+      CHECK(kv4.nv == ht * wt);
+      CHECK(kv4.n_layers == Nlayers);
+      CHECK(kv4.n_heads == Nh);
+      CHECK(kv4.head_dim == Dca / Nh);
+      for (int b = 0; b < Nlayers; ++b) {
+        CHECK(kv4.layer_k[static_cast<size_t>(b)] == kv1.layer_k[static_cast<size_t>(b)]);
+        CHECK(kv4.layer_v[static_cast<size_t>(b)] == kv1.layer_v[static_cast<size_t>(b)]);
+      }
+
+      const int T = 3;
+      const auto h_in = make_bf16(T * D, 0.5f, 200 + ht);
+      std::vector<uint16_t> out4(static_cast<size_t>(T * D), 0);
+      std::vector<uint16_t> out1(static_cast<size_t>(T * D), 0);
+      graft.forward_from_kv(h_in.data(), T, {&kv4}, out4.data());
+      graft_1t.forward_from_kv(h_in.data(), T, {&kv1}, out1.data());
+      CHECK(out4 == out1);
+
+      bool any_diff = false;
+      for (size_t i = 0; i < out4.size(); ++i) {
+        CHECK(std::isfinite(bf16_to_f32(out4[i])));
+        if (out4[i] != h_in[i]) any_diff = true;
+      }
+      CHECK(any_diff);
+
+      // Strict text-only zero-touch bypass (empty kv_list -> bit-exact copy)
+      std::vector<uint16_t> out_bypass(static_cast<size_t>(T * D), 0);
+      graft.forward_from_kv(h_in.data(), T, {}, out_bypass.data());
+      CHECK(out_bypass == h_in);
+    }
+
+    // 10. Multi-image concatenation equivalence (kv_list={kvA, kvB} == single concatenated KV)
+    {
+      const auto visA = make_bf16(2 * 3 * I, 0.6f, 301);
+      const auto visB = make_bf16(2 * 2 * I, 0.6f, 302);
+      CachedVisualKV kvA, kvB;
+      graft.encode_visual_kv(visA.data(), 2, 3, kvA);
+      graft.encode_visual_kv(visB.data(), 2, 2, kvB);
+
+      CachedVisualKV kvCat;
+      kvCat.ht = 1;
+      kvCat.wt = kvA.nv + kvB.nv;
+      kvCat.nv = kvA.nv + kvB.nv;
+      kvCat.n_layers = Nlayers;
+      kvCat.n_heads = Nh;
+      kvCat.head_dim = Dca / Nh;
+      kvCat.layer_k.resize(static_cast<size_t>(Nlayers));
+      kvCat.layer_v.resize(static_cast<size_t>(Nlayers));
+      for (int b = 0; b < Nlayers; ++b) {
+        const int hd = kvCat.head_dim;
+        kvCat.layer_k[static_cast<size_t>(b)].resize(static_cast<size_t>(Nh) * kvCat.nv * hd);
+        kvCat.layer_v[static_cast<size_t>(b)].resize(static_cast<size_t>(Nh) * kvCat.nv * hd);
+        for (int h = 0; h < Nh; ++h) {
+          float *kd = kvCat.layer_k[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvCat.nv * hd;
+          float *vd = kvCat.layer_v[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvCat.nv * hd;
+          std::memcpy(kd, kvA.layer_k[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvA.nv * hd,
+                      static_cast<size_t>(kvA.nv * hd) * sizeof(float));
+          std::memcpy(kd + static_cast<size_t>(kvA.nv * hd),
+                      kvB.layer_k[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvB.nv * hd,
+                      static_cast<size_t>(kvB.nv * hd) * sizeof(float));
+          std::memcpy(vd, kvA.layer_v[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvA.nv * hd,
+                      static_cast<size_t>(kvA.nv * hd) * sizeof(float));
+          std::memcpy(vd + static_cast<size_t>(kvA.nv * hd),
+                      kvB.layer_v[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kvB.nv * hd,
+                      static_cast<size_t>(kvB.nv * hd) * sizeof(float));
+        }
+      }
+      const auto h_in = make_bf16(2 * D, 0.5f, 303);
+      std::vector<uint16_t> out_list(static_cast<size_t>(2 * D));
+      std::vector<uint16_t> out_cat(static_cast<size_t>(2 * D));
+      graft.forward_from_kv(h_in.data(), 2, {&kvA, &kvB}, out_list.data());
+      graft.forward_from_kv(h_in.data(), 2, {&kvCat}, out_cat.data());
+      CHECK(out_list == out_cat);
+    }
+
+    // 11. Zero-init residual identity check (o_proj == 0 && ff_down == 0 -> exact identity)
+    {
+      const fs::path z_dir = tmp_dir / "zero-init";
+      write_graft_dir(z_dir, true);
+      Cascade3PostVisionGraft zgraft(z_dir.string(), 2);
+      const auto vis = make_bf16(2 * 2 * I, 0.8f, 401);
+      CachedVisualKV kv;
+      zgraft.encode_visual_kv(vis.data(), 2, 2, kv);
+      const auto h_in = make_bf16(2 * D, 0.9f, 402);
+      std::vector<uint16_t> h_out(static_cast<size_t>(2 * D), 0);
+      zgraft.forward_from_kv(h_in.data(), 2, {&kv}, h_out.data());
+      CHECK(h_out == h_in);
+    }
+
+    // 12. Incompatible legacy schema rejection (Flamingo / L0 MLP must throw)
+    {
+      const fs::path bad_dir = tmp_dir / "bad-flamingo";
+      write_graft_dir(bad_dir, false);
+      {
+        std::ofstream cf(bad_dir / "config.json");
+        cf << "{\"architecture\":\"Cascade3FlamingoVisionGraft\",\"version\":\"2.0\"}\n";
+      }
+      bool threw = false;
+      try {
+        Cascade3PostVisionGraft bad(bad_dir.string(), 1);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+
+    // 13. Cascade3VisionStore slot lease lifecycle, [Image] marker expansion, and Cascade3MediaHook
     {
       const int64_t vocab = 131072;
-      auto br = std::make_unique<Cascade3VisionBridge>(resolved, 2);
+      auto gr = std::make_unique<Cascade3PostVisionGraft>(resolved, 2);
       Cascade3VisionStore::EncodeFn fake_enc = [&](const xenithium::util::Image &, int64_t,
                                                    std::vector<uint16_t> &out2304, int &ht, int &wt,
                                                    double &ms, std::string &) {
         ht = 2;
         wt = 3;
-        out2304 = make_vec(ht * wt * I, 0.5f, 42);
+        out2304 = make_bf16(ht * wt * I, 0.5f, 42);
         ms = 0.1;
         return true;
       };
-      Cascade3VisionStore store(std::move(fake_enc), std::move(br), vocab, 160000, 2, 40);
+      Cascade3VisionStore store(std::move(fake_enc), std::move(gr), vocab, 518400, 2);
       Cascade3MediaHook hook(store);
       CHECK(hook.image_token() == 998);
       CHECK(hook.pad_token(0) == 998);
+      CHECK(store.substitute_token_id() == 1093);
 
       xenithium::util::Image dummy;
-      xenithium::server::MediaHook::Tokens t1, t2;
+      xenithium::server::MediaHook::Tokens t1, t2, t_fail;
       int st = 0;
       std::string err;
       CHECK(hook.add_image(dummy, t1, st, err, 1));
       CHECK(t1.base == vocab);
-      CHECK(t1.count == Cascade3VisionBridge::output_tokens(2, 3));  // 2*(3+1)+1 = 9
+      CHECK(t1.count == 1);
+      CHECK(t1.explicit_ids.size() == 3);
+      CHECK(t1.explicit_ids[0] == 1091);
+      CHECK(t1.explicit_ids[1] == 5881);
+      CHECK(t1.explicit_ids[2] == static_cast<int32_t>(vocab));
       CHECK(t1.lease != nullptr);
-      // First stored row must equal vision_start_emb
-      const uint16_t *p0 = store.row_ptr(0);
-      for (int o = 0; o < O; ++o) CHECK(p0[o] == st_e[static_cast<size_t>(o)]);
+      auto kv0 = store.get_visual_kv(0);
+      CHECK(kv0 != nullptr && kv0->nv == 6);
 
-      CHECK(hook.add_image(dummy, t2, st, err, 2));
-      CHECK(t2.base == vocab + t1.count);
-      // Release t1 lease and verify ring space is reclaimed at base == vocab
+      CHECK(hook.add_image(dummy, t2, st, err, 1));
+      CHECK(t2.base == vocab + 1);
+      CHECK(!hook.add_image(dummy, t_fail, st, err, 1));
+      CHECK(st == 400);
+
       t1.lease.reset();
       xenithium::server::MediaHook::Tokens t3;
-      CHECK(hook.add_image(dummy, t3, st, err, 3));
+      CHECK(hook.add_image(dummy, t3, st, err, 2));
       CHECK(t3.base == vocab);
-      CHECK(t3.count == t1.count);
+      CHECK(t3.count == 1);
+      CHECK(t3.explicit_ids.back() == static_cast<int32_t>(vocab));
+    }
+
+    // 14. Optional PyTorch Cascade3PostVisionGraft golden parity verification (triggered via env var)
+    if (const char *fdir = std::getenv("XEN_CASCADE3_POSTVIS_FIXTURE"); fdir && *fdir) {
+      const fs::path fd(fdir);
+      Cascade3PostVisionGraft pgraft((fd / "ckpt").string(), 8);
+      auto read_bin_u16 = [](const fs::path &fp) {
+        std::ifstream f(fp, std::ios::binary);
+        if (!f.good()) throw std::runtime_error("open fixture failed");
+        f.seekg(0, std::ios::end);
+        const size_t n = static_cast<size_t>(f.tellg()) / 2;
+        f.seekg(0, std::ios::beg);
+        std::vector<uint16_t> v(n);
+        f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * 2));
+        if (!f.good()) throw std::runtime_error("read fixture failed");
+        return v;
+      };
+      auto read_bin_f32 = [](const fs::path &fp) {
+        std::ifstream f(fp, std::ios::binary);
+        if (!f.good()) throw std::runtime_error("open fixture failed");
+        f.seekg(0, std::ios::end);
+        const size_t n = static_cast<size_t>(f.tellg()) / 4;
+        f.seekg(0, std::ios::beg);
+        std::vector<float> v(n);
+        f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * 4));
+        if (!f.good()) throw std::runtime_error("read fixture failed");
+        return v;
+      };
+      auto cos_sim = [](const std::vector<float> &a, const std::vector<float> &b, float &max_abs) {
+        if (a.size() != b.size()) throw std::runtime_error("cos_sim size mismatch");
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+          dot += static_cast<double>(a[i]) * b[i];
+          na += static_cast<double>(a[i]) * a[i];
+          nb += static_cast<double>(b[i]) * b[i];
+          max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
+        }
+        return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+      };
+
+      std::ifstream mf(fd / "meta.txt");
+      CHECK(mf.good());
+      int ht = 0, wt = 0, rows = 0;
+      mf >> ht >> wt >> rows;
+      const auto vis_in = read_bin_u16(fd / "vis_in.bf16");
+      const auto h_in = read_bin_u16(fd / "h_in.bf16");
+      const auto ref_k0 = read_bin_f32(fd / "ref_k0.f32");
+      const auto ref_v0 = read_bin_f32(fd / "ref_v0.f32");
+      const auto ref_out = read_bin_f32(fd / "ref_out.f32");
+
+      CachedVisualKV kv;
+      pgraft.encode_visual_kv(vis_in.data(), ht, wt, kv);
+      float max_k = 0.0f, max_v = 0.0f;
+      const double cos_k = cos_sim(kv.layer_k[0], ref_k0, max_k);
+      const double cos_v = cos_sim(kv.layer_v[0], ref_v0, max_v);
+
+      std::vector<uint16_t> got_u16(static_cast<size_t>(rows) * pgraft.config().d_model);
+      pgraft.forward_from_kv(h_in.data(), rows, {&kv}, got_u16.data());
+      std::vector<float> got_f32(got_u16.size());
+      for (size_t i = 0; i < got_u16.size(); ++i) got_f32[i] = bf16_to_f32(got_u16[i]);
+      float max_out = 0.0f;
+      const double cos_out = cos_sim(got_f32, ref_out, max_out);
+
+      std::printf("[PYTORCH PARITY ht=%d wt=%d rows=%d] cos_k0=%.7f (max=%.5f), cos_v0=%.7f (max=%.5f), cos_out=%.7f (max=%.5f)\n",
+                  ht, wt, rows, cos_k, max_k, cos_v, max_v, cos_out, max_out);
+      CHECK(cos_k >= 0.9999);
+      CHECK(cos_v >= 0.9999);
+      CHECK(cos_out >= 0.9999);
     }
 
     fs::remove_all(tmp_dir);
   }
 
-  std::printf("nemotron_h_host: ALL 10 WAVE-2 + VISION BRIDGE CHECKS PASS\n");
+  std::printf("nemotron_h_host: ALL 13 WAVE-2 + POST-VISION GRAFT CHECKS PASS\n");
   return 0;
 }

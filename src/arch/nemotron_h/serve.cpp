@@ -74,7 +74,7 @@ void check_options(const serve::Options &o) {
 
 #if XEN_CASCADE3_HAS_INKLING2_VISION
 int64_t vision_pixels(const serve::Options &o) {
-  return (o.vision_max_pixels > 0) ? o.vision_max_pixels : (int64_t(1024) * 1024);
+  return (o.vision_max_pixels > 0) ? o.vision_max_pixels : (int64_t(720) * 720);
 }
 #endif
 
@@ -127,23 +127,24 @@ class Backend final : public serve::Backend {
       const std::string bfile = resolve_cascade3_vision_bridge_file(o.model_dir, o.vision_bridge);
       auto qs = model_.queues();
       auto enc = std::make_shared<inkling2::Inkling2VisionEncoder>(cpu_offload ? nullptr : qs[0], vdir, cpu_offload, 16);
-      auto bridge = std::make_unique<Cascade3VisionBridge>(bfile, 16);
+      auto graft = std::make_unique<Cascade3PostVisionGraft>(bfile, 16);
       const auto vst = enc->stats();
-      const auto bst = bridge->stats();
+      const auto gst = graft->stats();
+      const auto gcfg = graft->config();
       const int64_t mpix = vision_pixels(o);
-      const int tile = enc->config().tile_size();
       Cascade3VisionStore::EncodeFn fn = [enc](const util::Image &im, int64_t mp, std::vector<uint16_t> &out2304,
                                                int &ht, int &wt, double &ms, std::string &err) {
         return enc->encode_embeddings(im, mp, out2304, ht, wt, ms, err);
       };
-      vision_store_ = std::make_unique<Cascade3VisionStore>(std::move(fn), std::move(bridge), model_.vocab(), mpix, o.vision_images, tile);
+      vision_store_ = std::make_unique<Cascade3VisionStore>(std::move(fn), std::move(graft), model_.vocab(), mpix, o.vision_images);
       media_hook_ = std::make_unique<Cascade3MediaHook>(*vision_store_, o.vision_ffmpeg);
       model_.set_vision_store(vision_store_.get());
       std::fprintf(stderr,
-                   "server: nemotron_h vision loaded (tower=%s mode=%s GPU %.2f GiB, bridge=%s CPU %.1f MiB %.2fs, max_pixels=%lld, images=%d)\n",
+                   "server: nemotron_h vision loaded (tower=%s mode=%s GPU %.2f GiB, post_graft=%s %dL-vis+%dL-xattn CPU %.1f MiB %.2fs, max_pixels=%lld, images=%d)\n",
                    vdir.c_str(), cpu_offload ? "CPU (0.00 GiB VRAM)" : "GPU Q8-g128",
                    static_cast<double>(vst.gpu_bytes) / 1073741824.0,
-                   bfile.c_str(), static_cast<double>(bst.host_bytes) / 1048576.0, bst.load_seconds,
+                   bfile.c_str(), gcfg.vis_layers, gcfg.n_layers,
+                   static_cast<double>(gst.host_bytes) / 1048576.0, gst.load_seconds,
                    static_cast<long long>(mpix), o.vision_images);
     }
 #endif

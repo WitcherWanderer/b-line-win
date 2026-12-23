@@ -2,6 +2,7 @@
 #include "xenithium/arch/nemotron_h/vision_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -9,18 +10,125 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 #include "xenithium/util/json.hpp"
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 namespace xenithium::arch::nemotron_h {
+
+struct PostVisionThreadPool {
+  using TaskFn = std::function<void(int, int)>;
+
+  int n_threads = 1;
+  std::mutex dispatch_mu;
+  std::mutex mu;
+  std::condition_variable cv_work;
+  std::condition_variable cv_done;
+  std::vector<std::thread> workers;
+  bool stop = false;
+  uint64_t gen = 0;
+  int pending = 0;
+  int total_items = 0;
+  std::shared_ptr<const TaskFn> task_fn;
+  std::exception_ptr first_exc;
+
+  explicit PostVisionThreadPool(int threads) : n_threads(std::max(1, threads)) {
+    const int nw = n_threads - 1;
+    workers.reserve(static_cast<size_t>(nw));
+    for (int w = 0; w < nw; ++w) {
+      workers.emplace_back([this, w]() {
+        uint64_t seen = 0;
+        for (;;) {
+          int begin_i = 0;
+          int end_i = 0;
+          std::shared_ptr<const TaskFn> fn;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_work.wait(lk, [&] { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            const int tid = w + 1;
+            const int n = total_items;
+            const int nt = n_threads;
+            begin_i = static_cast<int>((static_cast<int64_t>(n) * tid) / nt);
+            end_i = static_cast<int>((static_cast<int64_t>(n) * (tid + 1)) / nt);
+            fn = task_fn;
+          }
+          std::exception_ptr local_exc;
+          if (fn && begin_i < end_i) {
+            try {
+              (*fn)(begin_i, end_i);
+            } catch (...) {
+              local_exc = std::current_exception();
+            }
+          }
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            if (local_exc && !first_exc) first_exc = local_exc;
+            if (--pending == 0) cv_done.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  ~PostVisionThreadPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv_work.notify_all();
+    for (auto &t : workers) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  template <typename Fn>
+  void parallel_for(int n, Fn &&fn) {
+    if (n <= 0) return;
+    if (n_threads <= 1 || n < 2) {
+      fn(0, n);
+      return;
+    }
+    std::lock_guard<std::mutex> dlk(dispatch_mu);
+    const int nw = static_cast<int>(workers.size());
+    auto fn_sp = std::make_shared<const TaskFn>([&fn](int b, int e) { fn(b, e); });
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      total_items = n;
+      task_fn = fn_sp;
+      first_exc = nullptr;
+      pending = nw;
+      ++gen;
+    }
+    cv_work.notify_all();
+    std::exception_ptr main_exc;
+    const int end0 = static_cast<int>(static_cast<int64_t>(n) / n_threads);
+    if (end0 > 0) {
+      try {
+        fn(0, end0);
+      } catch (...) {
+        main_exc = std::current_exception();
+      }
+    }
+    std::exception_ptr rethrow_exc;
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv_done.wait(lk, [&] { return pending == 0; });
+      task_fn.reset();
+      rethrow_exc = main_exc ? main_exc : first_exc;
+      first_exc = nullptr;
+    }
+    if (rethrow_exc) std::rethrow_exception(rethrow_exc);
+  }
+};
+
 namespace {
 
 constexpr const char *kDefaultBridgeFile = "cascade3_inkling_vision_graft_v1.safetensors";
@@ -36,18 +144,36 @@ inline uint16_t f32_to_bf16_rne(float f) {
   uint32_t u;
   std::memcpy(&u, &f, sizeof(u));
   if ((u & 0x7F800000u) == 0x7F800000u) {
-    // NaN / Inf: preserve NaN payload non-zero
     uint16_t h = static_cast<uint16_t>(u >> 16);
     if ((u & 0x007FFFFFu) != 0u && (h & 0x007Fu) == 0u) h |= 1u;
     return h;
   }
-  // Round-to-nearest-even matching PyTorch / IEEE BF16
   const uint32_t lsb = (u >> 16) & 1u;
   u += 0x7FFFu + lsb;
   return static_cast<uint16_t>(u >> 16);
 }
 
 inline float round_bf16(float f) { return bf16_to_f32(f32_to_bf16_rne(f)); }
+
+// Deterministic 8-way unrolled FP32 dot product (auto-vectorizes to AVX2/AVX-512 FMA under -fp-model=precise)
+inline float dot_f32(const float *a, const float *b, int n) {
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+  int k = 0;
+  for (; k + 8 <= n; k += 8) {
+    s0 += a[k + 0] * b[k + 0];
+    s1 += a[k + 1] * b[k + 1];
+    s2 += a[k + 2] * b[k + 2];
+    s3 += a[k + 3] * b[k + 3];
+    s4 += a[k + 4] * b[k + 4];
+    s5 += a[k + 5] * b[k + 5];
+    s6 += a[k + 6] * b[k + 6];
+    s7 += a[k + 7] * b[k + 7];
+  }
+  float acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+  for (; k < n; ++k) acc += a[k] * b[k];
+  return acc;
+}
 
 struct TensorRec {
   std::string dtype;
@@ -59,366 +185,698 @@ struct TensorRec {
 void parse_safetensors_header(std::ifstream &in, uint64_t file_size, uint64_t &data_off,
                               std::unordered_map<std::string, TensorRec> &out) {
   if (file_size < 8) throw std::runtime_error("vision_bridge: safetensors file truncated (< 8 bytes)");
-  uint64_t hdr_len = 0;
-  in.read(reinterpret_cast<char *>(&hdr_len), 8);
-  if (!in || hdr_len == 0 || hdr_len > (64ULL << 20) || 8ULL + hdr_len > file_size)
+  uint64_t hlen = 0;
+  in.read(reinterpret_cast<char *>(&hlen), 8);
+  if (!in || hlen == 0 || hlen > (64ULL << 20) || hlen > file_size - 8)
     throw std::runtime_error("vision_bridge: invalid safetensors header length");
-  std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
-  in.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+  std::string hdr(static_cast<size_t>(hlen), '\0');
+  in.read(hdr.data(), static_cast<std::streamsize>(hlen));
   if (!in) throw std::runtime_error("vision_bridge: failed reading safetensors header");
+  data_off = 8 + hlen;
 
-  json::Value root;
-  if (!json::parse(hdr_str, root) || !root.is_object())
+  json::Value jv;
+  if (!json::parse(hdr, jv) || !jv.is_object())
     throw std::runtime_error("vision_bridge: invalid JSON in safetensors header");
+  const uint64_t data_size = file_size - data_off;
 
-  data_off = 8ULL + hdr_len;
-  const uint64_t payload_sz = file_size - data_off;
-  for (const auto &[k, v] : root.obj) {
+  for (const auto &[k, v] : jv.obj) {
     if (k == "__metadata__") continue;
     if (!v.is_object()) throw std::runtime_error("vision_bridge: invalid tensor entry: " + k);
-    TensorRec rec;
-    const std::string *dt = v.get_string("dtype");
-    const json::Value *sh = v.get("shape");
-    const json::Value *offs = v.get("data_offsets");
-    if (!dt || !sh || !sh->is_array() || !offs || !offs->is_array() || offs->arr.size() != 2)
+    const auto *dt = v.get("dtype");
+    const auto *sh = v.get("shape");
+    const auto *offs = v.get("data_offsets");
+    if (!dt || !dt->is_string() || !sh || !sh->is_array() || !offs || !offs->is_array() ||
+        offs->arr.size() != 2) {
       throw std::runtime_error("vision_bridge: malformed tensor metadata: " + k);
-    rec.dtype = *dt;
-    for (const auto &dim : sh->arr) {
-      if (!dim.is_number() || dim.num < 0)
-        throw std::runtime_error("vision_bridge: invalid shape dim for " + k);
-      rec.shape.push_back(static_cast<int64_t>(dim.num));
     }
-    if (!offs->arr[0].is_number() || !offs->arr[1].is_number())
+    TensorRec r;
+    r.dtype = dt->str;
+    for (const auto &d : sh->arr) {
+      if (!d.is_number() || d.num < 0)
+        throw std::runtime_error("vision_bridge: invalid shape dim for " + k);
+      r.shape.push_back(static_cast<int64_t>(d.num));
+    }
+    if (!offs->arr[0].is_number() || !offs->arr[1].is_number() || offs->arr[0].num < 0 || offs->arr[1].num < 0)
       throw std::runtime_error("vision_bridge: non-numeric data_offsets for " + k);
-    const double s0 = offs->arr[0].num;
-    const double s1 = offs->arr[1].num;
-    if (s0 < 0 || s1 < s0 || static_cast<uint64_t>(s1) > payload_sz)
+    r.off0 = static_cast<uint64_t>(offs->arr[0].num);
+    r.off1 = static_cast<uint64_t>(offs->arr[1].num);
+    if (r.off0 > r.off1 || r.off1 > data_size)
       throw std::runtime_error("vision_bridge: out-of-bounds data_offsets for " + k);
-    rec.off0 = static_cast<uint64_t>(s0);
-    rec.off1 = static_cast<uint64_t>(s1);
-    out.emplace(k, std::move(rec));
+    out.emplace(k, std::move(r));
   }
 }
 
-void read_tensor_f32_and_bf16(std::ifstream &in, uint64_t data_off,
-                              const std::unordered_map<std::string, TensorRec> &hdr,
-                              const std::string &name, const std::vector<int64_t> &expect_shape,
-                              std::vector<float> *dst_f32, std::vector<uint16_t> *dst_bf16) {
+void read_tensor_f32(std::ifstream &in, uint64_t data_off,
+                     const std::unordered_map<std::string, TensorRec> &hdr, const std::string &name,
+                     const std::vector<int64_t> &expected_shape, std::vector<float> &out) {
   auto it = hdr.find(name);
   if (it == hdr.end()) throw std::runtime_error("vision_bridge: missing required tensor: " + name);
   const TensorRec &r = it->second;
-  if (r.shape != expect_shape) {
-    throw std::runtime_error("vision_bridge: shape mismatch for " + name);
+  if (r.shape != expected_shape) {
+    std::ostringstream oss;
+    oss << "vision_bridge: shape mismatch for " << name << " (expected [";
+    for (size_t i = 0; i < expected_shape.size(); ++i) oss << (i ? "," : "") << expected_shape[i];
+    oss << "], got [";
+    for (size_t i = 0; i < r.shape.size(); ++i) oss << (i ? "," : "") << r.shape[i];
+    oss << "])";
+    throw std::runtime_error(oss.str());
   }
-  int64_t nelems = 1;
-  for (int64_t d : expect_shape) nelems *= d;
+  size_t elems = 1;
+  for (int64_t d : r.shape) elems *= static_cast<size_t>(d);
+  out.resize(elems);
   const uint64_t nbytes = r.off1 - r.off0;
-
   in.seekg(static_cast<std::streamoff>(data_off + r.off0), std::ios::beg);
   if (!in) throw std::runtime_error("vision_bridge: seek failed for " + name);
 
   if (r.dtype == "BF16") {
-    if (nbytes != static_cast<uint64_t>(nelems) * 2ULL)
+    if (nbytes != static_cast<uint64_t>(elems) * 2)
       throw std::runtime_error("vision_bridge: byte size mismatch (BF16) for " + name);
-    std::vector<uint16_t> raw(static_cast<size_t>(nelems));
-    in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(nbytes));
+    std::vector<uint16_t> tmp(elems);
+    in.read(reinterpret_cast<char *>(tmp.data()), static_cast<std::streamsize>(nbytes));
     if (!in) throw std::runtime_error("vision_bridge: read failed for " + name);
-    for (int64_t i = 0; i < nelems; ++i) {
-      const float fv = bf16_to_f32(raw[static_cast<size_t>(i)]);
+    for (size_t i = 0; i < elems; ++i) {
+      const float fv = bf16_to_f32(tmp[i]);
       if (!std::isfinite(fv)) throw std::runtime_error("vision_bridge: non-finite weight in " + name);
+      out[i] = fv;
     }
-    if (dst_f32) {
-      dst_f32->resize(static_cast<size_t>(nelems));
-      for (int64_t i = 0; i < nelems; ++i) (*dst_f32)[static_cast<size_t>(i)] = bf16_to_f32(raw[static_cast<size_t>(i)]);
-    }
-    if (dst_bf16) *dst_bf16 = std::move(raw);
   } else if (r.dtype == "F32") {
-    if (nbytes != static_cast<uint64_t>(nelems) * 4ULL)
+    if (nbytes != static_cast<uint64_t>(elems) * 4)
       throw std::runtime_error("vision_bridge: byte size mismatch (F32) for " + name);
-    std::vector<float> raw(static_cast<size_t>(nelems));
-    in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(nbytes));
+    in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(nbytes));
     if (!in) throw std::runtime_error("vision_bridge: read failed for " + name);
-    for (int64_t i = 0; i < nelems; ++i) {
-      if (!std::isfinite(raw[static_cast<size_t>(i)]))
+    for (size_t i = 0; i < elems; ++i) {
+      if (!std::isfinite(out[i]))
         throw std::runtime_error("vision_bridge: non-finite weight in " + name);
     }
-    if (dst_bf16) {
-      dst_bf16->resize(static_cast<size_t>(nelems));
-      for (int64_t i = 0; i < nelems; ++i) (*dst_bf16)[static_cast<size_t>(i)] = f32_to_bf16_rne(raw[static_cast<size_t>(i)]);
-    }
-    if (dst_f32) *dst_f32 = std::move(raw);
   } else {
     throw std::runtime_error("vision_bridge: unsupported dtype " + r.dtype + " for " + name + " (expected BF16 or F32)");
   }
 }
 
-void rmsnorm_rows_bf16_f32(const float *in, const float *weight, float *out,
-                           int rows, int dim, float eps, int threads) {
-  (void)threads;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads) if (rows >= 4)
-#endif
-  for (int r = 0; r < rows; ++r) {
-    const float *xr = in + static_cast<size_t>(r) * dim;
-    float *yr = out + static_cast<size_t>(r) * dim;
-    double ss = 0.0;
-    for (int d = 0; d < dim; ++d) {
-      const double v = static_cast<double>(xr[d]);
-      ss += v * v;
+bool exists_regular(const std::filesystem::path &p) {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(p, ec);
+}
+
+// Compute out = RMSNorm(x, w, eps) matching PyTorch BF16 RMSNorm:
+//   rms = rsqrt(mean(x^2) + eps); out = round_bf16(round_bf16(x * rms) * w)
+void rmsnorm_rows_bf16(const float *x, const float *w, int rows, int dim, float eps,
+                       float *out, PostVisionThreadPool *pool) {
+  auto work = [&](int r0, int r1) {
+    for (int r = r0; r < r1; ++r) {
+      const float *xr = x + static_cast<size_t>(r) * dim;
+      float *orow = out + static_cast<size_t>(r) * dim;
+      double ss = 0.0;
+      for (int i = 0; i < dim; ++i) {
+        const double v = static_cast<double>(xr[i]);
+        ss += v * v;
+      }
+      const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps)));
+      for (int i = 0; i < dim; ++i) {
+        orow[i] = round_bf16(round_bf16(xr[i] * inv) * w[i]);
+      }
     }
-    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps)));
-    for (int d = 0; d < dim; ++d) {
-      // Exact match to PyTorch RMSNorm.forward: (xf * rms).to(bf16) * weight.to(bf16)
-      const float normed_b = round_bf16(xr[d] * inv);
-      yr[d] = round_bf16(normed_b * weight[d]);
-    }
+  };
+  if (pool && rows >= 8) {
+    pool->parallel_for(rows, work);
+  } else {
+    work(0, rows);
   }
+}
+
+// Compute y = round_bf16(x @ W^T), x: [rows, K], W: [M, K], y: [rows, M]
+void linear_rows_bf16(const float *x, const float *W, int rows, int M, int K,
+                      float *y, PostVisionThreadPool *pool) {
+  if (rows >= 16) {
+    auto work = [&](int r0, int r1) {
+      for (int r = r0; r < r1; ++r) {
+        const float *xr = x + static_cast<size_t>(r) * K;
+        float *yr = y + static_cast<size_t>(r) * M;
+        for (int m = 0; m < M; ++m) {
+          const float *wm = W + static_cast<size_t>(m) * K;
+          yr[m] = round_bf16(dot_f32(wm, xr, K));
+        }
+      }
+    };
+    if (pool) pool->parallel_for(rows, work);
+    else work(0, rows);
+  } else {
+    const int total = rows * M;
+    auto work = [&](int i0, int i1) {
+      for (int idx = i0; idx < i1; ++idx) {
+        const int r = idx / M;
+        const int m = idx % M;
+        const float *xr = x + static_cast<size_t>(r) * K;
+        const float *wm = W + static_cast<size_t>(m) * K;
+        y[idx] = round_bf16(dot_f32(wm, xr, K));
+      }
+    };
+    if (pool && total >= 64) pool->parallel_for(total, work);
+    else work(0, total);
+  }
+}
+
+// Fused SwiGLU gate+up: sw = round_bf16(round_bf16(silu(gate(x))) * up(x))
+void swiglu_gate_up_bf16(const float *x, const float *W_gate, const float *W_up,
+                         int rows, int M, int K, float *out,
+                         PostVisionThreadPool *pool) {
+  const int total = rows * M;
+  auto work = [&](int i0, int i1) {
+    for (int idx = i0; idx < i1; ++idx) {
+      const int r = idx / M;
+      const int m = idx % M;
+      const float *xr = x + static_cast<size_t>(r) * K;
+      const float *wg = W_gate + static_cast<size_t>(m) * K;
+      const float *wu = W_up + static_cast<size_t>(m) * K;
+      const float gb = round_bf16(dot_f32(wg, xr, K));
+      const float ub = round_bf16(dot_f32(wu, xr, K));
+      const float silu_g = round_bf16(gb / (1.0f + std::exp(-gb)));
+      out[idx] = round_bf16(silu_g * ub);
+    }
+  };
+  if (pool && total >= 64) pool->parallel_for(total, work);
+  else work(0, total);
 }
 
 }  // namespace
 
 std::string resolve_cascade3_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt) {
   namespace fs = std::filesystem;
-  auto pick = [](const fs::path &p) -> std::string {
-    std::error_code ec;
-    if (fs::is_regular_file(p, ec)) return p.string();
-    if (fs::is_directory(p, ec)) {
-      const fs::path cand = p / kDefaultBridgeFile;
-      if (fs::is_regular_file(cand, ec)) return cand.string();
-    }
-    return {};
+  auto try_path = [](const fs::path &p, std::string &out) -> bool {
+    if (exists_regular(p)) { out = p.string(); return true; }
+    const fs::path f = p / kDefaultBridgeFile;
+    if (exists_regular(f)) { out = f.string(); return true; }
+    return false;
   };
-
+  std::string found;
   if (!bridge_opt.empty()) {
-    const std::string hit = pick(fs::path(bridge_opt));
-    if (!hit.empty()) return hit;
-    throw std::runtime_error("nemotron_h --vision-bridge not found: " + bridge_opt);
+    if (try_path(fs::path(bridge_opt), found)) return found;
+    throw std::runtime_error("nemotron_h --vision-bridge not found: " + bridge_opt +
+                             " (expected " + std::string(kDefaultBridgeFile) + ")");
   }
   const fs::path md(model_dir);
-  for (const fs::path &cand : {
-           md / "vision-bridge" / kDefaultBridgeFile,
-           md / kDefaultBridgeFile,
-           md.parent_path() / "cascade3-vision-bridge" / kDefaultBridgeFile,
-       }) {
-    const std::string hit = pick(cand);
-    if (!hit.empty()) return hit;
+  const std::vector<fs::path> candidates = {
+      md / "vision-graft" / kDefaultBridgeFile,
+      md / "vision-bridge" / kDefaultBridgeFile,
+      md / "Vision-Graft" / kDefaultBridgeFile,
+      md / kDefaultBridgeFile,
+      md.parent_path() / "Vision-Graft" / kDefaultBridgeFile,
+      md.parent_path() / "cascade3-vision-graft" / kDefaultBridgeFile,
+      md.parent_path() / "cascade3-vision-bridge" / kDefaultBridgeFile,
+  };
+  for (const auto &c : candidates) {
+    if (exists_regular(c)) return c.string();
   }
-  throw std::runtime_error(
-      "nemotron_h --vision requires a Cascade3-InklingVision bridge checkpoint (pass --vision-bridge PATH or place " +
-      std::string(kDefaultBridgeFile) + " under <model_dir>/vision-bridge/)");
+  throw std::runtime_error("nemotron_h --vision requires Cascade3PostVisionGraft checkpoint (" +
+                           std::string(kDefaultBridgeFile) +
+                           "); pass --vision-bridge <path> or place it under <model_dir>/vision-graft/");
 }
 
-Cascade3VisionBridge::Cascade3VisionBridge(const std::string &path, int threads)
+void make_2d_sincos(int ht, int wt, int pos_dim, std::vector<float> &out) {
+  if (ht <= 0 || wt <= 0 || pos_dim <= 0 || (pos_dim % 4) != 0)
+    throw std::invalid_argument("vision_bridge: invalid make_2d_sincos dimensions");
+  const int quarter = pos_dim / 4;
+  std::vector<double> freqs(static_cast<size_t>(quarter));
+  const double step = -std::log(100.0) / static_cast<double>(std::max(quarter - 1, 1));
+  for (int i = 0; i < quarter; ++i) {
+    freqs[static_cast<size_t>(i)] = static_cast<double>(std::exp(static_cast<float>(static_cast<double>(i) * step)));
+  }
+  std::vector<double> ys(static_cast<size_t>(ht));
+  std::vector<double> xs(static_cast<size_t>(wt));
+  for (int r = 0; r < ht; ++r) ys[static_cast<size_t>(r)] = (ht == 1) ? 0.0 : (static_cast<double>(r) / static_cast<double>(ht - 1));
+  for (int c = 0; c < wt; ++c) xs[static_cast<size_t>(c)] = (wt == 1) ? 0.0 : (static_cast<double>(c) / static_cast<double>(wt - 1));
+
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  out.resize(static_cast<size_t>(ht) * static_cast<size_t>(wt) * static_cast<size_t>(pos_dim));
+  for (int r = 0; r < ht; ++r) {
+    const double yv = ys[static_cast<size_t>(r)];
+    for (int c = 0; c < wt; ++c) {
+      const double xv = xs[static_cast<size_t>(c)];
+      float *dst = out.data() + static_cast<size_t>(r * wt + c) * static_cast<size_t>(pos_dim);
+      for (int i = 0; i < quarter; ++i) {
+        const double ay = yv * freqs[static_cast<size_t>(i)] * kTwoPi;
+        const double ax = xv * freqs[static_cast<size_t>(i)] * kTwoPi;
+        dst[i] = static_cast<float>(std::sin(ay));
+        dst[quarter + i] = static_cast<float>(std::cos(ay));
+        dst[2 * quarter + i] = static_cast<float>(std::sin(ax));
+        dst[3 * quarter + i] = static_cast<float>(std::cos(ax));
+      }
+    }
+  }
+}
+
+Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int threads)
     : threads_(std::max(1, threads)) {
   namespace fs = std::filesystem;
   const auto t0 = std::chrono::steady_clock::now();
 
   fs::path st_path(path);
   if (fs::is_directory(st_path)) st_path /= kDefaultBridgeFile;
-  if (!fs::is_regular_file(st_path))
+  if (!exists_regular(st_path))
     throw std::runtime_error("vision_bridge: cannot open safetensors file: " + st_path.string());
 
-  // Optional adjacent config.json overrides defaults cleanly
+  bool have_cfg_n_layers = false;
+  bool have_cfg_vis_layers = false;
+  bool have_cfg_vis_heads = false;
+  bool have_cfg_n_heads = false;
+
   const fs::path cfg_path = st_path.parent_path() / "config.json";
-  if (fs::is_regular_file(cfg_path)) {
+  if (exists_regular(cfg_path)) {
     std::ifstream cf(cfg_path);
-    std::ostringstream ss;
+    std::stringstream ss;
     ss << cf.rdbuf();
     json::Value jv;
-    if (json::parse(ss.str(), jv) && jv.is_object()) {
-      if (const json::Value *v = jv.get("in_dim"); v && v->is_number()) cfg_.in_dim = static_cast<int>(v->num);
-      if (const json::Value *v = jv.get("out_dim"); v && v->is_number()) cfg_.out_dim = static_cast<int>(v->num);
-      if (const json::Value *v = jv.get("hidden_dim"); v && v->is_number()) cfg_.hidden_dim = static_cast<int>(v->num);
-      if (const json::Value *v = jv.get("target_rms"); v && v->is_number()) cfg_.target_rms = static_cast<float>(v->num);
-      if (const json::Value *v = jv.get("eps"); v && v->is_number()) cfg_.eps = static_cast<float>(v->num);
-      if (const json::Value *v = jv.get("image_token_id"); v && v->is_number())
-        cfg_.image_token_id = static_cast<int32_t>(v->num);
+    if (!json::parse(ss.str(), jv) || !jv.is_object())
+      throw std::runtime_error("vision_bridge: invalid config.json next to " + st_path.string());
+    if (const auto *arch = jv.get("architecture")) {
+      if (!arch->is_string() || arch->str != "Cascade3PostVisionGraft") {
+        throw std::runtime_error("vision_bridge: unsupported architecture '" +
+                                 (arch->is_string() ? arch->str : std::string("<non-string>")) +
+                                 "' (expected 'Cascade3PostVisionGraft')");
+      }
     }
+    auto get_int = [&](const char *k, int &dst, bool *seen = nullptr) {
+      if (const auto *f = jv.get(k); f && f->is_number()) {
+        dst = static_cast<int>(f->num);
+        if (seen) *seen = true;
+      }
+    };
+    get_int("n_layers", cfg_.n_layers, &have_cfg_n_layers);
+    get_int("vis_layers", cfg_.vis_layers, &have_cfg_vis_layers);
+    get_int("in_dim", cfg_.in_dim);
+    get_int("d_vis", cfg_.d_vis);
+    get_int("vis_heads", cfg_.vis_heads, &have_cfg_vis_heads);
+    get_int("vis_ff", cfg_.vis_ff);
+    get_int("d_model", cfg_.d_model);
+    get_int("d_ca", cfg_.d_ca);
+    get_int("n_heads", cfg_.n_heads, &have_cfg_n_heads);
+    get_int("d_ff", cfg_.d_ff);
+    get_int("pos_dim", cfg_.pos_dim);
+    if (const auto *f = jv.get("eps"); f && f->is_number()) cfg_.eps = static_cast<float>(f->num);
+    if (const auto *f = jv.get("image_token_id"); f && f->is_number())
+      cfg_.image_token_id = static_cast<int32_t>(f->num);
   }
-  if (cfg_.in_dim <= 0 || cfg_.out_dim <= 0 || cfg_.hidden_dim <= 0 || cfg_.eps <= 0.0f)
-    throw std::runtime_error("vision_bridge: invalid config dimensions");
 
-  const uint64_t fsz = fs::file_size(st_path);
   std::ifstream in(st_path, std::ios::binary);
   if (!in) throw std::runtime_error("vision_bridge: failed opening " + st_path.string());
-
+  const uint64_t file_size = fs::file_size(st_path);
   uint64_t data_off = 0;
   std::unordered_map<std::string, TensorRec> hdr;
-  parse_safetensors_header(in, fsz, data_off, hdr);
+  parse_safetensors_header(in, file_size, data_off, hdr);
 
-  const int64_t I = cfg_.in_dim;
-  const int64_t O = cfg_.out_dim;
-  const int64_t M = cfg_.hidden_dim;
-  read_tensor_f32_and_bf16(in, data_off, hdr, "pre_norm.weight", {I}, &pre_norm_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "res_proj.weight", {O, I}, &res_proj_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "gate_proj.weight", {M, I}, &gate_proj_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "up_proj.weight", {M, I}, &up_proj_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "down_proj.weight", {O, M}, &down_proj_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "post_norm.weight", {O}, &post_norm_, nullptr);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "vision_start_emb", {O}, nullptr, &start_emb_);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "vision_row_sep_emb", {O}, nullptr, &row_sep_emb_);
-  read_tensor_f32_and_bf16(in, data_off, hdr, "vision_end_emb", {O}, nullptr, &end_emb_);
+  if (hdr.find("vis_in_proj.weight") == hdr.end() || hdr.find("blocks.0.q_proj.weight") == hdr.end()) {
+    throw std::runtime_error("vision_bridge: checkpoint is not Cascade3PostVisionGraft "
+                             "(missing vis_in_proj.weight or blocks.0.q_proj.weight)");
+  }
 
-  stats_.num_parameters = I + O * I + 2 * M * I + O * M + O + 3 * O;
-  stats_.host_bytes = (pre_norm_.size() + res_proj_.size() + gate_proj_.size() +
-                       up_proj_.size() + down_proj_.size() + post_norm_.size()) * sizeof(float) +
-                      (start_emb_.size() + row_sep_emb_.size() + end_emb_.size()) * sizeof(uint16_t);
+  const auto &vin = hdr.at("vis_in_proj.weight");
+  if (vin.shape.size() != 2) throw std::runtime_error("vision_bridge: vis_in_proj.weight must be 2D");
+  cfg_.d_vis = static_cast<int>(vin.shape[0]);
+  cfg_.in_dim = static_cast<int>(vin.shape[1]);
+
+  if (auto it = hdr.find("pos_proj.weight"); it != hdr.end() && it->second.shape.size() == 2) {
+    cfg_.pos_dim = static_cast<int>(it->second.shape[1]);
+  }
+  const auto &bq0 = hdr.at("blocks.0.q_proj.weight");
+  if (bq0.shape.size() != 2) throw std::runtime_error("vision_bridge: blocks.0.q_proj.weight must be 2D");
+  cfg_.d_ca = static_cast<int>(bq0.shape[0]);
+  cfg_.d_model = static_cast<int>(bq0.shape[1]);
+
+  if (auto it = hdr.find("blocks.0.ff_gate.weight"); it != hdr.end() && it->second.shape.size() == 2) {
+    cfg_.d_ff = static_cast<int>(it->second.shape[0]);
+  }
+  if (auto it = hdr.find("vis_mixer.0.gate_proj.weight"); it != hdr.end() && it->second.shape.size() == 2) {
+    cfg_.vis_ff = static_cast<int>(it->second.shape[0]);
+  }
+
+  int detected_vis_layers = 0;
+  while (hdr.find("vis_mixer." + std::to_string(detected_vis_layers) + ".qkv.weight") != hdr.end()) {
+    ++detected_vis_layers;
+  }
+  int detected_n_layers = 0;
+  while (hdr.find("blocks." + std::to_string(detected_n_layers) + ".q_proj.weight") != hdr.end()) {
+    ++detected_n_layers;
+  }
+  if (have_cfg_vis_layers && cfg_.vis_layers != detected_vis_layers)
+    throw std::runtime_error("vision_bridge: config.json vis_layers does not match safetensors tensors");
+  if (have_cfg_n_layers && cfg_.n_layers != detected_n_layers)
+    throw std::runtime_error("vision_bridge: config.json n_layers does not match safetensors tensors");
+  cfg_.vis_layers = detected_vis_layers;
+  cfg_.n_layers = detected_n_layers;
+
+  if (!have_cfg_vis_heads && (cfg_.d_vis % cfg_.vis_heads) != 0) cfg_.vis_heads = 1;
+  if (!have_cfg_n_heads && (cfg_.d_ca % cfg_.n_heads) != 0) cfg_.n_heads = 1;
+
+  if (cfg_.in_dim <= 0 || cfg_.d_vis <= 0 || cfg_.d_model <= 0 || cfg_.d_ca <= 0 ||
+      cfg_.d_ff <= 0 || cfg_.pos_dim <= 0 || (cfg_.pos_dim % 4) != 0 ||
+      cfg_.vis_layers < 0 || cfg_.n_layers <= 0 ||
+      cfg_.vis_heads <= 0 || (cfg_.d_vis % cfg_.vis_heads) != 0 ||
+      cfg_.n_heads <= 0 || (cfg_.d_ca % cfg_.n_heads) != 0 ||
+      (cfg_.vis_layers > 0 && cfg_.vis_ff <= 0) || cfg_.eps <= 0.0f) {
+    throw std::runtime_error("vision_bridge: invalid Cascade3PostVisionGraft config dimensions");
+  }
+
+  int64_t n_params = 0;
+  auto load = [&](const std::string &name, const std::vector<int64_t> &sh, std::vector<float> &dst) {
+    read_tensor_f32(in, data_off, hdr, name, sh, dst);
+    n_params += static_cast<int64_t>(dst.size());
+  };
+
+  load("vis_mean", {cfg_.in_dim}, vis_mean_);
+  load("vis_in_ln.weight", {cfg_.in_dim}, vis_in_ln_w_);
+  load("vis_in_ln.bias", {cfg_.in_dim}, vis_in_ln_b_);
+  load("vis_in_proj.weight", {cfg_.d_vis, cfg_.in_dim}, vis_in_proj_);
+  load("pos_proj.weight", {cfg_.d_vis, cfg_.pos_dim}, pos_proj_);
+
+  vis_mixer_.resize(static_cast<size_t>(cfg_.vis_layers));
+  for (int ml = 0; ml < cfg_.vis_layers; ++ml) {
+    const std::string p = "vis_mixer." + std::to_string(ml) + ".";
+    auto &L = vis_mixer_[static_cast<size_t>(ml)];
+    load(p + "norm1.weight", {cfg_.d_vis}, L.norm1);
+    load(p + "qkv.weight", {3 * cfg_.d_vis, cfg_.d_vis}, L.qkv);
+    load(p + "proj.weight", {cfg_.d_vis, cfg_.d_vis}, L.proj);
+    load(p + "norm2.weight", {cfg_.d_vis}, L.norm2);
+    load(p + "gate_proj.weight", {cfg_.vis_ff, cfg_.d_vis}, L.gate_proj);
+    load(p + "up_proj.weight", {cfg_.vis_ff, cfg_.d_vis}, L.up_proj);
+    load(p + "down_proj.weight", {cfg_.d_vis, cfg_.vis_ff}, L.down_proj);
+  }
+
+  blocks_.resize(static_cast<size_t>(cfg_.n_layers));
+  for (int b = 0; b < cfg_.n_layers; ++b) {
+    const std::string p = "blocks." + std::to_string(b) + ".";
+    auto &B = blocks_[static_cast<size_t>(b)];
+    load(p + "q_norm.weight", {cfg_.d_model}, B.q_norm);
+    load(p + "kv_norm.weight", {cfg_.d_vis}, B.kv_norm);
+    load(p + "q_proj.weight", {cfg_.d_ca, cfg_.d_model}, B.q_proj);
+    load(p + "k_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.k_proj);
+    load(p + "v_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.v_proj);
+    load(p + "o_proj.weight", {cfg_.d_model, cfg_.d_ca}, B.o_proj);
+    load(p + "ff_norm.weight", {cfg_.d_model}, B.ff_norm);
+    load(p + "ff_gate.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_gate);
+    load(p + "ff_up.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_up);
+    load(p + "ff_down.weight", {cfg_.d_model, cfg_.d_ff}, B.ff_down);
+  }
+
+  if (threads_ > 1) pool_ = std::make_unique<PostVisionThreadPool>(threads_);
+  stats_.num_parameters = n_params;
+  stats_.host_bytes = static_cast<size_t>(n_params) * sizeof(float);
   stats_.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-Cascade3VisionBridge::~Cascade3VisionBridge() = default;
+Cascade3PostVisionGraft::~Cascade3PostVisionGraft() = default;
 
-void Cascade3VisionBridge::project(const uint16_t *vis_feats_bf16, int ht, int wt,
-                                   std::vector<uint16_t> &out_bf16) const {
+void Cascade3PostVisionGraft::encode_visual_kv(const uint16_t *vis_feats_bf16, int ht, int wt,
+                                               CachedVisualKV &out_kv) const {
   if (!vis_feats_bf16 || ht <= 0 || wt <= 0)
-    throw std::invalid_argument("vision_bridge::project: invalid vis_feats or grid");
-  const int64_t n_vis_64 = static_cast<int64_t>(ht) * static_cast<int64_t>(wt);
-  if (n_vis_64 <= 0 || n_vis_64 > (1LL << 20))
-    throw std::invalid_argument("vision_bridge::project: grid exceeds maximum visual token count");
-  const int n_vis = static_cast<int>(n_vis_64);
+    throw std::invalid_argument("vision_bridge: invalid encode_visual_kv inputs");
+
+  const int nv = ht * wt;
   const int I = cfg_.in_dim;
-  const int O = cfg_.out_dim;
-  const int M = cfg_.hidden_dim;
+  const int Dv = cfg_.d_vis;
+  const int P = cfg_.pos_dim;
+  const int Vh = cfg_.vis_heads;
+  const int Vhd = Dv / Vh;
+  const float v_scale = 1.0f / std::sqrt(static_cast<float>(Vhd));
+  PostVisionThreadPool *pool = pool_.get();
 
-  // 1. Convert input BF16 -> FP32 and apply pre_norm (matching PyTorch RMSNorm BF16 rounding)
-  std::vector<float> x_raw(static_cast<size_t>(n_vis) * I);
-  for (size_t k = 0; k < x_raw.size(); ++k) x_raw[k] = bf16_to_f32(vis_feats_bf16[k]);
-  std::vector<float> x_norm(static_cast<size_t>(n_vis) * I);
-  rmsnorm_rows_bf16_f32(x_raw.data(), pre_norm_.data(), x_norm.data(), n_vis, I, cfg_.eps, threads_);
+  // 1. Centering by vis_mean (FP32 -> BF16) + LayerNorm(eps=1e-6)
+  std::vector<float> ln_out(static_cast<size_t>(nv) * I);
+  auto ln_work = [&](int r0, int r1) {
+    for (int r = r0; r < r1; ++r) {
+      const uint16_t *src = vis_feats_bf16 + static_cast<size_t>(r) * I;
+      float *dst = ln_out.data() + static_cast<size_t>(r) * I;
+      double mean = 0.0;
+      for (int i = 0; i < I; ++i) {
+        const float c = round_bf16(bf16_to_f32(src[i]) - vis_mean_[static_cast<size_t>(i)]);
+        dst[i] = c;
+        mean += static_cast<double>(c);
+      }
+      mean /= static_cast<double>(I);
+      double var = 0.0;
+      for (int i = 0; i < I; ++i) {
+        const double d = static_cast<double>(dst[i]) - mean;
+        var += d * d;
+      }
+      var /= static_cast<double>(I);
+      const float inv_std = static_cast<float>(1.0 / std::sqrt(var + static_cast<double>(cfg_.eps)));
+      for (int i = 0; i < I; ++i) {
+        const float norm = static_cast<float>((static_cast<double>(dst[i]) - mean) * static_cast<double>(inv_std));
+        dst[i] = round_bf16(norm * vis_in_ln_w_[static_cast<size_t>(i)] + vis_in_ln_b_[static_cast<size_t>(i)]);
+      }
+    }
+  };
+  if (pool && nv >= 8) pool->parallel_for(nv, ln_work);
+  else ln_work(0, nv);
 
-  // 2. Parallel per-token SwiGLU + residual linear projection:
-  //    y_pre[r, o] = res_proj[o] . x[r] + down_proj[o] . (silu(gate_proj . x[r]) * (up_proj . x[r]))
-  std::vector<float> y_pre(static_cast<size_t>(n_vis) * O);
-#ifdef _OPENMP
-#pragma omp parallel num_threads(threads_)
-#endif
-  {
-    std::vector<float> h_buf(static_cast<size_t>(M));
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-    for (int r = 0; r < n_vis; ++r) {
-      const float *xr = x_norm.data() + static_cast<size_t>(r) * I;
-      for (int m = 0; m < M; ++m) {
-        const float *wg = gate_proj_.data() + static_cast<size_t>(m) * I;
-        const float *wu = up_proj_.data() + static_cast<size_t>(m) * I;
-        float sg = 0.0f;
-        float su = 0.0f;
-        for (int i = 0; i < I; ++i) {
-          const float xv = xr[i];
-          sg += wg[i] * xv;
-          su += wu[i] * xv;
+  // 2. vh = vis_in_proj(ln_out) + pos_proj(make_2d_sincos(ht, wt, pos_dim))
+  std::vector<float> vh(static_cast<size_t>(nv) * Dv);
+  linear_rows_bf16(ln_out.data(), vis_in_proj_.data(), nv, Dv, I, vh.data(), pool);
+
+  std::vector<float> pos2d;
+  make_2d_sincos(ht, wt, P, pos2d);
+  for (float &v : pos2d) v = round_bf16(v);
+  std::vector<float> pos_emb(static_cast<size_t>(nv) * Dv);
+  linear_rows_bf16(pos2d.data(), pos_proj_.data(), nv, Dv, P, pos_emb.data(), pool);
+  for (size_t i = 0; i < vh.size(); ++i) vh[i] = round_bf16(vh[i] + pos_emb[i]);
+
+  // 3. vis_layers Visual Self-Attention spatial mixer
+  std::vector<float> xn(static_cast<size_t>(nv) * Dv);
+  std::vector<float> qkv(static_cast<size_t>(nv) * 3 * Dv);
+  std::vector<float> ctx(static_cast<size_t>(nv) * Dv);
+  std::vector<float> proj_out(static_cast<size_t>(nv) * Dv);
+  std::vector<float> sw(static_cast<size_t>(nv) * static_cast<size_t>(std::max(cfg_.vis_ff, 1)));
+
+  for (int ml = 0; ml < cfg_.vis_layers; ++ml) {
+    const auto &L = vis_mixer_[static_cast<size_t>(ml)];
+    rmsnorm_rows_bf16(vh.data(), L.norm1.data(), nv, Dv, cfg_.eps, xn.data(), pool);
+    linear_rows_bf16(xn.data(), L.qkv.data(), nv, 3 * Dv, Dv, qkv.data(), pool);
+
+    auto sa_work = [&](int hi0, int hi1) {
+      std::vector<float> sc(static_cast<size_t>(nv));
+      std::vector<float> acc(static_cast<size_t>(Vhd));
+      for (int hi = hi0; hi < hi1; ++hi) {
+        const int h = hi / nv;
+        const int i = hi % nv;
+        const float *qi = qkv.data() + static_cast<size_t>(i) * 3 * Dv + static_cast<size_t>(h) * Vhd;
+        float smax = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < nv; ++j) {
+          const float *kj = qkv.data() + static_cast<size_t>(j) * 3 * Dv + static_cast<size_t>(Dv + h * Vhd);
+          const float s = dot_f32(qi, kj, Vhd) * v_scale;
+          sc[static_cast<size_t>(j)] = s;
+          if (s > smax) smax = s;
         }
-        const float g_b = round_bf16(sg);
-        const float u_b = round_bf16(su);
-        const float silu_g = round_bf16(g_b / (1.0f + std::exp(-g_b)));
-        h_buf[static_cast<size_t>(m)] = round_bf16(silu_g * u_b);
+        float ssum = 0.0f;
+        for (int j = 0; j < nv; ++j) {
+          const float e = std::exp(sc[static_cast<size_t>(j)] - smax);
+          sc[static_cast<size_t>(j)] = e;
+          ssum += e;
+        }
+        const float inv_sum = 1.0f / std::max(ssum, 1e-12f);
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (int j = 0; j < nv; ++j) {
+          const float pr = sc[static_cast<size_t>(j)] * inv_sum;
+          const float *vj = qkv.data() + static_cast<size_t>(j) * 3 * Dv + static_cast<size_t>(2 * Dv + h * Vhd);
+          for (int d = 0; d < Vhd; ++d) acc[static_cast<size_t>(d)] += pr * vj[d];
+        }
+        float *dst = ctx.data() + static_cast<size_t>(i) * Dv + static_cast<size_t>(h) * Vhd;
+        for (int d = 0; d < Vhd; ++d) dst[d] = round_bf16(acc[static_cast<size_t>(d)]);
       }
+    };
+    if (pool && Vh * nv >= 8) pool->parallel_for(Vh * nv, sa_work);
+    else sa_work(0, Vh * nv);
 
-      float *yr = y_pre.data() + static_cast<size_t>(r) * O;
-      for (int o = 0; o < O; ++o) {
-        const float *wr = res_proj_.data() + static_cast<size_t>(o) * I;
-        const float *wd = down_proj_.data() + static_cast<size_t>(o) * M;
-        float sr = 0.0f;
-        for (int i = 0; i < I; ++i) sr += wr[i] * xr[i];
-        float sd = 0.0f;
-        for (int m = 0; m < M; ++m) sd += wd[m] * h_buf[static_cast<size_t>(m)];
-        yr[o] = round_bf16(round_bf16(sr) + round_bf16(sd));
+    linear_rows_bf16(ctx.data(), L.proj.data(), nv, Dv, Dv, proj_out.data(), pool);
+    for (size_t i = 0; i < vh.size(); ++i) vh[i] = round_bf16(vh[i] + proj_out[i]);
+
+    rmsnorm_rows_bf16(vh.data(), L.norm2.data(), nv, Dv, cfg_.eps, xn.data(), pool);
+    swiglu_gate_up_bf16(xn.data(), L.gate_proj.data(), L.up_proj.data(), nv, cfg_.vis_ff, Dv, sw.data(), pool);
+    linear_rows_bf16(sw.data(), L.down_proj.data(), nv, Dv, cfg_.vis_ff, proj_out.data(), pool);
+    for (size_t i = 0; i < vh.size(); ++i) vh[i] = round_bf16(vh[i] + proj_out[i]);
+  }
+
+  // 4. Precompute per-block cross-attention K/V [n_heads, nv, head_dim]
+  const int Hca = cfg_.n_heads;
+  const int Hd = cfg_.d_ca / Hca;
+  out_kv.ht = ht;
+  out_kv.wt = wt;
+  out_kv.nv = nv;
+  out_kv.n_layers = cfg_.n_layers;
+  out_kv.n_heads = Hca;
+  out_kv.head_dim = Hd;
+  out_kv.layer_k.resize(static_cast<size_t>(cfg_.n_layers));
+  out_kv.layer_v.resize(static_cast<size_t>(cfg_.n_layers));
+
+  std::vector<float> k_raw(static_cast<size_t>(nv) * cfg_.d_ca);
+  std::vector<float> v_raw(static_cast<size_t>(nv) * cfg_.d_ca);
+  for (int b = 0; b < cfg_.n_layers; ++b) {
+    const auto &B = blocks_[static_cast<size_t>(b)];
+    rmsnorm_rows_bf16(vh.data(), B.kv_norm.data(), nv, Dv, cfg_.eps, xn.data(), pool);
+    linear_rows_bf16(xn.data(), B.k_proj.data(), nv, cfg_.d_ca, Dv, k_raw.data(), pool);
+    linear_rows_bf16(xn.data(), B.v_proj.data(), nv, cfg_.d_ca, Dv, v_raw.data(), pool);
+
+    auto &kb = out_kv.layer_k[static_cast<size_t>(b)];
+    auto &vb = out_kv.layer_v[static_cast<size_t>(b)];
+    kb.resize(static_cast<size_t>(Hca) * nv * Hd);
+    vb.resize(static_cast<size_t>(Hca) * nv * Hd);
+    for (int h = 0; h < Hca; ++h) {
+      for (int i = 0; i < nv; ++i) {
+        const float *ks = k_raw.data() + static_cast<size_t>(i) * cfg_.d_ca + static_cast<size_t>(h) * Hd;
+        const float *vs = v_raw.data() + static_cast<size_t>(i) * cfg_.d_ca + static_cast<size_t>(h) * Hd;
+        float *kd = kb.data() + (static_cast<size_t>(h) * nv + i) * Hd;
+        float *vd = vb.data() + (static_cast<size_t>(h) * nv + i) * Hd;
+        std::memcpy(kd, ks, static_cast<size_t>(Hd) * sizeof(float));
+        std::memcpy(vd, vs, static_cast<size_t>(Hd) * sizeof(float));
       }
     }
   }
-
-  // 3. post_norm
-  std::vector<float> y_norm(static_cast<size_t>(n_vis) * O);
-  rmsnorm_rows_bf16_f32(y_pre.data(), post_norm_.data(), y_norm.data(), n_vis, O, cfg_.eps, threads_);
-
-  // 4. Interleave 2D layout tokens: [start, row_0, row_sep, row_1, ..., row_{ht-1}, end]
-  const int64_t n_out = output_tokens(ht, wt);
-  out_bf16.resize(static_cast<size_t>(n_out) * O);
-  uint16_t *dst = out_bf16.data();
-  std::memcpy(dst, start_emb_.data(), static_cast<size_t>(O) * sizeof(uint16_t));
-  dst += O;
-  for (int row = 0; row < ht; ++row) {
-    const float *src_row = y_norm.data() + static_cast<size_t>(row) * wt * O;
-    const size_t cnt = static_cast<size_t>(wt) * O;
-    for (size_t k = 0; k < cnt; ++k) dst[k] = f32_to_bf16_rne(src_row[k]);
-    dst += cnt;
-    if (row + 1 < ht) {
-      std::memcpy(dst, row_sep_emb_.data(), static_cast<size_t>(O) * sizeof(uint16_t));
-      dst += O;
-    }
-  }
-  std::memcpy(dst, end_emb_.data(), static_cast<size_t>(O) * sizeof(uint16_t));
 }
 
-// ---- Cascade3VisionStore (Host-RAM lease-managed ring buffer, 0.000 GiB GPU VRAM) ----
+void Cascade3PostVisionGraft::forward_from_kv(const uint16_t *h_norm_bf16, int rows,
+                                              const std::vector<const CachedVisualKV *> &kv_list,
+                                              uint16_t *out_bf16) const {
+  if (rows <= 0) return;
+  if (!h_norm_bf16 || !out_bf16)
+    throw std::invalid_argument("vision_bridge: null pointer in forward_from_kv");
+
+  const int D = cfg_.d_model;
+  if (kv_list.empty()) {
+    if (out_bf16 != h_norm_bf16)
+      std::memcpy(out_bf16, h_norm_bf16, static_cast<size_t>(rows) * D * sizeof(uint16_t));
+    return;
+  }
+
+  const int Hca = cfg_.n_heads;
+  const int Hd = cfg_.d_ca / Hca;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(Hd));
+  PostVisionThreadPool *pool = pool_.get();
+
+  int nv_tot = 0;
+  for (const CachedVisualKV *kv : kv_list) {
+    if (!kv || kv->nv <= 0 || kv->n_layers != cfg_.n_layers || kv->n_heads != Hca || kv->head_dim != Hd ||
+        static_cast<int>(kv->layer_k.size()) != cfg_.n_layers ||
+        static_cast<int>(kv->layer_v.size()) != cfg_.n_layers) {
+      throw std::invalid_argument("vision_bridge: invalid or mismatched CachedVisualKV in forward_from_kv");
+    }
+    nv_tot += kv->nv;
+  }
+
+  std::vector<float> x(static_cast<size_t>(rows) * D);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = bf16_to_f32(h_norm_bf16[i]);
+
+  std::vector<float> x_bf16(static_cast<size_t>(rows) * D);
+  std::vector<float> qn(static_cast<size_t>(rows) * D);
+  std::vector<float> q(static_cast<size_t>(rows) * cfg_.d_ca);
+  std::vector<float> ctx(static_cast<size_t>(rows) * cfg_.d_ca);
+  std::vector<float> delta(static_cast<size_t>(rows) * D);
+  std::vector<float> sw(static_cast<size_t>(rows) * cfg_.d_ff);
+
+  for (int b = 0; b < cfg_.n_layers; ++b) {
+    const auto &B = blocks_[static_cast<size_t>(b)];
+
+    for (size_t i = 0; i < x.size(); ++i) x_bf16[i] = round_bf16(x[i]);
+    rmsnorm_rows_bf16(x_bf16.data(), B.q_norm.data(), rows, D, cfg_.eps, qn.data(), pool);
+    linear_rows_bf16(qn.data(), B.q_proj.data(), rows, cfg_.d_ca, D, q.data(), pool);
+
+    auto ca_work = [&](int rh0, int rh1) {
+      std::vector<float> sc(static_cast<size_t>(nv_tot));
+      std::vector<float> acc(static_cast<size_t>(Hd));
+      for (int rh = rh0; rh < rh1; ++rh) {
+        const int r = rh / Hca;
+        const int h = rh % Hca;
+        const float *qr = q.data() + static_cast<size_t>(r) * cfg_.d_ca + static_cast<size_t>(h) * Hd;
+        float smax = -std::numeric_limits<float>::infinity();
+        int off = 0;
+        for (const CachedVisualKV *kv : kv_list) {
+          const float *kh = kv->layer_k[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kv->nv * Hd;
+          for (int j = 0; j < kv->nv; ++j) {
+            const float *kj = kh + static_cast<size_t>(j) * Hd;
+            const float s = dot_f32(qr, kj, Hd) * scale;
+            sc[static_cast<size_t>(off + j)] = s;
+            if (s > smax) smax = s;
+          }
+          off += kv->nv;
+        }
+        float ssum = 0.0f;
+        for (int j = 0; j < nv_tot; ++j) {
+          const float e = std::exp(sc[static_cast<size_t>(j)] - smax);
+          sc[static_cast<size_t>(j)] = e;
+          ssum += e;
+        }
+        const float inv_sum = 1.0f / std::max(ssum, 1e-12f);
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        off = 0;
+        for (const CachedVisualKV *kv : kv_list) {
+          const float *vh_ptr = kv->layer_v[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kv->nv * Hd;
+          for (int j = 0; j < kv->nv; ++j) {
+            const float pr = sc[static_cast<size_t>(off + j)] * inv_sum;
+            const float *vj = vh_ptr + static_cast<size_t>(j) * Hd;
+            for (int d = 0; d < Hd; ++d) acc[static_cast<size_t>(d)] += pr * vj[d];
+          }
+          off += kv->nv;
+        }
+        float *dst = ctx.data() + static_cast<size_t>(r) * cfg_.d_ca + static_cast<size_t>(h) * Hd;
+        for (int d = 0; d < Hd; ++d) dst[d] = round_bf16(acc[static_cast<size_t>(d)]);
+      }
+    };
+    if (pool && rows * Hca >= 4) pool->parallel_for(rows * Hca, ca_work);
+    else ca_work(0, rows * Hca);
+
+    linear_rows_bf16(ctx.data(), B.o_proj.data(), rows, D, cfg_.d_ca, delta.data(), pool);
+    for (size_t i = 0; i < x.size(); ++i) x[i] += delta[i];
+
+    for (size_t i = 0; i < x.size(); ++i) x_bf16[i] = round_bf16(x[i]);
+    rmsnorm_rows_bf16(x_bf16.data(), B.ff_norm.data(), rows, D, cfg_.eps, qn.data(), pool);
+    swiglu_gate_up_bf16(qn.data(), B.ff_gate.data(), B.ff_up.data(), rows, cfg_.d_ff, D, sw.data(), pool);
+    linear_rows_bf16(sw.data(), B.ff_down.data(), rows, D, cfg_.d_ff, delta.data(), pool);
+    for (size_t i = 0; i < x.size(); ++i) x[i] += delta[i];
+  }
+
+  for (size_t i = 0; i < x.size(); ++i) out_bf16[i] = f32_to_bf16_rne(x[i]);
+}
 
 struct Cascade3VisionStore::AllocState {
   std::mutex mu;
   std::condition_variable cv;
-  int64_t cap = 0;
-  std::vector<std::pair<int64_t, int64_t>> free_spans;
-  std::unordered_map<uint64_t, int64_t> owner_rows;
+  int max_images = 16;
+  std::vector<std::shared_ptr<const CachedVisualKV>> slots;
+  std::vector<bool> used;
+  std::vector<uint64_t> owners;
 
-  explicit AllocState(int64_t c) : cap(c) { free_spans.push_back({0, c}); }
+  explicit AllocState(int cap)
+      : max_images(cap),
+        slots(static_cast<size_t>(cap)),
+        used(static_cast<size_t>(cap), false),
+        owners(static_cast<size_t>(cap), 0) {}
 
-  int64_t try_alloc(int64_t need, uint64_t owner) {
-    for (size_t i = 0; i < free_spans.size(); ++i) {
-      if (free_spans[i].second >= need) {
-        const int64_t base = free_spans[i].first;
-        if (free_spans[i].second == need)
-          free_spans.erase(free_spans.begin() + static_cast<ptrdiff_t>(i));
-        else {
-          free_spans[i].first += need;
-          free_spans[i].second -= need;
-        }
-        if (owner != 0) owner_rows[owner] += need;
-        return base;
+  int try_acquire_locked(uint64_t owner) {
+    for (int i = 0; i < max_images; ++i) {
+      if (!used[static_cast<size_t>(i)]) {
+        used[static_cast<size_t>(i)] = true;
+        owners[static_cast<size_t>(i)] = owner;
+        return i;
       }
     }
     return -1;
   }
 
-  void release(int64_t base, int64_t n, uint64_t owner) {
-    std::lock_guard<std::mutex> lk(mu);
-    if (owner != 0) {
-      auto it = owner_rows.find(owner);
-      if (it != owner_rows.end()) {
-        it->second -= n;
-        if (it->second <= 0) owner_rows.erase(it);
-      }
+  bool any_other_owner_locked(uint64_t owner) const {
+    if (owner == 0) return true;
+    for (int i = 0; i < max_images; ++i) {
+      if (used[static_cast<size_t>(i)] && owners[static_cast<size_t>(i)] != owner) return true;
     }
-    free_spans.push_back({base, n});
-    std::sort(free_spans.begin(), free_spans.end());
-    std::vector<std::pair<int64_t, int64_t>> merged;
-    merged.reserve(free_spans.size());
-    for (auto &s : free_spans) {
-      if (!merged.empty() && merged.back().first + merged.back().second == s.first)
-        merged.back().second += s.second;
-      else
-        merged.push_back(s);
-    }
-    free_spans.swap(merged);
-    cv.notify_all();
+    return false;
   }
 };
 
-Cascade3VisionStore::Cascade3VisionStore(EncodeFn encode_fn, std::unique_ptr<Cascade3VisionBridge> bridge,
-                                         int64_t vocab, int64_t max_pixels, int max_images, int tile_size)
+Cascade3VisionStore::Cascade3VisionStore(EncodeFn encode_fn, std::unique_ptr<Cascade3PostVisionGraft> graft,
+                                         int64_t vocab, int64_t max_pixels, int max_images)
     : encode_fn_(std::move(encode_fn)),
-      bridge_(std::move(bridge)),
+      graft_(std::move(graft)),
       vocab_(vocab),
-      max_pixels_(max_pixels) {
-  if (!encode_fn_ || !bridge_)
-    throw std::invalid_argument("Cascade3VisionStore: encoder callback and bridge must be non-null");
-  out_dim_ = bridge_->config().out_dim;
-  const int64_t tile = std::max(1, tile_size);
-  const int64_t max_tiles = (max_pixels + tile * tile - 1) / (tile * tile);
-  // Worst-case 2D layout overhead (1xN or Nx1 strip): ht*(wt+1)+1 <= 2*max_tiles + 1
-  const int64_t max_rows_per_img = std::max<int64_t>(128, max_tiles * 2 + 64);
-  cap_rows_ = std::max<int64_t>(max_rows_per_img, max_rows_per_img * std::max(1, max_images));
-  pool_.resize(static_cast<size_t>(cap_rows_) * out_dim_, 0);
-  alloc_ = std::make_shared<AllocState>(cap_rows_);
+      max_pixels_(max_pixels > 0 ? max_pixels : (int64_t(720) * 720)),
+      max_images_(std::max(1, max_images)) {
+  if (!encode_fn_ || !graft_) throw std::invalid_argument("Cascade3VisionStore: null encoder or graft");
+  alloc_ = std::make_shared<AllocState>(max_images_);
 }
 
 Cascade3VisionStore::~Cascade3VisionStore() = default;
@@ -432,59 +890,73 @@ bool Cascade3VisionStore::add_image(const util::Image &img, server::MediaHook::T
     status = 400;
     return false;
   }
-  const int64_t n_vis = static_cast<int64_t>(ht) * wt;
-  if (n_vis <= 0 || static_cast<int64_t>(vis_2304.size()) != n_vis * bridge_->config().in_dim) {
+  if (ht <= 0 || wt <= 0 || static_cast<int64_t>(vis_2304.size()) !=
+                                static_cast<int64_t>(ht) * wt * graft_->config().in_dim) {
     status = 500;
-    err = "vision_bridge: vision encoder output shape mismatch";
+    err = "vision encoder returned unexpected embedding shape";
     return false;
   }
 
-  std::vector<uint16_t> proj_2688;
-  bridge_->project(vis_2304.data(), ht, wt, proj_2688);
-  const int64_t n_tokens = Cascade3VisionBridge::output_tokens(ht, wt);
-  if (n_tokens <= 0 || n_tokens > cap_rows_) {
-    status = 400;
-    err = "image produces " + std::to_string(n_tokens) + " visual tokens, exceeding vision store capacity " +
-          std::to_string(cap_rows_);
+  auto kv = std::make_shared<CachedVisualKV>();
+  try {
+    graft_->encode_visual_kv(vis_2304.data(), ht, wt, *kv);
+  } catch (const std::exception &e) {
+    status = 500;
+    err = e.what();
     return false;
   }
 
-  int64_t base = -1;
-  std::shared_ptr<void> lease;
+  int img_slot = -1;
   {
     std::unique_lock<std::mutex> lk(alloc_->mu);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while ((base = alloc_->try_alloc(n_tokens, owner)) < 0) {
-      const int64_t held_by_owner = (owner != 0 && alloc_->owner_rows.count(owner)) ? alloc_->owner_rows[owner] : 0;
-      if (held_by_owner + n_tokens > cap_rows_) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+      img_slot = alloc_->try_acquire_locked(owner);
+      if (img_slot >= 0) break;
+      if (owner != 0 && !alloc_->any_other_owner_locked(owner)) {
         status = 400;
-        err = "request's images exceed vision store capacity (" + std::to_string(cap_rows_) + " rows)";
+        err = "request contains more images than the Cascade 3 vision pool holds (" +
+              std::to_string(max_images_) + " images; raise --vision-images)";
         return false;
       }
       if (alloc_->cv.wait_until(lk, deadline) == std::cv_status::timeout) {
         status = 503;
-        err = "vision store busy (all image slots in use)";
+        err = "Cascade 3 vision pool is busy; retry";
         return false;
       }
     }
-    // Write exclusively owned disjoint span under mutex before publishing lease (memory-visibility + exception-safe).
-    std::memcpy(pool_.data() + static_cast<size_t>(base) * out_dim_, proj_2688.data(),
-                static_cast<size_t>(n_tokens) * out_dim_ * sizeof(uint16_t));
+    alloc_->slots[static_cast<size_t>(img_slot)] = std::move(kv);
   }
-  lease = std::shared_ptr<void>(
-      reinterpret_cast<void *>(1),
-      [st = alloc_, base, n_tokens, owner](void *) { st->release(base, n_tokens, owner); });
 
-  out.base = static_cast<int32_t>(vocab_ + base);
-  out.count = static_cast<int>(n_tokens);
-  out.lease = std::move(lease);
+  const int32_t handle_tok = static_cast<int32_t>(vocab_ + img_slot);
+  out.base = vocab_ + img_slot;
+  out.count = 1;
+  out.explicit_ids.clear();
+  const auto &markers = graft_->config().marker_tokens;
+  if (markers.size() >= 2) {
+    for (size_t i = 0; i + 1 < markers.size(); ++i) out.explicit_ids.push_back(markers[i]);
+  }
+  out.explicit_ids.push_back(handle_tok);
+
+  std::shared_ptr<AllocState> a = alloc_;
+  out.lease = std::shared_ptr<void>(static_cast<void *>(a.get()), [a, img_slot](void *) {
+    std::lock_guard<std::mutex> lk(a->mu);
+    a->slots[static_cast<size_t>(img_slot)].reset();
+    a->used[static_cast<size_t>(img_slot)] = false;
+    a->owners[static_cast<size_t>(img_slot)] = 0;
+    a->cv.notify_all();
+  });
+  status = 200;
   return true;
 }
 
-const uint16_t *Cascade3VisionStore::row_ptr(int64_t row) const {
-  if (row < 0 || row >= cap_rows_)
-    throw std::out_of_range("Cascade3VisionStore::row_ptr out of range");
-  return pool_.data() + static_cast<size_t>(row) * out_dim_;
+std::shared_ptr<const CachedVisualKV> Cascade3VisionStore::get_visual_kv(int64_t img_slot) const {
+  if (img_slot < 0 || img_slot >= max_images_)
+    throw std::out_of_range("Cascade3VisionStore::get_visual_kv out of range");
+  std::lock_guard<std::mutex> lk(alloc_->mu);
+  auto kv = alloc_->slots[static_cast<size_t>(img_slot)];
+  if (!kv) throw std::runtime_error("Cascade3VisionStore::get_visual_kv slot is empty/released");
+  return kv;
 }
 
 }  // namespace xenithium::arch::nemotron_h

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room Apache-2.0 Inkling-2-Mini -> B-Line Cascade 3 (nemotron_h) Vision Bridge.
-// Projects frozen Inkling2VisionEncoder embeddings [ht * wt, 2304] into Cascade 3's
-// frozen embedding space [ht * (wt + 1) + 1, 2688] with learned 2D layout markers
-// (vision_start_emb, vision_row_sep_emb, vision_end_emb) at 0.000 GiB GPU VRAM overhead.
+// Clean-room Apache-2.0 Inkling-2-Mini -> B-Line Cascade 3 (nemotron_h) Post-Backbone Vision Graft.
+// Matches Cascade3PostVisionGraft (~37.54 MB BF16, 18.77M params):
+//   - 2L Visual Self-Attention spatial mixer (d_vis=512, 8H, SwiGLU 1024) run ONCE per image.
+//   - 3L Post-Backbone Visual Cross-Attention Readout Stack (d_model=2688, d_ca=512, 8H, SwiGLU 384)
+//     sitting strictly between Cascade-3 frozen norm_f(h_51) and frozen lm_head.
+//   - 0 visual tokens in Mamba-2/KV cache, 0.000 GiB GPU VRAM overhead, 0.0% text-only overhead.
 #pragma once
 
 #include <cstdint>
@@ -17,103 +19,162 @@
 
 namespace xenithium::arch::nemotron_h {
 
-struct VisionBridgeConfig {
+struct PostVisionGraftConfig {
+  int n_layers = 3;
+  int vis_layers = 2;
   int in_dim = 2304;
-  int out_dim = 2688;
-  int hidden_dim = 1792;
-  float target_rms = 0.01451f;
+  int d_vis = 512;
+  int vis_heads = 8;
+  int vis_ff = 1024;
+  int d_model = 2688;
+  int d_ca = 512;
+  int n_heads = 8;
+  int d_ff = 384;
+  int pos_dim = 256;
   float eps = 1e-6f;
-  int32_t image_token_id = 998;  // Cascade-3 unused special token <SPECIAL_998>
+  int32_t image_token_id = 998;                       // Cascade-3 placeholder token <SPECIAL_998>
+  std::vector<int32_t> marker_tokens = {1091, 5881, 1093};  // Cascade-3 tokens for "[Image]"
 };
 
-struct VisionBridgeStats {
+struct PostVisionGraftStats {
   double load_seconds = 0.0;
   size_t host_bytes = 0;
   int64_t num_parameters = 0;
 };
 
-// Auto-discover bridge checkpoint file:
-// explicit file/dir -> <model_dir>/vision-bridge/cascade3_inkling_vision_graft_v1.safetensors
+// Precomputed per-image cross-attention K/V cache across all n_layers readout blocks (host RAM, 0 B VRAM).
+struct CachedVisualKV {
+  int ht = 0;
+  int wt = 0;
+  int nv = 0;
+  int n_layers = 0;
+  int n_heads = 0;
+  int head_dim = 0;
+  // Each layer_k[b], layer_v[b] has shape [n_heads, nv, head_dim] in FP32 (BF16-exact values).
+  std::vector<std::vector<float>> layer_k;
+  std::vector<std::vector<float>> layer_v;
+};
+
+// Auto-discover graft checkpoint file:
+// explicit file/dir -> <model_dir>/vision-graft/cascade3_inkling_vision_graft_v1.safetensors
+// -> <model_dir>/vision-bridge/cascade3_inkling_vision_graft_v1.safetensors
+// -> <model_dir>/Vision-Graft/cascade3_inkling_vision_graft_v1.safetensors
 // -> <model_dir>/cascade3_inkling_vision_graft_v1.safetensors
+// -> <model_dir>/../Vision-Graft/cascade3_inkling_vision_graft_v1.safetensors
+// -> <model_dir>/../cascade3-vision-graft/cascade3_inkling_vision_graft_v1.safetensors
 // -> <model_dir>/../cascade3-vision-bridge/cascade3_inkling_vision_graft_v1.safetensors
 std::string resolve_cascade3_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt);
 
-class Cascade3VisionBridge {
+// Exact 2D sinusoidal positional encoding [ht * wt, pos_dim] over normalized [0, 1] grid coordinates.
+void make_2d_sincos(int ht, int wt, int pos_dim, std::vector<float> &out);
+
+struct PostVisionThreadPool;
+
+class Cascade3PostVisionGraft {
  public:
   // Load from a safetensors file path (or directory containing cascade3_inkling_vision_graft_v1.safetensors).
-  explicit Cascade3VisionBridge(const std::string &path, int threads = 16);
-  ~Cascade3VisionBridge();
-  Cascade3VisionBridge(const Cascade3VisionBridge &) = delete;
-  Cascade3VisionBridge &operator=(const Cascade3VisionBridge &) = delete;
+  explicit Cascade3PostVisionGraft(const std::string &path, int threads = 16);
+  ~Cascade3PostVisionGraft();
+  Cascade3PostVisionGraft(const Cascade3PostVisionGraft &) = delete;
+  Cascade3PostVisionGraft &operator=(const Cascade3PostVisionGraft &) = delete;
 
-  const VisionBridgeConfig &config() const { return cfg_; }
-  const VisionBridgeStats &stats() const { return stats_; }
+  const PostVisionGraftConfig &config() const { return cfg_; }
+  const PostVisionGraftStats &stats() const { return stats_; }
 
-  // Number of output visual rows for a (ht, wt) Inkling2 vision token grid:
-  // 1 (start) + ht * wt (patches) + (ht - 1) (row seps) + 1 (end) = ht * (wt + 1) + 1.
-  static int64_t output_tokens(int ht, int wt) {
-    return (ht > 0 && wt > 0) ? (static_cast<int64_t>(ht) * (static_cast<int64_t>(wt) + 1) + 1) : 0;
-  }
+  // Run visual stem (vis_mean centering + LayerNorm + vis_in_proj + 2D sincos pos_proj) +
+  // vis_layers VisualSelfAttnLayer spatial mixer + per-block K/V precomputation ONCE per image.
+  // vis_feats_bf16: [ht * wt, in_dim] BF16. Runs on CPU (0.000 GiB GPU VRAM, OpenMP-threaded).
+  void encode_visual_kv(const uint16_t *vis_feats_bf16, int ht, int wt, CachedVisualKV &out_kv) const;
 
-  // Exact BF16 projection matching Cascade3InklingVisionBridge.forward():
-  //   x = RMSNorm(vis_feats, pre_norm, eps)
-  //   y = RMSNorm(res_proj(x) + down_proj(silu(gate_proj(x)) * up_proj(x)), post_norm, eps)
-  //   out = [vision_start_emb, y[0], vision_row_sep_emb, y[1], ..., y[ht-1], vision_end_emb]
-  // Runs on CPU (0.000 GiB GPU VRAM, OpenMP-threaded).
-  void project(const uint16_t *vis_feats_bf16, int ht, int wt, std::vector<uint16_t> &out_bf16) const;
+  // Run n_layers PostReadoutBlock cross-attention + SwiGLU strictly between frozen norm_f(h_51)
+  // and frozen lm_head.
+  // h_norm_bf16: [rows, d_model] BF16; out_bf16: [rows, d_model] BF16 (may alias h_norm_bf16).
+  // Supports 1 or more images concatenated seamlessly along the visual-token axis.
+  // When kv_list is empty, performs an exact bit-identical copy (text-only bypass).
+  void forward_from_kv(const uint16_t *h_norm_bf16, int rows,
+                       const std::vector<const CachedVisualKV *> &kv_list,
+                       uint16_t *out_bf16) const;
 
  private:
-  VisionBridgeConfig cfg_;
-  VisionBridgeStats stats_;
-  int threads_ = 16;
+  struct VisMixerLayer {
+    std::vector<float> norm1;      // [d_vis]
+    std::vector<float> qkv;        // [3 * d_vis, d_vis]
+    std::vector<float> proj;       // [d_vis, d_vis]
+    std::vector<float> norm2;      // [d_vis]
+    std::vector<float> gate_proj;  // [vis_ff, d_vis]
+    std::vector<float> up_proj;    // [vis_ff, d_vis]
+    std::vector<float> down_proj;  // [d_vis, vis_ff]
+  };
 
-  // Weights stored in FP32 for fast AVX/OpenMP CPU projection (~77 MB host RAM, 0 GPU VRAM)
-  std::vector<float> pre_norm_;
-  std::vector<float> res_proj_;   // [out_dim, in_dim]
-  std::vector<float> gate_proj_;  // [hidden_dim, in_dim]
-  std::vector<float> up_proj_;    // [hidden_dim, in_dim]
-  std::vector<float> down_proj_;  // [out_dim, hidden_dim]
-  std::vector<float> post_norm_;
-  std::vector<uint16_t> start_emb_;    // [out_dim] BF16
-  std::vector<uint16_t> row_sep_emb_;  // [out_dim] BF16
-  std::vector<uint16_t> end_emb_;      // [out_dim] BF16
+  struct ReadoutBlock {
+    std::vector<float> q_norm;   // [d_model]
+    std::vector<float> kv_norm;  // [d_vis]
+    std::vector<float> q_proj;   // [d_ca, d_model]
+    std::vector<float> k_proj;   // [d_ca, d_vis]
+    std::vector<float> v_proj;   // [d_ca, d_vis]
+    std::vector<float> o_proj;   // [d_model, d_ca]
+    std::vector<float> ff_norm;  // [d_model]
+    std::vector<float> ff_gate;  // [d_ff, d_model]
+    std::vector<float> ff_up;    // [d_ff, d_model]
+    std::vector<float> ff_down;  // [d_model, d_ff]
+  };
+
+  PostVisionGraftConfig cfg_;
+  PostVisionGraftStats stats_;
+  int threads_ = 16;
+  std::unique_ptr<PostVisionThreadPool> pool_;
+
+  std::vector<float> vis_mean_;     // [in_dim] FP32
+  std::vector<float> vis_in_ln_w_;  // [in_dim]
+  std::vector<float> vis_in_ln_b_;  // [in_dim]
+  std::vector<float> vis_in_proj_;  // [d_vis, in_dim]
+  std::vector<float> pos_proj_;     // [d_vis, pos_dim]
+  std::vector<VisMixerLayer> vis_mixer_;
+  std::vector<ReadoutBlock> blocks_;
 };
 
-// Host-RAM visual embedding ring store for B-Line Cascade 3 (0.000 GiB GPU VRAM).
-// Pairs any 2304-dim Inkling2VisionEncoder callback with Cascade3VisionBridge (2304 -> 2688).
+// Host-RAM per-image CachedVisualKV lease store for B-Line Cascade 3 (0.000 GiB GPU VRAM).
+// Pairs any 2304-dim Inkling2VisionEncoder callback with Cascade3PostVisionGraft.
 class Cascade3VisionStore {
  public:
   using EncodeFn = std::function<bool(const util::Image &img, int64_t max_pixels,
                                       std::vector<uint16_t> &out_2304_bf16,
                                       int &out_ht, int &out_wt, double &encode_ms, std::string &err)>;
 
-  Cascade3VisionStore(EncodeFn encode_fn, std::unique_ptr<Cascade3VisionBridge> bridge,
-                      int64_t vocab, int64_t max_pixels, int max_images, int tile_size = 40);
+  Cascade3VisionStore(EncodeFn encode_fn, std::unique_ptr<Cascade3PostVisionGraft> graft,
+                      int64_t vocab, int64_t max_pixels, int max_images);
   ~Cascade3VisionStore();
   Cascade3VisionStore(const Cascade3VisionStore &) = delete;
   Cascade3VisionStore &operator=(const Cascade3VisionStore &) = delete;
 
   int64_t vocab() const { return vocab_; }
-  int64_t capacity_rows() const { return cap_rows_; }
-  int out_dim() const { return out_dim_; }
+  int max_images() const { return max_images_; }
+  int out_dim() const { return graft_->config().d_model; }
   int64_t max_pixels() const { return max_pixels_; }
-  const VisionBridgeConfig &bridge_config() const { return bridge_->config(); }
-  const VisionBridgeStats &bridge_stats() const { return bridge_->stats(); }
+  const PostVisionGraftConfig &graft_config() const { return graft_->config(); }
+  const PostVisionGraftStats &graft_stats() const { return graft_->stats(); }
+  const Cascade3PostVisionGraft &graft() const { return *graft_; }
+
+  // Real Cascade-3 token ID substituted into the backbone embedding when a virtual image handle
+  // token (vocab + img_slot) is consumed during prefill (0 visual tokens in Mamba-2/KV cache).
+  int32_t substitute_token_id() const {
+    const auto &m = graft_->config().marker_tokens;
+    return m.empty() ? graft_->config().image_token_id : m.back();
+  }
 
   bool add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err,
                  uint64_t owner = 0);
 
-  const uint16_t *row_ptr(int64_t row) const;
+  // Thread-safe lookup of precomputed CachedVisualKV by slot index (tok - vocab).
+  std::shared_ptr<const CachedVisualKV> get_visual_kv(int64_t img_slot) const;
 
  private:
   struct AllocState;
   EncodeFn encode_fn_;
-  std::unique_ptr<Cascade3VisionBridge> bridge_;
+  std::unique_ptr<Cascade3PostVisionGraft> graft_;
   int64_t vocab_ = 0;
-  int64_t max_pixels_ = 1048576;
-  int64_t cap_rows_ = 0;
-  int out_dim_ = 2688;
-  std::vector<uint16_t> pool_;  // [cap_rows_][out_dim_] BF16 in host RAM
+  int64_t max_pixels_ = 518400;
+  int max_images_ = 16;
   std::shared_ptr<AllocState> alloc_;
 };
 
@@ -132,9 +193,9 @@ class Cascade3MediaHook final : public server::MediaHook {
     if (tools_.ffmpeg.empty()) return false;
     return util::decode_image_ffmpeg(bytes, tools_, 120.0, out, err);
   }
-  int32_t image_token() const override { return store_.bridge_config().image_token_id; }
+  int32_t image_token() const override { return store_.graft_config().image_token_id; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
-  int32_t pad_token(int64_t) const override { return store_.bridge_config().image_token_id; }
+  int32_t pad_token(int64_t) const override { return store_.graft_config().image_token_id; }
 
  private:
   Cascade3VisionStore &store_;

@@ -356,6 +356,10 @@ struct Model::Impl {
   int pf_parity = 0;
 
   std::vector<int> slot_pos;
+  std::vector<std::vector<std::shared_ptr<const CachedVisualKV>>> slot_vis;
+  std::vector<int> slot_vis_first_pos;
+  std::vector<uint16_t> vis_h_in;
+  std::vector<uint16_t> vis_h_out;
   TpGpuSampler sampler;
   engram_graft::GraftLayer *graft = nullptr;
   const Cascade3VisionStore *vision_store = nullptr;
@@ -365,11 +369,11 @@ struct Model::Impl {
 
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
-  // Keyed by (n_slots, split_bucket_hint, graft_active)
-  using DecGKey = std::tuple<int, int, int>;
+  // Keyed by (n_slots, split_bucket_hint, graft_active, run_lm_head)
+  using DecGKey = std::tuple<int, int, int, int>;
   std::map<DecGKey, std::vector<ExecGraph>> decode_graphs;
-  // Single-slot speculative verify graphs keyed by (slot, rows, split_bucket_hint, graft_active)
-  using VerGKey = std::tuple<int, int, int, int>;
+  // Single-slot speculative verify graphs keyed by (slot, rows, split_bucket_hint, graft_active, run_lm_head)
+  using VerGKey = std::tuple<int, int, int, int, int>;
   std::map<VerGKey, std::vector<ExecGraph>> verify_graphs;
 
   // Last step / verify metadata
@@ -898,6 +902,8 @@ struct Model::Impl {
 
     // 3. Per-slot Mamba-2 states + optional speculative logs + 6-layer KV cache
     slot_pos.assign(static_cast<size_t>(opt.slots), 0);
+    slot_vis.resize(static_cast<size_t>(opt.slots));
+    slot_vis_first_pos.assign(static_cast<size_t>(opt.slots), std::numeric_limits<int>::max());
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
     const size_t ssm_slot_elems = static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size;
     const bool has_drafter = !opt.drafter_dir.empty();
@@ -1147,8 +1153,66 @@ struct Model::Impl {
     loader.reset();
   }
 
+  bool has_active_vision_slot(int slot) const {
+    return vision_store != nullptr && slot >= 0 && slot < opt.slots &&
+           !slot_vis[static_cast<size_t>(slot)].empty();
+  }
+
+  void apply_post_vision_to_dnorm(const int *row_slots, int rows, const int *row_positions) {
+    if (!vision_store || rows <= 0 || !row_slots || !row_positions) return;
+    bool any = false;
+    for (int r = 0; r < rows; ++r) {
+      const int sl = row_slots[r];
+      if (has_active_vision_slot(sl) && row_positions[r] >= slot_vis_first_pos[static_cast<size_t>(sl)]) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return;
+
+    // Ensure all cards (including TP2 graph launches) have completed writing d_norm before D2H/H2D.
+    wait_all();
+
+    const int H = cfg.hidden;
+    const size_t total_elems = static_cast<size_t>(rows) * static_cast<size_t>(H);
+    vis_h_in.resize(total_elems);
+    vis_h_out.resize(total_elems);
+    cards[0]->q->memcpy(vis_h_in.data(), cards[0]->d_norm, total_elems * sizeof(uint16_t)).wait();
+    std::memcpy(vis_h_out.data(), vis_h_in.data(), total_elems * sizeof(uint16_t));
+
+    int r = 0;
+    while (r < rows) {
+      const int sl = row_slots[r];
+      const bool active = has_active_vision_slot(sl) &&
+                          row_positions[r] >= slot_vis_first_pos[static_cast<size_t>(sl)];
+      if (!active) { ++r; continue; }
+      const int r0 = r;
+      ++r;
+      while (r < rows && row_slots[r] == sl &&
+             row_positions[r] >= slot_vis_first_pos[static_cast<size_t>(sl)]) {
+        ++r;
+      }
+      const auto &sv = slot_vis[static_cast<size_t>(sl)];
+      std::vector<const CachedVisualKV *> kv_ptrs;
+      kv_ptrs.reserve(sv.size());
+      for (const auto &sp : sv) kv_ptrs.push_back(sp.get());
+      vision_store->graft().forward_from_kv(
+          vis_h_in.data() + static_cast<size_t>(r0) * static_cast<size_t>(H),
+          r - r0, kv_ptrs,
+          vis_h_out.data() + static_cast<size_t>(r0) * static_cast<size_t>(H));
+    }
+
+    for (int c = 0; c < nc; ++c) {
+      cards[static_cast<size_t>(c)]->q->memcpy(cards[static_cast<size_t>(c)]->d_norm,
+                                               vis_h_out.data(), total_elems * sizeof(uint16_t));
+    }
+    wait_all();
+  }
+
   void reset_slot(int slot) {
     slot_pos[static_cast<size_t>(slot)] = 0;
+    slot_vis[static_cast<size_t>(slot)].clear();
+    slot_vis_first_pos[static_cast<size_t>(slot)] = std::numeric_limits<int>::max();
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
     const size_t ssm_slot_elems = static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size;
     for (int c = 0; c < nc; ++c) {
@@ -1244,6 +1308,10 @@ struct Model::Impl {
       acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
 
+    if (pos0 == 0) {
+      slot_vis[static_cast<size_t>(slot)].clear();
+      slot_vis_first_pos[static_cast<size_t>(slot)] = std::numeric_limits<int>::max();
+    }
     bool has_vis = false;
     std::vector<int32_t> clean_toks;
     if (vision_store) {
@@ -1253,44 +1321,33 @@ struct Model::Impl {
       }
       if (has_vis) {
         clean_toks.resize(static_cast<size_t>(rows));
-        for (int r = 0; r < rows; ++r)
-          clean_toks[static_cast<size_t>(r)] = (tokens_host[r] >= V) ? 0 : tokens_host[r];
+        const int32_t sub_tok = vision_store->substitute_token_id();
+        auto &sv = slot_vis[static_cast<size_t>(slot)];
+        for (int r = 0; r < rows; ++r) {
+          if (tokens_host[r] >= V) {
+            const int64_t img_slot = static_cast<int64_t>(tokens_host[r]) - V;
+            auto kv = vision_store->get_visual_kv(img_slot);
+            if (std::find(sv.begin(), sv.end(), kv) == sv.end()) sv.push_back(std::move(kv));
+            slot_vis_first_pos[static_cast<size_t>(slot)] =
+                std::min(slot_vis_first_pos[static_cast<size_t>(slot)], pos0 + r);
+            clean_toks[static_cast<size_t>(r)] = sub_tok;
+          } else {
+            clean_toks[static_cast<size_t>(r)] = tokens_host[r];
+          }
+        }
       }
     }
 
+    const int32_t *eff_toks = has_vis ? clean_toks.data() : tokens_host;
     if (graft_on) {
-      if (has_vis) {
-        std::vector<int32_t> gtoks(static_cast<size_t>(rows));
-        const int32_t V = cfg.vocab;
-        const int32_t img_id = vision_store->bridge_config().image_token_id;
-        for (int r = 0; r < rows; ++r)
-          gtoks[static_cast<size_t>(r)] = (tokens_host[r] >= V) ? img_id : tokens_host[r];
-        graft->begin_prefill_chunk(slot, gtoks.data(), rows);
-      } else {
-        graft->begin_prefill_chunk(slot, tokens_host, rows);
-      }
+      graft->begin_prefill_chunk(slot, eff_toks, rows);
     }
 
     mark(t_emb, [&] {
-      const int32_t *emb_src = has_vis ? clean_toks.data() : tokens_host;
       for (int c = 0; c < nc; ++c) {
         Card &K = *cards[static_cast<size_t>(c)];
-        K.q->memcpy(K.d_tok_ids, emb_src, static_cast<size_t>(rows) * sizeof(int32_t));
+        K.q->memcpy(K.d_tok_ids, eff_toks, static_cast<size_t>(rows) * sizeof(int32_t));
         k_embed_q8_0(*K.q, K.emb_q8, K.d_tok_ids, K.d_h, rows, H);
-        if (has_vis) {
-          const int32_t V = cfg.vocab;
-          int r = 0;
-          while (r < rows) {
-            if (tokens_host[r] < V) { ++r; continue; }
-            const int r0 = r;
-            const int64_t base_row = static_cast<int64_t>(tokens_host[r0]) - V;
-            while (r < rows && tokens_host[r] >= V && static_cast<int64_t>(tokens_host[r]) - V == base_row + (r - r0)) ++r;
-            const int span = r - r0;
-            K.q->memcpy(K.d_h + static_cast<size_t>(r0) * H,
-                        vision_store->row_ptr(base_row),
-                        static_cast<size_t>(span) * H * sizeof(bf16));
-          }
-        }
       }
     });
 
@@ -1430,6 +1487,13 @@ struct Model::Impl {
         for (int c = 0; c < nc; ++c) {
           Card &K = *cards[static_cast<size_t>(c)];
           k_rmsnorm_bf16(*K.q, K.d_h + static_cast<size_t>(rows - 1) * H, K.final_norm, K.d_norm, 1, H, cfg.rms_eps);
+        }
+        if (has_active_vision_slot(slot)) {
+          const int last_pos = pos0 + rows - 1;
+          apply_post_vision_to_dnorm(&slot, 1, &last_pos);
+        }
+        for (int c = 0; c < nc; ++c) {
+          Card &K = *cards[static_cast<size_t>(c)];
           kernels::dense_gemm(*K.q, 1, K.d_norm, K.lm_head, K.d_logits);
         }
       });
@@ -1477,7 +1541,7 @@ struct Model::Impl {
   }
 
   // Multi-slot batched 1-token decode body (100% graph-capturable for TP1 & TP2!).
-  void forward_decode_body(int n_slots, int seq_hint, bool graft_on) {
+  void forward_decode_body(int n_slots, int seq_hint, bool graft_on, bool run_lm_head = true) {
     const int H = cfg.hidden;
     const int64_t rH = static_cast<int64_t>(n_slots) * H;
     int parity = 0;  // 52 layers = even number of AllReduces -> starts 0, ends 0!
@@ -1572,13 +1636,14 @@ struct Model::Impl {
     for (int c = 0; c < nc; ++c) {
       Card &K = *cards[static_cast<size_t>(c)];
       k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, n_slots, H, cfg.rms_eps);
-      kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.lm_head, K.d_logits);
+      if (run_lm_head) kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.lm_head, K.d_logits);
     }
   }
 
   // Speculative verify forward pass (read-only Mamba-2 state + speculative logs + DFlash feature capture).
   void forward_verify_body(const std::vector<int> &seg_slots, const std::vector<int> &seg_rows,
-                           const std::vector<int> &seg_row0, int total_rows, int seq_hint, bool graft_on) {
+                           const std::vector<int> &seg_row0, int total_rows, int seq_hint, bool graft_on,
+                           bool run_lm_head = true) {
     const int H = cfg.hidden;
     const int64_t rH = static_cast<int64_t>(total_rows) * H;
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
@@ -1698,7 +1763,7 @@ struct Model::Impl {
     for (int c = 0; c < nc; ++c) {
       Card &K = *cards[static_cast<size_t>(c)];
       k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, total_rows, H, cfg.rms_eps);
-      kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.lm_head, K.d_logits);
+      if (run_lm_head) kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.lm_head, K.d_logits);
     }
   }
 
@@ -1749,8 +1814,16 @@ struct Model::Impl {
       K.q->memcpy(K.d_slot_pos, h_spos, static_cast<size_t>(total_rows) * sizeof(int32_t));
     }
 
+    bool vis_active = false;
+    if (vision_store) {
+      for (int sl : last_seg_slots) {
+        if (has_active_vision_slot(sl)) { vis_active = true; break; }
+      }
+    }
+    const bool run_lm_in_body = !vis_active;
+
     if (graphs_on && segs.size() == 1) {
-      const VerGKey gkey{last_seg_slots[0], total_rows, seq_hint, graft_on ? 1 : 0};
+      const VerGKey gkey{last_seg_slots[0], total_rows, seq_hint, graft_on ? 1 : 0, run_lm_in_body ? 1 : 0};
       auto it = verify_graphs.find(gkey);
       if (it == verify_graphs.end()) {
         wait_all();
@@ -1762,7 +1835,7 @@ struct Model::Impl {
           mods.back().begin_recording(*K.q);
         }
         try {
-          forward_verify_body(last_seg_slots, last_seg_rows, last_seg_row0, total_rows, seq_hint, graft_on);
+          forward_verify_body(last_seg_slots, last_seg_rows, last_seg_row0, total_rows, seq_hint, graft_on, run_lm_in_body);
         } catch (...) {
           for (int c = 0; c < nc; ++c) {
             try { mods[static_cast<size_t>(c)].end_recording(*cards[static_cast<size_t>(c)]->q); } catch (...) {}
@@ -1781,7 +1854,21 @@ struct Model::Impl {
         cards[static_cast<size_t>(c)]->q->ext_oneapi_graph(it->second[static_cast<size_t>(c)]);
       }
     } else {
-      forward_verify_body(last_seg_slots, last_seg_rows, last_seg_row0, total_rows, seq_hint, graft_on);
+      forward_verify_body(last_seg_slots, last_seg_rows, last_seg_row0, total_rows, seq_hint, graft_on, run_lm_in_body);
+    }
+
+    if (vis_active) {
+      std::vector<int> row_slots(static_cast<size_t>(total_rows));
+      for (size_t s = 0; s < last_seg_slots.size(); ++s) {
+        const int r0 = last_seg_row0[s];
+        const int nr = last_seg_rows[s];
+        for (int r = 0; r < nr; ++r) row_slots[static_cast<size_t>(r0 + r)] = last_seg_slots[s];
+      }
+      apply_post_vision_to_dnorm(row_slots.data(), total_rows, h_spos);
+      for (int c = 0; c < nc; ++c) {
+        Card &K = *cards[static_cast<size_t>(c)];
+        kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.lm_head, K.d_logits);
+      }
     }
     wait_all();
   }
@@ -1828,7 +1915,12 @@ void Model::set_engram_graft(engram_graft::GraftLayer *graft) {
 }
 
 void Model::set_vision_store(const Cascade3VisionStore *store) {
-  m_->vision_store = store;
+  if (m_->vision_store != store) {
+    m_->wait_all();
+    for (auto &sv : m_->slot_vis) sv.clear();
+    std::fill(m_->slot_vis_first_pos.begin(), m_->slot_vis_first_pos.end(), std::numeric_limits<int>::max());
+    m_->vision_store = store;
+  }
 }
 
 int64_t Model::capacity() const { return m_->opt.context; }
@@ -1878,11 +1970,21 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
   while (off < n) {
     const int chunk = std::min(m_->max_b, n - off);
     m_->forward_prefill_chunk(slot, tokens + off, chunk, pos0 + off, false);
+    const bool slot_has_vis = m_->has_active_vision_slot(slot);
     for (int r0 = 0; r0 < chunk; r0 += lm_batch) {
       const int nr = std::min(lm_batch, chunk - r0);
       for (int c = 0; c < m_->nc; ++c) {
         auto &K = *m_->cards[static_cast<size_t>(c)];
         k_rmsnorm_bf16(*K.q, K.d_h + static_cast<size_t>(r0) * H, K.final_norm, K.d_norm, nr, H, m_->cfg.rms_eps);
+      }
+      if (slot_has_vis) {
+        std::vector<int> rslots(static_cast<size_t>(nr), slot);
+        std::vector<int> rpos(static_cast<size_t>(nr));
+        for (int k = 0; k < nr; ++k) rpos[static_cast<size_t>(k)] = pos0 + off + r0 + k;
+        m_->apply_post_vision_to_dnorm(rslots.data(), nr, rpos.data());
+      }
+      for (int c = 0; c < m_->nc; ++c) {
+        auto &K = *m_->cards[static_cast<size_t>(c)];
         kernels::dense_gemm(*K.q, nr, K.d_norm, K.lm_head, K.d_logits);
       }
       logits(nr, host_lg);
@@ -1892,6 +1994,13 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
       for (int c = 0; c < m_->nc; ++c) {
         auto &K = *m_->cards[static_cast<size_t>(c)];
         k_rmsnorm_bf16(*K.q, K.d_h + static_cast<size_t>(chunk - 1) * H, K.final_norm, K.d_norm, 1, H, m_->cfg.rms_eps);
+      }
+      if (slot_has_vis) {
+        const int last_pos = pos0 + off + chunk - 1;
+        m_->apply_post_vision_to_dnorm(&slot, 1, &last_pos);
+      }
+      for (int c = 0; c < m_->nc; ++c) {
+        auto &K = *m_->cards[static_cast<size_t>(c)];
         kernels::dense_gemm(*K.q, 1, K.d_norm, K.lm_head, K.d_logits);
       }
       m_->wait_all();
@@ -1942,8 +2051,16 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
     K.q->memcpy(K.d_slot_pos, m_->h_spos, static_cast<size_t>(n) * sizeof(int32_t));
   }
 
+  bool vis_active = false;
+  if (m_->vision_store) {
+    for (int i = 0; i < n; ++i) {
+      if (m_->has_active_vision_slot(slots[static_cast<size_t>(i)])) { vis_active = true; break; }
+    }
+  }
+  const bool run_lm_in_body = !vis_active;
+
   if (m_->graphs_on) {
-    const Impl::DecGKey gkey{n, seq_hint, graft_on ? 1 : 0};
+    const Impl::DecGKey gkey{n, seq_hint, graft_on ? 1 : 0, run_lm_in_body ? 1 : 0};
     auto it = m_->decode_graphs.find(gkey);
     if (it == m_->decode_graphs.end()) {
       m_->wait_all();
@@ -1955,7 +2072,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
         mods.back().begin_recording(*K.q);
       }
       try {
-        m_->forward_decode_body(n, seq_hint, graft_on);
+        m_->forward_decode_body(n, seq_hint, graft_on, run_lm_in_body);
       } catch (...) {
         for (int c = 0; c < m_->nc; ++c) {
           try { mods[static_cast<size_t>(c)].end_recording(*m_->cards[static_cast<size_t>(c)]->q); } catch (...) {}
@@ -1974,7 +2091,15 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
       m_->cards[static_cast<size_t>(c)]->q->ext_oneapi_graph(it->second[static_cast<size_t>(c)]);
     }
   } else {
-    m_->forward_decode_body(n, seq_hint, graft_on);
+    m_->forward_decode_body(n, seq_hint, graft_on, run_lm_in_body);
+  }
+
+  if (vis_active) {
+    m_->apply_post_vision_to_dnorm(slots.data(), n, m_->h_spos);
+    for (int c = 0; c < m_->nc; ++c) {
+      auto &K = *m_->cards[static_cast<size_t>(c)];
+      kernels::dense_gemm(*K.q, n, K.d_norm, K.lm_head, K.d_logits);
+    }
   }
 
   for (int i = 0; i < n; ++i) m_->slot_pos[static_cast<size_t>(slots[static_cast<size_t>(i)])] += 1;
