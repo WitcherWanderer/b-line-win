@@ -24,7 +24,13 @@
 #include <unistd.h>
 #include <cmath>
 #include <vector>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <future>
 #include <iostream>
+#include <thread>
+#include "xenithium/arch/nemochonk/upload_serializer.hpp"
 #include <stdexcept>
 
 using namespace xenithium;
@@ -990,6 +996,80 @@ int main() try {
     parser->feed(bad, out);
     parser->finish(out);
     check(parser->tool_calls() == 0 && out.empty(), "unsafe call emitted");
+  }
+  // Issue #108: 12-thread x 2-card concurrent alloc + chunked staged upload serialization test.
+  {
+    constexpr int kCards = 2, kThreads = 12, kBlocks = 40;
+    constexpr size_t kStage = 257;  // intentionally odd to exercise multi-chunk + tail splitting
+    struct FakeCard {
+      arch::nemochonk::CardUploadSerializer ser;
+      std::atomic<int> active{0};
+      std::vector<uint8_t> stage;
+      std::vector<std::vector<uint8_t>> dev_bufs;
+    };
+    FakeCard cards[kCards];
+    for (auto &fc : cards) fc.dev_bufs.reserve(kBlocks);
+    std::atomic<int> next_blk{0};
+    std::atomic<bool> saw_overlap{false};
+    std::vector<std::future<void>> futs;
+    for (int t = 0; t < kThreads; ++t) {
+      futs.push_back(std::async(std::launch::async, [&]() {
+        while (true) {
+          const int b = next_blk.fetch_add(1);
+          if (b >= kBlocks) break;
+          const size_t sz = static_cast<size_t>(100 + (b % 7) * 193);
+          std::vector<uint8_t> src(sz);
+          for (size_t i = 0; i < sz; ++i) src[i] = static_cast<uint8_t>((b * 31 + i * 7) & 0xFF);
+          for (int c = 0; c < kCards; ++c) {
+            auto &fc = cards[c];
+            uint8_t *dst = fc.ser.run_locked([&]() -> uint8_t * {
+              const int cur = fc.active.fetch_add(1) + 1;
+              if (cur > 1) saw_overlap.store(true);
+              fc.dev_bufs.emplace_back(sz, 0);
+              uint8_t *p = fc.dev_bufs.back().data();
+              fc.active.fetch_sub(1);
+              return p;
+            });
+            fc.ser.upload_staged(
+                dst, src.data(), sz, kStage,
+                [&](size_t want, size_t &got) -> uint8_t * {
+                  if (fc.stage.size() < want) fc.stage.resize(want);
+                  got = fc.stage.size();
+                  return fc.stage.data();
+                },
+                [&](void *d, const void *s, size_t len) {
+                  const int cur = fc.active.fetch_add(1) + 1;
+                  if (cur > 1) saw_overlap.store(true);
+                  std::memcpy(d, s, len);
+                  fc.active.fetch_sub(1);
+                });
+            check(std::memcmp(dst, src.data(), sz) == 0, "staged upload content match");
+          }
+        }
+      }));
+    }
+    for (auto &f : futs) f.get();
+    check(!saw_overlap.load(), "no concurrent alloc/upload overlap on any card");
+    check(cards[0].dev_bufs.size() == kBlocks && cards[1].dev_bufs.size() == kBlocks, "all blocks uploaded");
+
+    // Verify fallback when pinned stage allocation returns nullptr + health probe pattern.
+    std::vector<uint8_t> direct_src(512, 0x5A), direct_dst(512, 0);
+    cards[0].ser.upload_staged(direct_dst.data(), direct_src.data(), direct_src.size(), kStage,
+                               [](size_t, size_t &got) -> uint8_t * { got = 0; return nullptr; },
+                               [](void *d, const void *s, size_t len) { std::memcpy(d, s, len); });
+    check(direct_dst == direct_src, "direct fallback upload match");
+    // Verify smaller-than-requested fallback stage (e.g. 16 MiB -> 4 MiB) never overruns stage buffer.
+    std::vector<uint8_t> shrink_stage(64, 0), shrink_dst(512, 0);
+    size_t max_chunk_seen = 0;
+    cards[0].ser.upload_staged(shrink_dst.data(), direct_src.data(), direct_src.size(), 4096,
+                               [&](size_t, size_t &got) -> uint8_t * { got = shrink_stage.size(); return shrink_stage.data(); },
+                               [&](void *d, const void *s, size_t len) { max_chunk_seen = std::max(max_chunk_seen, len); std::memcpy(d, s, len); });
+    check(shrink_dst == direct_src && max_chunk_seen <= 64, "smaller fallback stage bounded & exact");
+    std::array<uint8_t, arch::nemochonk::kLoadHealthProbeBytes> p{};
+    arch::nemochonk::fill_upload_health_pattern(p.data(), p.size(), 1);
+    check(arch::nemochonk::verify_upload_health_pattern(p.data(), p.size(), 1), "health pattern verify");
+    p[17] ^= 0x01;
+    check(!arch::nemochonk::verify_upload_health_pattern(p.data(), p.size(), 1), "health pattern catches flip");
   }
   return 0;
 } catch (const std::exception &e) {

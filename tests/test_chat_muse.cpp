@@ -98,6 +98,21 @@ int main() {
   expect(*f, tools, with_tools, "a call cut off by the token limit keeps what closed",
          " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:par",
          {"", "", R"(get_weather({"city": "Paris"}))"});
+  // Issue #109: redundant namespaces (X.X, functions.X, tools.X, default.X) resolve to declared bare tools;
+  // exact declared dotted tools (fs.read) stay intact; unknown prefixes / undeclared leaves stay content.
+  const auto named = [](const std::string &n) {
+    return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n</atem:invoke>\n</atem:function_calls><|eot|>";
+  };
+  for (const char *q : {"get_weather.get_weather", "functions.get_weather", "tools.get_weather", "default.get_weather"})
+    expect(*f, tools, with_tools, std::string("a needless namespace is dropped: ") + q, named(q), {"", "", "get_weather({})"});
+  expect(*f, tools, with_tools, "resolved tool still applies schema arg typing",
+         " to=get_weather.get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather.get_weather\">\n"
+         "<atem:parameter name=\"metric\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+         {"", "", R"(get_weather({"metric": true}))"});
+  expect(*f, tools, with_tools, "declared dotted tool name stays intact", named("fs.read"), {"", "", "fs.read({})"});
+  for (const char *q : {"other.get_weather", "functions.rm_rf", "functions.fs.read", "get_weather.rm_rf", "functions."})
+    expect(*f, tools, with_tools, std::string("an undeclared name stays content: ") + q, named(q),
+           {"", std::string("<atem:function_calls>\n<atem:invoke name=\"") + q + "\">\n</atem:invoke>\n</atem:function_calls>", ""});
   std::printf("chat-muse: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
