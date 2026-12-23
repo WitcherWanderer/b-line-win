@@ -193,8 +193,8 @@ GraftAdapter GraftAdapter::load(const std::string &safetensors_path) {
   if (const std::string *v = meta_obj->get_string("insertion_layer")) {
     a.meta.insertion_layer = parse_int_meta(*v, "insertion_layer");
   }
-  if (a.meta.insertion_layer != 1)
-    throw std::runtime_error("engram_graft: only insertion_layer == 1 is supported");
+  if (a.meta.insertion_layer != 1 && a.meta.insertion_layer != 18)
+    throw std::runtime_error("engram_graft: unsupported insertion_layer (expected 1 or 18)");
   if (const std::string *v = meta_obj->get_string("mhc_target_stream")) {
     a.meta.mhc_target_stream = parse_int_meta(*v, "mhc_target_stream");
     if (a.meta.mhc_target_stream < -1 || a.meta.mhc_target_stream > 16)
@@ -215,17 +215,25 @@ GraftAdapter GraftAdapter::load(const std::string &safetensors_path) {
     if (a.meta.eps <= 0.0f) throw std::runtime_error("engram_graft: eps must be > 0");
   }
 
-  // Locate required tensors (supporting both Phase-1 canonical names and short aliases).
-  const model::TensorInfo *t_val = find_any(tensors, {"layer1.engram_graft.w_val.weight", "W_val", "W_proj"});
-  const model::TensorInfo *t_key = find_any(tensors, {"layer1.engram_graft.w_key.weight", "W_key", "W_k"});
-  const model::TensorInfo *t_ne = find_any(tensors, {"layer1.engram_graft.norm_e.weight", "norm_e"});
-  const model::TensorInfo *t_nh = find_any(tensors, {"layer1.engram_graft.norm_h.weight", "norm_h", "W_q"});
-  const model::TensorInfo *t_nk = find_any(tensors, {"layer1.engram_graft.norm_k.weight", "norm_k"});
-  const model::TensorInfo *t_bg = find_any(tensors, {"layer1.engram_graft.gate_bias", "gate_bias", "b_g"});
-  const model::TensorInfo *t_gm = find_any(tensors, {"layer1.engram_graft.gamma", "gamma", "gamma_0"});
+  // Locate required tensors (supporting canonical layer{L}.engram_graft.* names and short aliases).
+  const std::string lp = "layer" + std::to_string(a.meta.insertion_layer) + ".engram_graft.";
+  const std::string k_val = lp + "w_val.weight";
+  const std::string k_key = lp + "w_key.weight";
+  const std::string k_ne = lp + "norm_e.weight";
+  const std::string k_nh = lp + "norm_h.weight";
+  const std::string k_nk = lp + "norm_k.weight";
+  const std::string k_bg = lp + "gate_bias";
+  const std::string k_gm = lp + "gamma";
+  const model::TensorInfo *t_val = find_any(tensors, {k_val, "layer1.engram_graft.w_val.weight", "W_val", "W_proj"});
+  const model::TensorInfo *t_key = find_any(tensors, {k_key, "layer1.engram_graft.w_key.weight", "W_key", "W_k"});
+  const model::TensorInfo *t_ne = find_any(tensors, {k_ne, "layer1.engram_graft.norm_e.weight", "norm_e"});
+  const model::TensorInfo *t_nh = find_any(tensors, {k_nh, "layer1.engram_graft.norm_h.weight", "norm_h", "W_q"});
+  const model::TensorInfo *t_nk = find_any(tensors, {k_nk, "layer1.engram_graft.norm_k.weight", "norm_k"});
+  const model::TensorInfo *t_bg = find_any(tensors, {k_bg, "layer1.engram_graft.gate_bias", "gate_bias", "b_g"});
+  const model::TensorInfo *t_gm = find_any(tensors, {k_gm, "layer1.engram_graft.gamma", "gamma", "gamma_0"});
 
   if (!t_val || !t_key || !t_ne || !t_nh || !t_nk || !t_bg || !t_gm) {
-    throw std::runtime_error("engram_graft: adapter is missing one or more required Layer-1 tensors");
+    throw std::runtime_error("engram_graft: adapter is missing one or more required graft tensors");
   }
   if (t_val->shape.size() != 2) throw std::runtime_error("engram_graft: w_val must be rank-2 [d_model, d_engram]");
   a.meta.d_model = t_val->shape[0];

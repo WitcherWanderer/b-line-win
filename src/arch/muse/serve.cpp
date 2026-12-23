@@ -77,6 +77,9 @@ void check(const serve::Options &o) {
       const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
       (void)engram_graft::load_layer1_plan(l1_json);
       (void)engram_graft::resolve_donor_tokenizer_dir(o.engram_tables);
+      if (ad.meta.insertion_layer != 1)
+        throw serve::OptionError("Muse --engram-graft requires insertion_layer == 1 (got " +
+                                 std::to_string(ad.meta.insertion_layer) + ")");
       if (ad.meta.d_model != 6656)
         throw serve::OptionError("Muse --engram-graft d_model mismatch (expected 6656, got " +
                                  std::to_string(ad.meta.d_model) + ")");

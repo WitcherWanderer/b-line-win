@@ -271,6 +271,45 @@ def main() -> int:
             check(cp_bpe_fail.returncode == 2 and "pip install tokenizers" in cp_bpe_fail.stderr,
                   "Refuses ByteLevel BPE tokenizer without 'tokenizers' installed (prevents silent hash mismatch)")
 
+        # 7. Inkling-2-Mini Coda L18 adapter (layer18.engram_graft.*, d_model=2304, insertion_layer=18)
+        ink_ad = root / "inkling2_coda18.safetensors"
+        tensors_l18 = [
+            ("layer18.engram_graft.w_val.weight", "BF16", [2304, 64], b"\x00\x3f" * (2304 * 64)),
+            ("layer18.engram_graft.w_key.weight", "BF16", [2304, 64], b"\x00\x3f" * (2304 * 64)),
+            ("layer18.engram_graft.norm_e.weight", "F32", [64], struct.pack("<f", 1.0) * 64),
+            ("layer18.engram_graft.norm_h.weight", "F32", [2304], struct.pack("<f", 1.0) * 2304),
+            ("layer18.engram_graft.norm_k.weight", "F32", [2304], struct.pack("<f", 1.0) * 2304),
+            ("layer18.engram_graft.gate_bias", "F32", [1], struct.pack("<f", -0.024)),
+            ("layer18.engram_graft.gamma", "F32", [1], struct.pack("<f", 0.388)),
+        ]
+        hdr_l18 = {
+            "__metadata__": {
+                "license": "apache-2.0",
+                "provenance": "clean-room",
+                "format": "bline-engram-graft-v1",
+                "donor": "DeepSeek-V4.1-Flash-1214-Layer1",
+                "recipient": "Inkling-2-Mini",
+                "insertion_layer": "18",
+                "calibrated_tau": "0.1",
+            }
+        }
+        off_l18 = 0
+        body_l18 = bytearray()
+        for nm, dt, sh, raw in tensors_l18:
+            hdr_l18[nm] = {"dtype": dt, "shape": sh, "data_offsets": [off_l18, off_l18 + len(raw)]}
+            body_l18.extend(raw)
+            off_l18 += len(raw)
+        hb_l18 = json.dumps(hdr_l18, separators=(",", ":")).encode("utf-8")
+        ink_ad.write_bytes(struct.pack("<Q", len(hb_l18)) + hb_l18 + bytes(body_l18))
+        cp_l18 = run_cli([
+            "--tables-dir", str(tdir),
+            "--from-engram-json", str(tdir / "engram-L1.json"),
+            "--adapter", str(ink_ad),
+            "--verify-only",
+        ])
+        check(cp_l18.returncode == 0 and "layer=18" in cp_l18.stdout and "--tp 1" in cp_l18.stdout and "XEN_MUSE_" not in cp_l18.stdout,
+              f"Coda L18 Inkling2 adapter validates cleanly in make-engram-json.py: rc={cp_l18.returncode} err={cp_l18.stderr}")
+
     print(f"test-make-engram-json: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

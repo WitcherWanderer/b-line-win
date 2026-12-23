@@ -158,12 +158,25 @@ void build_expert_bins(sycl::queue &q, const int32_t *topk_ids, int total_rk, in
         n_tasks[0] = nt;
       }
       sycl::group_barrier(it.get_group());
-      for (int i = tid; i < total_rk; i += 128) {
-        const int e = topk_ids[i];
-        if (e >= 0 && e < 128) {
-          const int pos = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                           sycl::access::address_space::local_space>(l_cur[e]).fetch_add(1);
-          bin_rk[pos] = i;
+      if (total_rk <= 256) {
+        // Deterministic order for verify/small-prefill so cnt==1 vs cnt>1 bin splits are 100% bit-exact across runs.
+        if (tid == 0) {
+          for (int i = 0; i < total_rk; ++i) {
+            const int e = topk_ids[i];
+            if (e >= 0 && e < 128) {
+              const int pos = l_cur[e]++;
+              bin_rk[pos] = i;
+            }
+          }
+        }
+      } else {
+        for (int i = tid; i < total_rk; i += 128) {
+          const int e = topk_ids[i];
+          if (e >= 0 && e < 128) {
+            const int pos = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space>(l_cur[e]).fetch_add(1);
+            bin_rk[pos] = i;
+          }
         }
       }
     });

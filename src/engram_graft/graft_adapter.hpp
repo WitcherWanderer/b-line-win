@@ -26,7 +26,7 @@ struct GraftAdapterMeta {
   std::string provenance;        // must be "clean-room"
   std::string donor;             // e.g. "DeepSeek-V4.1-Flash-1214-Layer1"
   std::string recipient;         // e.g. "Muse-Glimmer-1.5-30B" or "NemoChonk-Nano-95B-A7B"
-  int insertion_layer = 1;       // must be 1
+  int insertion_layer = 1;       // supported: 1 (Muse/NemoChonk) or 18 (Inkling2 Coda)
   int mhc_target_stream = -1;    // -1 for single-stream models (Muse); >= 0 for multi-stream (NemoChonk)
   int64_t d_engram = 0;          // 6144 (24 * 256)
   int64_t d_model = 0;           // e.g. 6656 (Muse) or 3072 (NemoChonk)

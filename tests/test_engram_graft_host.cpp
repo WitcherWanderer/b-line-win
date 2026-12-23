@@ -703,6 +703,129 @@ void test_slot_tracker_and_donor_resolver(const fs::path &tmp) {
   }
 }
 
+void test_inkling2_coda18_adapter_and_parity(const fs::path &tmp) {
+  const int64_t dm = 2304;
+  const int64_t de = 64;
+  const fs::path l18_sf = tmp / "inkling2_coda18_test.safetensors";
+  {
+    std::vector<float> wv(static_cast<size_t>(dm * de), 0.125f);
+    std::vector<float> wk(static_cast<size_t>(dm * de), 0.25f);
+    std::vector<float> ne(static_cast<size_t>(de), 1.0f);
+    std::vector<float> nh(static_cast<size_t>(dm), 1.0f);
+    std::vector<float> nk(static_cast<size_t>(dm), 1.0f);
+    std::vector<float> bg = {0.5f};
+    std::vector<float> gm = {0.4f};
+    std::vector<std::pair<std::string, std::pair<std::vector<int64_t>, std::vector<float>>>> ts = {
+        {"layer18.engram_graft.w_val.weight", {{dm, de}, wv}},
+        {"layer18.engram_graft.w_key.weight", {{dm, de}, wk}},
+        {"layer18.engram_graft.norm_e.weight", {{de}, ne}},
+        {"layer18.engram_graft.norm_h.weight", {{dm}, nh}},
+        {"layer18.engram_graft.norm_k.weight", {{dm}, nk}},
+        {"layer18.engram_graft.gate_bias", {{1}, bg}},
+        {"layer18.engram_graft.gamma", {{1}, gm}},
+    };
+    std::map<std::string, std::string> meta = {
+        {"license", "apache-2.0"},
+        {"provenance", "clean-room"},
+        {"format", "bline-engram-graft-v1"},
+        {"donor", "DeepSeek-V4.1-Flash-1214-Layer1"},
+        {"recipient", "Inkling-2-Mini"},
+        {"insertion_layer", "18"},
+        {"calibrated_tau", "0.1"},
+        {"eps", "1e-5"},
+    };
+    std::string hdr = "{\"__metadata__\":{";
+    bool first = true;
+    for (const auto &[k, v] : meta) {
+      if (!first) hdr += ",";
+      first = false;
+      hdr += "\"" + k + "\":\"" + v + "\"";
+    }
+    hdr += "}";
+    size_t off = 0;
+    std::vector<uint8_t> payload;
+    for (const auto &[name, sd] : ts) {
+      const size_t nbytes = sd.second.size() * sizeof(float);
+      hdr += ",\"" + name + "\":{\"dtype\":\"F32\",\"shape\":[";
+      for (size_t k = 0; k < sd.first.size(); ++k) {
+        if (k) hdr += ",";
+        hdr += std::to_string(sd.first[k]);
+      }
+      hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+      off += nbytes;
+      const auto *raw = reinterpret_cast<const uint8_t *>(sd.second.data());
+      payload.insert(payload.end(), raw, raw + nbytes);
+    }
+    hdr += "}";
+    const uint64_t hlen = static_cast<uint64_t>(hdr.size());
+    std::ofstream out(l18_sf, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&hlen), 8);
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    out.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+  }
+
+  const EG::GraftAdapter ad = EG::GraftAdapter::load(l18_sf.string());
+  check(ad.meta.insertion_layer == 18 && ad.meta.d_model == 2304 && ad.meta.d_engram == 64,
+        "Coda L18 synthetic adapter loads with insertion_layer=18, d_model=2304, d_engram=64");
+  check(std::fabs(ad.meta.tau - 0.1f) < 1e-6f && std::fabs(ad.meta.gamma_0 - 0.4f) < 1e-6f,
+        "Coda L18 synthetic adapter parses calibrated_tau=0.1 and gamma=0.4");
+
+  std::vector<float> h0(static_cast<size_t>(dm), 1.0f);
+  std::vector<uint8_t> fp8_w(static_cast<size_t>(de), 0x38u);
+  std::vector<uint8_t> fp8_s(static_cast<size_t>(de / 32), 127u);
+
+  std::vector<float> h_a0 = h0;
+  const float g0 = ad.apply_layer1_host(h_a0, 1, fp8_w, fp8_s, true, 0.0f);
+  check(g0 == 0.0f && std::memcmp(h_a0.data(), h0.data(), h0.size() * sizeof(float)) == 0,
+        "Coda L18 synthetic adapter Gate-1 alpha=0.0 bit-exact bypass");
+
+  std::vector<float> h_a1 = h0;
+  const float g1 = ad.apply_layer1_host(h_a1, 1, fp8_w, fp8_s, true, 1.0f);
+  check(std::fabs(g1 - 0.9f) < 1e-4f && std::fabs(h_a1[0] - 3.88f) < 2e-2f,
+        "Coda L18 synthetic adapter alpha=1.0 produces exact expected residual delta");
+
+  const fs::path bad_l7 = tmp / "bad_l7.safetensors";
+  {
+    std::ifstream in(l18_sf, std::ios::binary);
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t p = raw.find("\"insertion_layer\":\"18\"");
+    if (p != std::string::npos) {
+      raw.replace(p, 22, "\"insertion_layer\":\"07\"");
+      std::ofstream out(bad_l7, std::ios::binary);
+      out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+  }
+  bool threw_l7 = false;
+  try { (void)EG::GraftAdapter::load(bad_l7.string()); } catch (const std::exception &) { threw_l7 = true; }
+  check(threw_l7, "GraftAdapter rejects unsupported insertion_layer=7");
+
+  const fs::path ink_sf = "/mnt/nas/inkling2-mini/hf-stage-engram/inkling2_engram_l18_coda_v3.safetensors";
+  if (fs::exists(ink_sf)) {
+    const EG::GraftAdapter real_ad = EG::GraftAdapter::load(ink_sf.string());
+    check(real_ad.meta.insertion_layer == 18 && real_ad.meta.d_model == 2304 && real_ad.meta.d_engram == 6144,
+          "real Inkling2 Coda L18 adapter loads with layer=18, d_model=2304, d_engram=6144");
+    check(std::fabs(real_ad.meta.tau - 0.1f) < 1e-5f && real_ad.meta.gamma_0 > 0.0f &&
+              real_ad.meta.adapter_sha256.size() == 64,
+          "real Inkling2 Coda L18 adapter has valid tau=0.1, gamma>0, and 64-hex sha256");
+    std::vector<float> hr(2304, 0.5f);
+    std::vector<uint8_t> fw(6144, 0x38u);
+    std::vector<uint8_t> fs_v(6144 / 32, 127u);
+    std::vector<float> hr0 = hr;
+    const float rg0 = real_ad.apply_layer1_host(hr0, 1, fw, fs_v, true, 0.0f);
+    check(rg0 == 0.0f && std::memcmp(hr0.data(), hr.data(), hr.size() * sizeof(float)) == 0,
+          "real Inkling2 Coda L18 adapter alpha=0.0 bit-exact bypass");
+    std::vector<float> hr1 = hr;
+    const float rg1 = real_ad.apply_layer1_host(hr1, 1, fw, fs_v, true, 1.0f);
+    bool ok_fin = std::isfinite(rg1) && rg1 >= 0.0f;
+    for (float v : hr1) if (!std::isfinite(v)) { ok_fin = false; break; }
+    check(ok_fin, "real Inkling2 Coda L18 adapter alpha=1.0 produces finite residual");
+    std::printf("  [real-phase2-inkling2-l18] sha256=%.12s layer=%d gamma=%.4f tau=%.4f g_alpha1=%.5f\n",
+                real_ad.meta.adapter_sha256.c_str(), real_ad.meta.insertion_layer,
+                static_cast<double>(real_ad.meta.gamma_0), static_cast<double>(real_ad.meta.tau),
+                static_cast<double>(rg1));
+  }
+}
+
 void test_real_phase1_muse_adapter_and_donor_tok() {
   const fs::path muse_sf = "/mnt/nas/engram-graft-v15/phase1-muse/export/muse_engram_l1_graft.safetensors";
   if (fs::exists(muse_sf)) {
@@ -824,6 +947,7 @@ int main() {
     test_cli_options_and_engram_json_resolve(tmp);
     test_slot_tracker_and_donor_resolver(tmp);
     test_real_phase1_muse_adapter_and_donor_tok();
+    test_inkling2_coda18_adapter_and_parity(tmp);
     test_clean_room_ip_gate();
   } catch (const std::exception &e) {
     ++g_fail;

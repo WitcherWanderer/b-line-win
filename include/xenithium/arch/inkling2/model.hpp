@@ -10,6 +10,12 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/server/server.hpp"
 
+#include <sycl/sycl.hpp>
+
+namespace xenithium::engram_graft {
+class GraftLayer;
+}
+
 namespace xenithium::arch::inkling2 {
 
 struct ModelOptions {
@@ -40,6 +46,8 @@ class Model final : public core::StepModel {
   std::vector<server::Device> devices() const;
   std::string drafter_name() const;
   int64_t vocab() const override;
+  sycl::queue &queue();
+  void set_engram_graft(engram_graft::GraftLayer *graft);
 
   // StepModel overrides
   int slots() const override;

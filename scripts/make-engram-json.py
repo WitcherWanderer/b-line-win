@@ -63,13 +63,13 @@ ALLOWED_DOC_EXTS = {
 }
 
 ADAPTER_TENSOR_ALIASES: dict[str, tuple[str, ...]] = {
-    "w_val": ("layer1.engram_graft.w_val.weight", "W_val", "W_proj"),
-    "w_key": ("layer1.engram_graft.w_key.weight", "W_key", "W_k"),
-    "norm_e": ("layer1.engram_graft.norm_e.weight", "norm_e"),
-    "norm_h": ("layer1.engram_graft.norm_h.weight", "norm_h", "W_q"),
-    "norm_k": ("layer1.engram_graft.norm_k.weight", "norm_k"),
-    "gate_bias": ("layer1.engram_graft.gate_bias", "gate_bias", "b_g"),
-    "gamma": ("layer1.engram_graft.gamma", "gamma", "gamma_0"),
+    "w_val": ("layer1.engram_graft.w_val.weight", "layer18.engram_graft.w_val.weight", "W_val", "W_proj"),
+    "w_key": ("layer1.engram_graft.w_key.weight", "layer18.engram_graft.w_key.weight", "W_key", "W_k"),
+    "norm_e": ("layer1.engram_graft.norm_e.weight", "layer18.engram_graft.norm_e.weight", "norm_e"),
+    "norm_h": ("layer1.engram_graft.norm_h.weight", "layer18.engram_graft.norm_h.weight", "norm_h", "W_q"),
+    "norm_k": ("layer1.engram_graft.norm_k.weight", "layer18.engram_graft.norm_k.weight", "norm_k"),
+    "gate_bias": ("layer1.engram_graft.gate_bias", "layer18.engram_graft.gate_bias", "gate_bias", "b_g"),
+    "gamma": ("layer1.engram_graft.gamma", "layer18.engram_graft.gamma", "gamma", "gamma_0"),
 }
 
 TABLE_CANDIDATE_RELPATHS = (
@@ -536,8 +536,8 @@ def validate_adapter(adapter_path: Path, alpha_override: float | None = None) ->
             raise ValueError(f"Adapter __metadata__.{req_k} must be {req_v!r} (got {got!r})")
 
     ins_layer = int(meta.get("insertion_layer", "1"))
-    if ins_layer != 1:
-        raise ValueError(f"Adapter insertion_layer must be 1 (got {ins_layer})")
+    if ins_layer not in (1, 18):
+        raise ValueError(f"Adapter insertion_layer must be 1 or 18 (got {ins_layer})")
 
     mhc_stream = int(meta.get("mhc_target_stream", "-1"))
     if mhc_stream < -1 or mhc_stream > 16:
@@ -598,7 +598,7 @@ def validate_adapter(adapter_path: Path, alpha_override: float | None = None) ->
 
     digest, fbytes = sha256_file(adapter_path)
     recipient = meta.get("recipient", "")
-    arch_guess = "nemochonk" if (mhc_stream >= 0 or d_model == 3072 or "nemo" in recipient.lower()) else "muse"
+    arch_guess = "inkling2" if ("inkling" in recipient.lower() or d_model == 2304) else ("nemochonk" if (mhc_stream >= 0 or d_model == 3072 or "nemo" in recipient.lower()) else "muse")
     return {
         "path": str(adapter_path.resolve()),
         "sha256": digest,
@@ -700,6 +700,8 @@ def format_launch_commands(
     arch = adapter_info["arch_guess"] if adapter_info else "muse"
     if model_path:
         mdl_q = shlex.quote(model_path)
+    elif arch == "inkling2":
+        mdl_q = "/path/to/Inkling-2-Mini"
     elif arch == "nemochonk":
         mdl_q = "/path/to/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8"
     else:
@@ -710,6 +712,16 @@ def format_launch_commands(
             f"./build/bline-server \\\n"
             f"  --model {mdl_q} \\\n"
             f"  --tp 2 --kv int4 --context 262144 --slots 1 --graphs 1 \\\n"
+            f"  --engram-graft {adapter_q} \\\n"
+            f"  --engram-tables {tdir_q} \\\n"
+            f"  --engram-graft-alpha {alpha:.4g}"
+        )
+    elif arch == "inkling2":
+        bline_cmd = (
+            f"XEN_DS41_ENGRAM_CACHE_PREFAULT=1 \\\n"
+            f"./build/bline-server \\\n"
+            f"  --model {mdl_q} \\\n"
+            f"  --tp 1 --kv int8 --context 32768 --slots 1 --drafter 1 \\\n"
             f"  --engram-graft {adapter_q} \\\n"
             f"  --engram-tables {tdir_q} \\\n"
             f"  --engram-graft-alpha {alpha:.4g}"

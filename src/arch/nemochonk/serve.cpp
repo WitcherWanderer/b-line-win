@@ -61,6 +61,9 @@ void check(const serve::Options &o) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
       const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
       (void)engram_graft::load_layer1_plan(l1_json);
+      if (ad.meta.insertion_layer != 1)
+        throw serve::OptionError("NemoChonk --engram-graft requires insertion_layer == 1 (got " +
+                                 std::to_string(ad.meta.insertion_layer) + ")");
       if (ad.meta.d_model != 3072)
         throw serve::OptionError("NemoChonk --engram-graft d_model mismatch (expected 3072, got " +
                                  std::to_string(ad.meta.d_model) + ")");

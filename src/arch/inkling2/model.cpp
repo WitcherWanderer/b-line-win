@@ -1,4 +1,5 @@
 #include "xenithium/arch/inkling2/model.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
 
 #include "attn_kernels.hpp"
 #include "dflare.hpp"
@@ -368,8 +369,17 @@ struct Model::Impl {
   int prof_printed_pf = 0;
   bool graphs_on = true;
   using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+  struct GraftPair {
+    ExecGraph pre_l18;
+    ExecGraph post_l18;
+  };
   using GKey = std::tuple<int, int, int, int, int, int, int, int>;
   std::map<GKey, ExecGraph> graphs;
+  std::map<GKey, GraftPair> graft_graphs;
+  std::map<uint64_t, GraftPair> ms_graft_graphs;
+  engram_graft::GraftLayer *graft = nullptr;
+  int coda_visit_idx = 42;
+  int coda_num_blocks = 3;
   std::unique_ptr<DFlare> dflare;
   int last_rows = 0;
   std::vector<int> last_slots;
@@ -745,7 +755,9 @@ struct Model::Impl {
     for (int i = 0; i < cfg.core_start; ++i) visits.push_back({i, 0, cfg.is_local(i)});
     for (int p = 0; p < cfg.num_passes; ++p)
       for (int i = cfg.core_start; i < cfg.core_end; ++i) visits.push_back({i, p, cfg.is_local(i)});
+    coda_visit_idx = static_cast<int>(visits.size());
     for (int i = cfg.core_end; i < cfg.layers; ++i) visits.push_back({i, 0, cfg.is_local(i)});
+    coda_num_blocks = (cfg.core_end + cfg.attn_res_block - 1) / cfg.attn_res_block;
 
     // 5. Optional native DFlare drafter (loaded BEFORE KV fit so PR #90 accounts for its VRAM!)
     std::string df_path = opt.drafter_file;
@@ -875,6 +887,8 @@ struct Model::Impl {
     q.wait();
     graphs.clear();
     ms_graphs.clear();
+    graft_graphs.clear();
+    ms_graft_graphs.clear();
     dflare.reset();
     moe_sc.destroy(q);
     sampler.destroy(q);
@@ -914,15 +928,18 @@ struct Model::Impl {
     return std::max(1, sp);
   }
 
+  // phase: 0 = full eager/ungrafted pass; 1 = graph pre-L18 (v=0..41 up to k_sconv_static);
+  //        2 = graph post-L18 (L18 graft + L18 AttnRes + v=42..47 + lm_head).
   void forward_slot_body(int slot, int rows, int pos0, const int32_t *pos0_dev,
                          const int32_t *parent_dev, bool save_ver_sconv, bool capture_taps,
-                         float *logits_dst, int compute_logits_rows, int loc_sp, int glob_sp) {
+                         float *logits_dst, int compute_logits_rows, int loc_sp, int glob_sp,
+                         int phase = 0, bool graft_on = false) {
     const int H = cfg.hidden;
     const int QD = cfg.heads * cfg.head_dim;
     const int KVD = cfg.kv_heads * cfg.head_dim;
     const int stack_stride = rows * H;
     auto &ss = slot_st[slot];
-    const bool do_prof = !pos0_dev && prof_on &&
+    const bool do_prof = (phase == 0) && !pos0_dev && prof_on &&
                          ((rows == 1 && prof_printed_dec < 2) || (rows == 8 && prof_printed_dec < 4) ||
                           (rows >= 128 && prof_printed_pf < 2));
     double t_embed = 0, t_attn_res = 0, t_blend = 0, t_attn_proj = 0, t_kv_sconv = 0, t_qr = 0, t_attn = 0, t_wo_sconv = 0, t_router = 0, t_moe4 = 0, t_moe8 = 0, t_lm = 0;
@@ -935,14 +952,29 @@ struct Model::Impl {
       acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     };
 
-    mark(t_embed, [&] { k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, rows, H, cfg.rms_eps); });
-
     int num_blocks = 0;
     int prelude_blocks = 0;
     bool have_prelude_dests = false;
     int cur_in_streams = 1;
+    int v_begin = 0;
+    const int v_end = (phase == 1) ? coda_visit_idx : static_cast<int>(visits.size());
 
-    for (int v = 0; v < static_cast<int>(visits.size()); ++v) {
+    if (phase != 2) {
+      mark(t_embed, [&] { k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, rows, H, cfg.rms_eps); });
+    } else {
+      v_begin = coda_visit_idx;
+      num_blocks = coda_num_blocks;
+      bf16 *h18 = d_stack + static_cast<size_t>(num_blocks) * stack_stride;
+      if (graft_on && graft) graft->apply_layer1_device(0, q, h18, rows);
+      const int next_i = visits[coda_visit_idx].layer;
+      const int nq = layers[next_i].is_local ? 1 : 3;
+      cur_in_streams = nq;
+      k_attn_res(q, d_stack, num_blocks, stack_stride, h18, nullptr,
+                 attn_res_attn_q[next_i - 1], nq, layers[next_i].attn_norm, d_in_bf16, nullptr,
+                 rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+    }
+
+    for (int v = v_begin; v < v_end; ++v) {
       const int i = visits[v].layer;
       const int pass_idx = visits[v].pass;
       const bool looped = (pass_idx > 0);
@@ -1124,6 +1156,16 @@ struct Model::Impl {
           });
         }
       } else {
+        if (phase == 1 && v + 1 == coda_visit_idx) break;
+        if (phase == 0 && graft_on && graft && v + 1 == coda_visit_idx) {
+          if (rows <= graft->max_rows()) {
+            graft->upload_staged(0, q, rows);
+            graft->apply_layer1_device(0, q, dst_blk, rows);
+          } else {
+            bf16 *h_dev = dst_blk;
+            graft->apply_prefill_tiled(std::span<bf16 *const>(&h_dev, 1), rows);
+          }
+        }
         const int next_i = visits[v + 1].layer;
         const int next_pass = visits[v + 1].pass;
         if (next_i == cfg.core_start && next_pass > 0) continue;
@@ -1140,6 +1182,8 @@ struct Model::Impl {
         }
       }
     }
+
+    if (phase == 1) return;
 
     if (capture_taps) {
       q.memcpy(d_last_taps + static_cast<size_t>(slot) * 4 * H, d_taps + static_cast<size_t>(rows - 1) * 4 * H,
@@ -1170,51 +1214,100 @@ struct Model::Impl {
 
     const int loc_sp = bucket_splits(std::min(pos0 + rows, cfg.sliding_window), true, max_splits, rows, cfg.heads);
     const int glob_sp = bucket_splits(pos0 + rows, false, max_splits, rows, cfg.heads);
+    const bool graft_on = (graft != nullptr && graft->alpha() != 0.0f);
 
     if (graphs_on && rows <= max_rows_cap && (logits_dst == nullptr || logits_dst == d_logits)) {
       q.fill<int32_t>(d_pos0, pos0, 1);
       const GKey key{slot, rows, save_ver_sconv ? 1 : 0, capture_taps ? 1 : 0,
                      compute_logits_rows, parent_dev ? 1 : 0, loc_sp, glob_sp};
-      auto it = graphs.find(key);
-      if (it == graphs.end()) {
-        namespace sx = sycl::ext::oneapi::experimental;
-        try {
-          if (graphs.size() >= 64) { q.wait(); graphs.clear(); }
-          sx::command_graph<sx::graph_state::modifiable> g(ctx, dev);
-          g.begin_recording(q);
-          forward_slot_body(slot, rows, pos0, d_pos0, parent_dev, save_ver_sconv, capture_taps,
-                            logits_dst, compute_logits_rows, loc_sp, glob_sp);
-          g.end_recording(q);
-          auto [ins, _] = graphs.emplace(key, g.finalize());
-          it = ins;
-        } catch (...) {
-          graphs_on = false;
+      if (!graft_on) {
+        auto it = graphs.find(key);
+        if (it == graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          try {
+            if (graphs.size() >= 64) { q.wait(); graphs.clear(); }
+            sx::command_graph<sx::graph_state::modifiable> g(ctx, dev);
+            g.begin_recording(q);
+            forward_slot_body(slot, rows, pos0, d_pos0, parent_dev, save_ver_sconv, capture_taps,
+                              logits_dst, compute_logits_rows, loc_sp, glob_sp, 0, false);
+            g.end_recording(q);
+            auto [ins, _] = graphs.emplace(key, g.finalize());
+            it = ins;
+          } catch (...) {
+            graphs_on = false;
+          }
         }
-      }
-      if (graphs_on && it != graphs.end()) {
-        q.ext_oneapi_graph(it->second);
-        return;
+        if (graphs_on && it != graphs.end()) {
+          q.ext_oneapi_graph(it->second);
+          return;
+        }
+      } else if (rows <= graft->max_rows()) {
+        auto it = graft_graphs.find(key);
+        if (it == graft_graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          try {
+            if (graft_graphs.size() >= 64) { q.wait(); graft_graphs.clear(); }
+            q.wait();
+            sx::command_graph<sx::graph_state::modifiable> g1(ctx, dev);
+            g1.begin_recording(q);
+            forward_slot_body(slot, rows, pos0, d_pos0, parent_dev, save_ver_sconv, capture_taps,
+                              logits_dst, compute_logits_rows, loc_sp, glob_sp, 1, true);
+            g1.end_recording(q);
+            auto e1 = g1.finalize();
+            sx::command_graph<sx::graph_state::modifiable> g2(ctx, dev);
+            g2.begin_recording(q);
+            forward_slot_body(slot, rows, pos0, d_pos0, parent_dev, save_ver_sconv, capture_taps,
+                              logits_dst, compute_logits_rows, loc_sp, glob_sp, 2, true);
+            g2.end_recording(q);
+            auto e2 = g2.finalize();
+            it = graft_graphs.emplace(key, GraftPair{std::move(e1), std::move(e2)}).first;
+          } catch (...) {
+            graphs_on = false;
+          }
+        }
+        if (graphs_on && it != graft_graphs.end()) {
+          q.ext_oneapi_graph(it->second.pre_l18);
+          graft->upload_staged(0, q, rows);
+          q.ext_oneapi_graph(it->second.post_l18);
+          return;
+        }
       }
     }
     forward_slot_body(slot, rows, pos0, nullptr, parent_dev, save_ver_sconv, capture_taps,
-                      logits_dst, compute_logits_rows, loc_sp, glob_sp);
+                      logits_dst, compute_logits_rows, loc_sp, glob_sp, 0, graft_on);
   }
 
-  void forward_multi_slot_body(const std::vector<int> &slots_v, bool capture_taps, int loc_sp, int glob_sp) {
+  void forward_multi_slot_body(const std::vector<int> &slots_v, bool capture_taps, int loc_sp, int glob_sp,
+                               int phase = 0, bool graft_on = false) {
     const int N = static_cast<int>(slots_v.size());
     const int H = cfg.hidden;
     const int QD = cfg.heads * cfg.head_dim;
     const int KVD = cfg.kv_heads * cfg.head_dim;
     const int stack_stride = N * H;
 
-    k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, N, H, cfg.rms_eps);
-
     int num_blocks = 0;
     int prelude_blocks = 0;
     bool have_prelude_dests = false;
     int cur_in_streams = 1;
+    int v_begin = 0;
+    const int v_end = (phase == 1) ? coda_visit_idx : static_cast<int>(visits.size());
 
-    for (int v = 0; v < static_cast<int>(visits.size()); ++v) {
+    if (phase != 2) {
+      k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, N, H, cfg.rms_eps);
+    } else {
+      v_begin = coda_visit_idx;
+      num_blocks = coda_num_blocks;
+      bf16 *h18 = d_stack + static_cast<size_t>(num_blocks) * stack_stride;
+      if (graft_on && graft) graft->apply_layer1_device(0, q, h18, N);
+      const int next_i = visits[coda_visit_idx].layer;
+      const int nq = layers[next_i].is_local ? 1 : 3;
+      cur_in_streams = nq;
+      k_attn_res(q, d_stack, num_blocks, stack_stride, h18, nullptr,
+                 attn_res_attn_q[next_i - 1], nq, layers[next_i].attn_norm, d_in_bf16, nullptr,
+                 N, H, cfg.rms_eps, cfg.attn_res_norm_values);
+    }
+
+    for (int v = v_begin; v < v_end; ++v) {
       const int i = visits[v].layer;
       const int pass_idx = visits[v].pass;
       const bool looped = (pass_idx > 0);
@@ -1371,6 +1464,16 @@ struct Model::Impl {
           }
         }
       } else {
+        if (phase == 1 && v + 1 == coda_visit_idx) break;
+        if (phase == 0 && graft_on && graft && v + 1 == coda_visit_idx) {
+          if (N <= graft->max_rows()) {
+            graft->upload_staged(0, q, N);
+            graft->apply_layer1_device(0, q, dst_blk, N);
+          } else {
+            bf16 *h_dev = dst_blk;
+            graft->apply_prefill_tiled(std::span<bf16 *const>(&h_dev, 1), N);
+          }
+        }
         const int next_i = visits[v + 1].layer;
         const int next_pass = visits[v + 1].pass;
         if (next_i == cfg.core_start && next_pass > 0) continue;
@@ -1387,6 +1490,8 @@ struct Model::Impl {
         }
       }
     }
+
+    if (phase == 1) return;
 
     run_dense(d_final_h, lm_head, d_logits, N);
     k_softcap_logits(q, d_logits, N, cfg.vocab, cfg.unpadded_vocab, cfg.final_logit_softcap);
@@ -1406,6 +1511,7 @@ struct Model::Impl {
 
     const int loc_sp = bucket_splits(std::min(max_pos + 1, cfg.sliding_window), true, max_splits, 1, cfg.heads);
     const int glob_sp = bucket_splits(max_pos + 1, false, max_splits, 1, cfg.heads);
+    const bool graft_on = (graft != nullptr && graft->alpha() != 0.0f);
     if (graphs_on) {
       uint64_t key = 14695981039346656037ull;
       auto mix = [&](uint64_t x) { key ^= x; key *= 1099511628211ull; };
@@ -1414,29 +1520,60 @@ struct Model::Impl {
       mix(static_cast<uint64_t>(glob_sp));
       mix(static_cast<uint64_t>(capture_taps ? 1 : 0));
       for (int s : slots_v) mix(static_cast<uint64_t>(s + 1));
-      auto it = ms_graphs.find(key);
-      if (it == ms_graphs.end()) {
-        if (ms_graphs.size() >= 64) { q.wait(); ms_graphs.clear(); }
-        try {
-          namespace sycl_exp = sycl::ext::oneapi::experimental;
-          sycl_exp::command_graph<sycl_exp::graph_state::modifiable> g(ctx, dev);
-          q.wait();
-          g.begin_recording(q);
-          forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp);
-          g.end_recording(q);
-          auto exec = g.finalize();
-          it = ms_graphs.emplace(key, std::move(exec)).first;
-        } catch (const std::exception &e) {
-          std::fprintf(stderr, "inkling2: multi-slot SYCL graph capture failed (%s), falling back\n", e.what());
-          graphs_on = false;
+      if (!graft_on) {
+        auto it = ms_graphs.find(key);
+        if (it == ms_graphs.end()) {
+          if (ms_graphs.size() >= 64) { q.wait(); ms_graphs.clear(); }
+          try {
+            namespace sycl_exp = sycl::ext::oneapi::experimental;
+            sycl_exp::command_graph<sycl_exp::graph_state::modifiable> g(ctx, dev);
+            q.wait();
+            g.begin_recording(q);
+            forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp, 0, false);
+            g.end_recording(q);
+            auto exec = g.finalize();
+            it = ms_graphs.emplace(key, std::move(exec)).first;
+          } catch (const std::exception &e) {
+            std::fprintf(stderr, "inkling2: multi-slot SYCL graph capture failed (%s), falling back\n", e.what());
+            graphs_on = false;
+          }
+        }
+        if (graphs_on && it != ms_graphs.end()) {
+          q.ext_oneapi_graph(it->second);
+          return;
+        }
+      } else if (N <= graft->max_rows()) {
+        auto it = ms_graft_graphs.find(key);
+        if (it == ms_graft_graphs.end()) {
+          if (ms_graft_graphs.size() >= 64) { q.wait(); ms_graft_graphs.clear(); }
+          try {
+            namespace sycl_exp = sycl::ext::oneapi::experimental;
+            q.wait();
+            sycl_exp::command_graph<sycl_exp::graph_state::modifiable> g1(ctx, dev);
+            g1.begin_recording(q);
+            forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp, 1, true);
+            g1.end_recording(q);
+            auto e1 = g1.finalize();
+            sycl_exp::command_graph<sycl_exp::graph_state::modifiable> g2(ctx, dev);
+            g2.begin_recording(q);
+            forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp, 2, true);
+            g2.end_recording(q);
+            auto e2 = g2.finalize();
+            it = ms_graft_graphs.emplace(key, GraftPair{std::move(e1), std::move(e2)}).first;
+          } catch (const std::exception &e) {
+            std::fprintf(stderr, "inkling2: multi-slot grafted SYCL graph capture failed (%s), falling back\n", e.what());
+            graphs_on = false;
+          }
+        }
+        if (graphs_on && it != ms_graft_graphs.end()) {
+          q.ext_oneapi_graph(it->second.pre_l18);
+          graft->upload_staged(0, q, N);
+          q.ext_oneapi_graph(it->second.post_l18);
+          return;
         }
       }
-      if (graphs_on && it != ms_graphs.end()) {
-        q.ext_oneapi_graph(it->second);
-        return;
-      }
     }
-    forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp);
+    forward_multi_slot_body(slots_v, capture_taps, loc_sp, glob_sp, 0, graft_on);
   }
 
   void snapshot_sconv(int slot) {
@@ -1514,6 +1651,18 @@ const Config &Model::config() const { return m_->cfg; }
 std::vector<server::Device> Model::devices() const { return {m_->dev_info}; }
 std::string Model::drafter_name() const { return (m_->dflare && m_->dflare->ready()) ? "dflare" : "none"; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
+sycl::queue &Model::queue() { return m_->q; }
+void Model::set_engram_graft(engram_graft::GraftLayer *graft) {
+  if (m_->graft != graft) {
+    m_->q.wait();
+    m_->graphs.clear();
+    m_->ms_graphs.clear();
+    m_->graft_graphs.clear();
+    m_->ms_graft_graphs.clear();
+  }
+  m_->graft = graft;
+  if (graft) graft->init_slots(m_->opt.slots, 0);
+}
 
 int Model::slots() const { return m_->opt.slots; }
 int64_t Model::capacity() const { return m_->opt.context; }
@@ -1542,6 +1691,7 @@ void Model::begin(int slot) {
   (void)KVD;
   m_->q.memset(ss.sconv_hist_slab, 0, ss.sconv_hist_elems * sizeof(bf16));
   if (m_->dflare) m_->dflare->reset_slot(slot);
+  if (m_->graft) m_->graft->reset_slot(slot);
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
@@ -1553,6 +1703,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   while (off < n) {
     const int chunk = std::min(m_->max_b, n - off);
     const bool is_last = (off + chunk == n);
+    if (m_->graft) m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
     m_->forward_slot(slot, tokens + off, chunk, ss.pos, nullptr, false, want_taps,
                      is_last ? m_->d_logits : nullptr, is_last ? 1 : 0);
     if (want_taps) m_->dflare->ingest_context(slot, m_->d_taps, ss.pos, chunk);
@@ -1576,6 +1727,7 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
   int off = 0;
   while (off < n) {
     const int chunk = std::min(m_->max_b, n - off);
+    if (m_->graft) m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
     m_->forward_slot(slot, tokens + off, chunk, ss.pos, nullptr, false, want_taps, nullptr, 0);
     if (want_taps) m_->dflare->ingest_context(slot, m_->d_taps, ss.pos, chunk);
     // Project d_final_h[0..chunk-1] in tiles of max_rows_cap into d_logits and emit via on_rows
@@ -1620,10 +1772,12 @@ void Model::step(const std::vector<int> &slots_v, const int32_t *tokens) {
   if (n == 1) {
     const int s = slots_v[0];
     auto &ss = m_->slot_st[s];
+    if (m_->graft) m_->graft->begin_step_batch(slots_v, tokens);
     m_->forward_slot(s, tokens, 1, ss.pos, nullptr, false, want_taps, m_->d_logits, 1);
     if (want_taps) m_->dflare->ingest_context(s, m_->d_taps, ss.pos, 1);
     ss.pos += 1;
   } else if (n > 1 && n <= m_->max_rows_cap) {
+    if (m_->graft) m_->graft->begin_step_batch(slots_v, tokens);
     m_->forward_multi_slot(slots_v, tokens, want_taps);
     for (int i = 0; i < n; ++i) {
       const int s = slots_v[i];
@@ -1634,6 +1788,10 @@ void Model::step(const std::vector<int> &slots_v, const int32_t *tokens) {
     for (int i = 0; i < n; ++i) {
       const int s = slots_v[i];
       auto &ss = m_->slot_st[s];
+      if (m_->graft) {
+        const int s_one[1] = {s};
+        m_->graft->begin_step_batch(s_one, tokens + i);
+      }
       m_->forward_slot(s, tokens + i, 1, ss.pos, nullptr, false, want_taps,
                        m_->d_logits + static_cast<size_t>(i) * m_->cfg.vocab, 1);
       if (want_taps) m_->dflare->ingest_context(s, m_->d_taps, ss.pos, 1);
@@ -1668,6 +1826,12 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
       m_->q.memcpy(m_->d_parent, seg.parent, static_cast<size_t>(seg.rows) * sizeof(int32_t));
       pdev = m_->d_parent;
     }
+    if (m_->graft) {
+      const int sl[1] = {seg.slot};
+      const int ln[1] = {seg.rows};
+      const int *pr[1] = {seg.parent};
+      m_->graft->begin_verify_segments(sl, ln, seg.tokens, pr);
+    }
     m_->forward_slot(seg.slot, seg.tokens, seg.rows, ss.pos, pdev, true, want_taps,
                      m_->d_logits + static_cast<size_t>(out_row) * m_->cfg.vocab, seg.rows);
     out_row += seg.rows;
@@ -1687,6 +1851,10 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
     const int keep = std::clamp(accepted[i].n, 0, ss.verify_rows);
     if (keep <= 0) continue;
     m_->commit_sconv_prefix(slot, keep, ss.verify_pos0);
+    if (m_->graft) {
+      const int accepted_node = accepted[i].path ? accepted[i].path[keep - 1] : (keep - 1);
+      m_->graft->commit_verify(slot, accepted_node);
+    }
     if (m_->dflare && m_->dflare->ready()) {
       m_->dflare->ingest_context(slot, m_->d_taps, ss.verify_pos0, keep);
       m_->q.memcpy(m_->d_last_taps + static_cast<size_t>(slot) * 4 * H,
