@@ -38,10 +38,26 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
+<summary><b>B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B)</b> · NVIDIA — <code>157.0 tok/s</code> (<code>T=1.0</code>) / <code>160.1 tok/s</code> (Greedy, <code>195.2</code> p90) w/ <code>DBlaze-V2</code> on 1× B70, <code>704 tok/s</code> 2× B70 <code>C=16</code>, <code>+12.5 pp</code> DeepSeek Engram (<code>v1.5.2</code>)</summary>
+<br>
+
+New native C++20/SYCL/ESIMD 52-layer hybrid **Mamba-2 + Pure-NoPE GQA (`32Q/2KV`) + ReLU² MoE (`128E top-6`)** engine (`src/arch/nemotron_h/`) with `dt_min=0.0` `>16K` Mamba-2 stability fix, ESIMD XMX `dpas<8,8>` NoPE FlashAttention (`4.63×` @ 128K), ESIMD router + slim 128-GRF NVFP4 MoE (`97.7%` of B70 read floor), shared `TpGpuSampler`, `TP2 + EP2` (`WIRE_I8=1`), `DBlaze-V2` drafter (`+0.24 GiB` INT4), and clean-room Layer-1 DeepSeek Engram grafting (`63.04 MiB`, `tau = 0.70`, `0.000%` shuffled fires):
+
+| Pack / Hardware | Quant & Context | Decode (`T=1.0` / Greedy) | Prefill (`4K / 32K / 128K`) | Unified HF Hub |
+|---|---|---|---|---|
+| **1× Arc Pro B70 / B60** (`17.58 GiB`, `KL 0.0321`) | `NVFP4-Q8` + `DBlaze-V2` (`--drafter-int4 1`) | **`157.0` / `160.1 tok/s`** (`130.3` / `131.5` plain; `195.2` p90) | **`3,037 / 2,697 / 1,875 tok/s`** | [`B70-B60-NVFP4-Q8`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B70-B60-NVFP4-Q8) |
+| **2× Arc Pro B70 (`TP2+EP2`)** | `NVFP4-Q8` + `DBlaze-V2` (`1M` `int8` KV in `10.74 GiB/card`) | **`148.0+` / `155.5+ tok/s`** (`C=16`: **`704.3 tok/s`**) | **`4,677 / 4,215 / 3,068 tok/s`** | [`B70-B60-NVFP4-Q8`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B70-B60-NVFP4-Q8) |
+| **1× Arc Pro B50 (16 GB)** | `IQ3_S` (`14.83 GiB`, `KL 0.0625`) or `1M-Mix` (`13.29 GiB`, `KL 0.0879`) | `100+ tok/s` (`XEN_CASCADE3_CPU_EMBED=1`) | `256K–1M` `int4` KV | [`B50-16GB-IQ3_S`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B50-16GB-IQ3_S) · [`B50-16GB-1M-Mix`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B50-16GB-1M-Mix) |
+| **1× Arc B580 (12 GB)** | `IQ2_S` (`11.61 GiB`) or `IQ2_XS` (`10.69 GiB`) + `DBlaze-V2` | **`97.1 tok/s`** in `11.02 GiB` (`XEN_CASCADE3_CPU_EMBED=1`) | `64K–128K` `int4` KV | [`B580-12GB-IQ2_S`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B580-12GB-IQ2_S) · [`B580-12GB-IQ2_XS`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line/tree/main/B580-12GB-IQ2_XS) |
+| **Add-Ons (`DBlaze-V2` · `Engram-L1-V3` · `Vision-Graft`)** | `+0.24 GiB` drafter · `+79 MiB` Engram (`+12.5 pp` strict / `+5.0 pp` entity / `+8.3 pp` CAD) · `39.5 MB` Vision preview (`43.7%` tech OCR) | `0.000%` shuffled fires (`420` items) | — | [`Nemotron-Labs-Cascade-3-30B-A3B-B-Line`](https://huggingface.co/nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line) |
+
+</details>
+
+<details open>
 <summary><b>B-Line Mini (Inkling-2-Mini 26B-A3B)</b> · Thinking Machines — <code>77.5–81.0 tok/s</code> (<code>T=1.0</code>) / <code>89.4–89.6 tok/s</code> (Greedy) on 1× B70, <code>63.85 tok/s</code> in <code>11.18 GiB</code> for 12 GB B580, <code>2.68×</code> 128K <code>KVQSA</code> (<code>v1.5.1</code>)</summary>
 <br>
 
-New native C++20/SYCL/ESIMD looped-transformer architecture (`src/arch/inkling2/`, 6 Prelude + 12×3 Loop + 6 Coda = 48 visits) with cooperative-SLM prefill (`1.80×`), GPU-resident `DFlare` sharing `lm_head` (`-463 MiB`), `--drafter-int4 1`, native SOA-16 BF16-XOR `IQ3_S`/`IQ2_S` ESIMD MoE kernels, Post-Loop Coda Layer-18 DeepSeek Engram grafting (`+56.3 MiB`, `+0.13 ms/step`, `25/25` bit-exact `alpha=0`), plus **`v1.5.1` native `45 MB` Global `KVQSA`** (`--qsa-model`) and **`31 MB` Q8 1-Loop `SelfSpecLoRA`** (`--selfspec-lora`):
+New native C++20/SYCL/ESIMD looped-transformer architecture (`src/arch/inkling2/`, 6 Prelude + 12×3 Loop + 6 Coda = 48 visits) with cooperative-SLM prefill (`1.80×`), GPU-resident `DFlare` sharing `lm_head` (`-463 MiB`), `--drafter-int4 1`, native SOA-16 BF16-XOR `IQ3_S`/`IQ2_S` ESIMD MoE kernels, Post-Loop Coda Layer-18 DeepSeek Engram grafting (`+56.3 MiB`, `+0.13 ms/step`, `25/25` bit-exact `alpha=0`), plus **`v1.5.1` native `45 MB` Global `KVQSA`** (`--qsa-model`) and **`31 MB` Q8 1-Loop `SelfSpecLoRA`** (`--selfspec-lora`), plus **`v1.5.2` native `316 MiB` `Vision-Q8`** (`10.8 ms` GPU / `+0.000 GiB` `--vision-cpu 1`):
 
 | Tier &amp; Target GPU (Resident VRAM Verified on `1× B70`*) | Quant Mix (`Q8_0` Trunk) | Disk Size | Top-5 KL (`int8`) | Resident VRAM (w/ `DFlare` + Ctx) | `T=1.0` `DFlare` (`Plain`) | *Greedy `T=0.0` (Separate)* |
 |---|---|---:|---:|---:|---:|---:|
