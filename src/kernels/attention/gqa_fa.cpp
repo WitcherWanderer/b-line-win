@@ -117,7 +117,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
                     bf16 *attn, const bf16 *sinks = nullptr, FaTail tp = {}, const GqaPageSets *sets = nullptr,
                     GqaTrainedPrefill trained = {}) {
   static_assert(!SKIP || (TRAINED && QK==1 && QB==40));
-  static_assert(!TRAINED || (KV == QsaKv::i8v4 && !FL && !SEL && D == 256 && G == 6));
+  static_assert(!TRAINED || (!FL && !SEL && ((KV == QsaKv::i8v4 && D == 256 && G == 6) || (!SKIP && D == 128 && (G == 8 || G == 16)))));
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
   static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
   constexpr int kD = D;
@@ -130,7 +130,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   constexpr bool I4 = KV == QsaKv::i4;    // K & V int4 packed (64 B/row) + 2 x (bf16 scale, bf16 min) per 128-dim head
   constexpr bool V4 = KV == QsaKv::i8v4;  // K int8, V int4 codes + a bf16 scale per 32 dims (head_dim 256)
   constexpr bool I8 = KV != QsaKv::bf16 && !I4;  // K int8 (V int8 unless V4)
-  static_assert(!I4 || (D == 128 && QK == 0 && !SEL && !TRAINED), "int4 KV: head_dim 128, bf16 DPAS");
+  static_assert(!I4 || (D == 128 && QK == 0 && !SEL && !SKIP), "int4 KV: head_dim 128, bf16 DPAS");
   static_assert(!V4 || (D == 256 && !FL), "int8-v4 KV: head_dim 256, no window");
   static_assert(QK == 0 || I8, "int8 q.k reads the int8 KV codes");
   static_assert(QK >= 0 && QK <= 2, "QK 0 / 1 / 2");
@@ -1292,17 +1292,18 @@ int gqa_attn_fa_tail() { return g_tail_on; }
 namespace {
 template <QsaKv KV, int G>
 sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
-                    bool windowed) {
+                    bool windowed, const GqaTrainedPrefill *trained = nullptr) {
   // Split-K tail plan across all 32 Xe cores for both full and windowed ring layers (XEN_MUSE_LOC_SPLIT=0 disables windowed split).
   static const bool loc_split = [] { const char *e = std::getenv("XEN_MUSE_LOC_SPLIT"); return !e || std::string(e) != "0"; }();
   // A full layer walks the whole context, so a short call takes every work-group slot of the card (one 16-row block: 40 units on 20 Xe
   // cores, 64 on 32) instead of kFaSplitMax. A windowed layer has at most 34 tiles and gains nothing from more.
   // XEN_MUSE_ATTN_SPLIT caps it (16: as before).
   static const int full_split = [] { const char *e = std::getenv("XEN_MUSE_ATTN_SPLIT"); return e ? std::clamp(std::atoi(e), 2, kFaSplitHi) : kFaSplitHi; }();
+  const bool use_trained = !windowed && trained && trained->pages && trained->counts && trained->masks;
   if constexpr (KV == QsaKv::i4 && G == 8) {
     // XEN_MUSE_I4_ATTN=1: the int4 codes stay integers (attn_i4); 32-row blocks for prompt calls, 16 for decode steps and segments.
     static const bool i4_on = [] { const char *e = std::getenv("XEN_MUSE_I4_ATTN"); return e && std::string(e) == "1"; }();
-    if (i4_on) {
+    if (i4_on && !use_trained) {
       const int seg = g_fa_dec.seg_m;
       auto run = [&]<int QB2>() {
         const FaTail t = windowed && !loc_split ? FaTail{}
@@ -1319,8 +1320,14 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   const int seg_m = g_fa_dec.seg_m;
   const int blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
   const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, blocks * s.hkv(), windowed ? kFaSplitMax : full_split);
-  sycl::event e = windowed ? attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp)
-                           : attn_fa<KV, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  sycl::event e;
+  if (windowed) {
+    e = attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  } else if (trained && trained->pages && trained->counts && trained->masks) {
+    e = attn_fa<KV, G, QB, true, 0, 128, false, false, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp, nullptr, *trained);
+  } else {
+    e = attn_fa<KV, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  }
   if (tp.tail) e = attn_fa_merge<G, QB, 128>(q, s, m, pos_word, nullptr, 0, attn, tp);
   return e;
 }
@@ -1328,7 +1335,7 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
 
 sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
                              gqa_bf16 *attn, bool windowed, const int32_t *tree_rec, const int32_t *seg_rec, int seg_m,
-                             const uint32_t *tree_ancm, const int32_t *tree_depths) {
+                             const uint32_t *tree_ancm, const int32_t *tree_depths, const GqaTrainedPrefill *trained) {
   if ((s.kv != QsaKv::bf16 && s.kv != QsaKv::i8 && s.kv != QsaKv::i4) || s.head_dim != 128 || (s.grp() != 16 && s.grp() != 8) || s.gate)
     throw std::invalid_argument("gqa_attn_fa_muse: bf16, int8 or int4 KV, head_dim 128, 8 or 16 q heads per kv head, no gate");
   if ((seg_rec != nullptr) != (seg_m > 0))
@@ -1355,13 +1362,13 @@ sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const Gqa
     ~Guard() { g_fa_dec = FaDec{}; }
   } guard(seg_m > 0 ? c.slot_pages : 0, tree_rec, seg_rec, seg_m, tree_ancm, tree_depths);
   if (s.grp() == 8) {
-    if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 8>(q, s, m, c, pos_word, qb, attn, windowed);
-    return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 8>(q, s, m, c, pos_word, qb, attn, windowed)
-                             : muse_fa<QsaKv::bf16, 8>(q, s, m, c, pos_word, qb, attn, windowed);
+    if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained);
+    return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained)
+                             : muse_fa<QsaKv::bf16, 8>(q, s, m, c, pos_word, qb, attn, windowed, trained);
   }
-  if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 16>(q, s, m, c, pos_word, qb, attn, windowed);
-  return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 16>(q, s, m, c, pos_word, qb, attn, windowed)
-                           : muse_fa<QsaKv::bf16, 16>(q, s, m, c, pos_word, qb, attn, windowed);
+  if (s.kv == QsaKv::i4) return muse_fa<QsaKv::i4, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained);
+  return s.kv == QsaKv::i8 ? muse_fa<QsaKv::i8, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained)
+                           : muse_fa<QsaKv::bf16, 16>(q, s, m, c, pos_word, qb, attn, windowed, trained);
 }
 
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {

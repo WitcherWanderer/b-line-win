@@ -1,0 +1,14 @@
+xenithium_arch_sources(inkling2
+  HOST
+    config.cpp
+    arch.cpp
+  DEVICE
+    kernels.cpp
+    attn_kernels.cpp
+    moe_kernels.cpp
+    moe_iq_kernels.cpp
+    dflare.cpp
+    model.cpp
+  SERVE
+    serve.cpp
+)

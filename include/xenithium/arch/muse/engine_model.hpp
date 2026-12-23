@@ -16,6 +16,9 @@
 
 namespace xenithium {
 class Fabric;
+namespace engram_graft {
+class GraftLayer;
+}
 }
 
 namespace xenithium::arch::muse {
@@ -42,6 +45,15 @@ struct EngineOptions {
   double drafter_cut = 0.0;  // chain confidence cut (DFlashOptions::conf_cut; 0 = every draft)
   int drafter_dense_bytes = 1;  // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 RTN at load
   bool copy_lookup = false;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
+  bool force_col_split = false; // TP2: force column/weight split (e.g. vision, kv-spill-dir)
+  // Optional v1.5 clean-room Layer-1 Engram graft metadata (off when engram_graft_sha256 is empty)
+  std::string engram_graft_path;
+  std::string engram_tables_dir;
+  std::string engram_graft_sha256;
+  float engram_graft_alpha = 1.0f;
+  float engram_graft_tau = 0.0f;
+  std::string qsa_model;        // opt-in distilled 13-global KVQSA indexer safetensors (empty = stock dense)
+  int qsa_topk = 512;           // selected 4-token blocks per global layer (64..2048)
 };
 
 struct EngineStats {
@@ -140,6 +152,9 @@ class EngineModel final : public core::StepModel {
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);
+
+  // Optional clean-room Layer-1 Engram graft runtime (non-owning; nullptr = disabled, zero overhead).
+  void set_engram_graft(engram_graft::GraftLayer *graft);
 
   // Capture (`tools/muse-engine --capture-dir`): after prefill() / step() / verify() the last run's per-row
   // 5-tap features [rows][5*hidden] (the exact bf16 buffer the drafter reads) and the target's head input
