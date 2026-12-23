@@ -176,6 +176,9 @@ struct EngineModel::Impl {
   bool qat_on = false;
   bool qat_full = false;
   bool qat_onednn = false;
+  // XEN_MUSE_QAT_CORR_FUSE=1 (numerics switch, off by default; TP1): the gate | up matmul's g256 correction rs . corr is
+  // added inside the swiglu prequant instead of by a second oneDNN matmul over the fp32 output (one read + write less)
+  bool qat_corr_fuse = [] { const char *v = std::getenv("XEN_MUSE_QAT_CORR_FUSE"); return v && std::string(v) == "1"; }();
   bool qat_head = false;
   struct LayerW {
     W4E q, k, v, gate, o, mlp_gu, mlp_down;                 // this card's g32 slice
@@ -230,6 +233,7 @@ struct EngineModel::Impl {
     int8_t *qat_aq = nullptr;
     float *qat_sa = nullptr;
     bf16 *qat_rs = nullptr;
+    bf16 *qat_rs_in = nullptr;  // XEN_MUSE_QAT_CORR_FUSE: the gate | up matmul's input row sums (swiglu reads them while it writes qat_rs)
     char *spill_bounce = nullptr;
     size_t spill_bounce_bytes = 0;
   };
@@ -1863,6 +1867,7 @@ struct EngineModel::Impl {
         S.qat_aq = alloc<int8_t>(c, R * maxK);
         S.qat_sa = alloc<float>(c, R * maxNg);
         S.qat_rs = alloc<bf16>(c, R * maxNgPad);
+        if (qat_corr_fuse) S.qat_rs_in = alloc<bf16>(c, R * maxNgPad);
       }
       if (mix_on) {
         const size_t maxK = static_cast<size_t>(std::max({D, QD, I}));
@@ -2832,9 +2837,22 @@ struct EngineModel::Impl {
         for (int c = 0; c < C; ++c) qat_prequant(c, cs[static_cast<size_t>(c)].xn, cs[static_cast<size_t>(c)].rows_c, D);
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
+      auto corr_fused_gu = [&](int c) -> bool {
+        const CardState &S = cs[static_cast<size_t>(c)];
+        const LayerW &w = S.layers[static_cast<size_t>(l)];
+        return qat_corr_fuse && C == 1 && qat_used(S.rows_c) && qat_onednn && w.mlp_gu4.w && w.mlp_gu4.corr && w.mlp_gu4.k == D &&
+               !w.mlp_gu_m.valid() && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq && S.qat_sa && S.qat_rs && S.qat_rs_in;
+      };
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
         LayerW &w = S.layers[static_cast<size_t>(l)];
+        if (corr_fused_gu(c)) {
+          sycl::queue &q = fab.compute(static_cast<size_t>(c));
+          q.memcpy(S.qat_rs_in, S.qat_rs, static_cast<size_t>(S.rows_c) * ng_pad_D * sizeof(bf16));
+          kernels::onednn_qat_g256_gemm(q, S.rows_c, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s,
+                                        w.mlp_gu4.corr, S.gu_f, 2 * mlp_il[static_cast<size_t>(c)], false);
+          continue;
+        }
         gemm(c, w.mlp_gu, qat_used(S.rows_c) ? &w.mlp_gu4 : nullptr, &w.mlp_gu_m, S.xn, S.gu_f, S.rows_c, 2 * mlp_il[static_cast<size_t>(c)]);
       }
       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.mlp_gu_ms += ms(t0, t1); t0 = t1; }
@@ -2845,7 +2863,9 @@ struct EngineModel::Impl {
         const int Il_c = mlp_il[static_cast<size_t>(c)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const bool fused_swiglu_q = qat_used(cnt) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
-        if (fused_swiglu_q) {
+        if (corr_fused_gu(c)) {
+          gpu::swiglu_qat_prequant_corr(q, S.gu_f, Il_c, cnt, S.qat_rs_in, ng_pad_D, w.mlp_gu4.corr, S.qat_aq, S.qat_sa, S.qat_rs);
+        } else if (fused_swiglu_q) {
           gpu::swiglu_qat_prequant(q, S.gu_f, Il_c, cnt, S.qat_aq, S.qat_sa, S.qat_rs);
         } else {
           gpu::swiglu(q, S.gu_f, Il_c, cnt, S.ffn_b);

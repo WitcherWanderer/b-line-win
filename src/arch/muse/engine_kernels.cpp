@@ -126,6 +126,7 @@ class PostNormAddRmsBf16VecK;
 class GateApplyStridedK;
 class GateApplyStridedQatPrequantK;
 class SwiGluQatPrequantK;
+class SwiGluQatPrequantCorrK;
 }
 
 void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float eps, int rows, bf16 *out, bool centered) {
@@ -1258,6 +1259,70 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
     for (int i = 0; i < 4; ++i) {
       const float gv = bf16_round(gtmp[i]);
       const float uv = bf16_round(utmp[i]);
+      const float x = b2f(f2b(bf16_round(gv * sigmoidf(gv)) * uv));
+      v[i] = x;
+      const float ax = sycl::fabs(x);
+      if (ax > lamax) lamax = ax;
+      lsum += x;
+    }
+    const float amax = sycl::reduce_over_group(it.get_group(), lamax, sycl::maximum<float>());
+    const float rsum = sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+    const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    if (lid == 0) {
+      sa[grp] = s;
+      const size_t row_off = static_cast<size_t>(r) * ng_pad;
+      rs_bf16[row_off + g] = f2b(rsum);
+      if (g == 0) {
+        for (int gp = ng; gp < ng_pad; ++gp) rs_bf16[row_off + gp] = f2b(0.0f);
+      }
+    }
+    int8_t *dst = aq + static_cast<size_t>(r) * inter + col0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float qv = sycl::rint(v[i] * inv);
+      if (qv > 127.0f) qv = 127.0f;
+      if (qv < -127.0f) qv = -127.0f;
+      dst[i] = static_cast<int8_t>(static_cast<int>(qv));
+    }
+  });
+}
+
+void swiglu_qat_prequant_corr(sycl::queue &q, const float *gu, int inter, int rows, const bf16 *rs_in, int ng_in_pad, const bf16 *corr,
+                              int8_t *aq, float *sa, bf16 *rs_bf16) {
+  if (rows < 1 || inter < 256 || (inter % 256) != 0 || ng_in_pad < 1 || ng_in_pad > 128)
+    throw std::invalid_argument("swiglu_qat_prequant_corr: invalid dims");
+  const int ng = inter / 256;
+  const int ng_pad = (ng + 15) & ~15;
+  const size_t ldc = static_cast<size_t>(2) * inter;
+  constexpr int kWg = 64;
+  q.parallel_for<SwiGluQatPrequantCorrK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
+    const size_t grp = it.get_group(0);
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const int r = static_cast<int>(grp / ng);
+    const int g = static_cast<int>(grp % ng);
+    const int col0 = g * 256 + lid * 4;
+    const size_t row_off2 = static_cast<size_t>(r) * ldc;
+    float gtmp[4], utmp[4];
+    std::memcpy(gtmp, gu + row_off2 + col0, sizeof(gtmp));
+    std::memcpy(utmp, gu + row_off2 + inter + col0, sizeof(utmp));
+    float cg[4] = {0.f, 0.f, 0.f, 0.f}, cu[4] = {0.f, 0.f, 0.f, 0.f};
+    const bf16 *rr = rs_in + static_cast<size_t>(r) * ng_in_pad;
+    for (int i = 0; i < ng_in_pad; ++i) {
+      const float x = b2f(rr[i]);
+      const bf16 *cr = corr + static_cast<size_t>(i) * ldc + col0;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        cg[e] = sycl::fma(x, b2f(cr[e]), cg[e]);
+        cu[e] = sycl::fma(x, b2f(cr[inter + e]), cu[e]);
+      }
+    }
+    float v[4];
+    float lamax = 0.0f, lsum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float gv = bf16_round(gtmp[i] + cg[i]);
+      const float uv = bf16_round(utmp[i] + cu[i]);
       const float x = b2f(f2b(bf16_round(gv * sigmoidf(gv)) * uv));
       v[i] = x;
       const float ax = sycl::fabs(x);
