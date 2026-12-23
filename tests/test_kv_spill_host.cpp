@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "xenithium/arch/muse/kvqsa_spill_layout.hpp"
 #include "xenithium/model/kv_spill.hpp"
 
 namespace {
@@ -453,6 +454,58 @@ void test_no_shared_memory(const std::string &dir) {
   expect(regular(dir + "/1-1.bin"), "no /dev/shm: a record is a regular file in the given directory, not a mapping");
 }
 
+// Issue #110: Muse KVQSA spill layout, tag bump, and k_blk + k_raw_ring isolation across spill/restore.
+void test_muse_qsa_spill(const std::string &dir) {
+  namespace muse = xenithium::arch::muse;
+  const auto off = muse::muse_qsa_spill_bytes(false, 13);
+  const auto on = muse::muse_qsa_spill_bytes(true, 13);
+  expect(off.raw_ring_bytes == 0 && off.blk_bytes_per_page == 0, "muse-qsa: disabled adds 0 spill bytes");
+  expect(on.blk_bytes_per_page == 13u * 4096u && on.raw_ring_bytes == 13u * 32768u,
+         "muse-qsa: enabled adds 4 KiB/page k_blk + 32 KiB k_raw_ring per global layer");
+
+  auto fnv = [](uint64_t seed, bool qsa_on, bool include_v2) {
+    uint64_t h = seed;
+    auto mix = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffULL; h *= 1099511628211ULL; }
+    };
+    mix(qsa_on ? 1ULL : 0ULL);
+    if (include_v2) muse::mix_muse_qsa_spill_tag(qsa_on, mix);
+    return h;
+  };
+  const uint64_t tag_no_qsa_v1 = fnv(14695981039346656037ULL, false, false);
+  const uint64_t tag_no_qsa_v2 = fnv(14695981039346656037ULL, false, true);
+  const uint64_t tag_qsa_v1 = fnv(14695981039346656037ULL, true, false);
+  const uint64_t tag_qsa_v2 = fnv(14695981039346656037ULL, true, true);
+  expect(tag_no_qsa_v1 == tag_no_qsa_v2, "muse-qsa: spill_tag unchanged when --qsa-model is off");
+  expect(tag_qsa_v1 != tag_qsa_v2, "muse-qsa: spill_tag bumps when --qsa-model is on (rejects stale v1 records)");
+
+  // Simulate spilling Chat A (13 global layers, 2 pages: KV + k_blk + k_raw_ring), overwriting the slot
+  // with Chat B, and restoring Chat A from KvSpill — both k_blk and k_raw_ring must match Chat A bit-for-bit.
+  std::string err;
+  sp::KvSpill store;
+  if (!store.open(dir, 0, &err)) { expect(false, "muse-qsa: open failed: " + err); return; }
+  constexpr int n_glob = 2;
+  const size_t kv_per_page_all_layers = 13u * 2048u;
+  const size_t rec_bytes = on.raw_ring_bytes + static_cast<size_t>(n_glob) * (kv_per_page_all_layers + on.blk_bytes_per_page);
+  const std::vector<uint8_t> chat_a = make_payload(0xA1, rec_bytes);
+  const std::vector<uint8_t> chat_b = make_payload(0xB2, rec_bytes);
+  sp::KvSpill::Meta ma = meta_of(101, sp::KvSpill::kSnapshot, 0, 125);  // non-4-aligned pos
+  ma.aux[0] = n_glob;
+  ma.aux[3] = static_cast<int64_t>(tag_qsa_v2);
+  ma.bytes = rec_bytes;
+  expect(store.save(ma, chat_a.data(), chat_a.size(), &err), "muse-qsa: save Chat A");
+  std::vector<uint8_t> slot_buf = chat_b;  // Chat B overwrites slot k_raw_ring + KV + k_blk
+  sp::KvSpill::In in;
+  sp::KvSpill::Meta got{};
+  expect(in.open(store, 101, &got, &err), "muse-qsa: open Chat A (" + err + ")");
+  std::vector<uint8_t> restored(rec_bytes, 0);
+  expect(in.read(restored.data(), restored.size()) == restored.size() && in.finish(&err), "muse-qsa: read + CRC Chat A (" + err + ")");
+  expect(got.aux[3] == static_cast<int64_t>(tag_qsa_v2) && got.aux[3] != static_cast<int64_t>(tag_qsa_v1),
+         "muse-qsa: restored meta carries v2 tag");
+  slot_buf = restored;
+  expect(slot_buf == chat_a, "muse-qsa: restored k_raw_ring + KV + k_blk match Chat A bit-for-bit");
+}
+
 void remove_tree(const std::string &d) {
   for (const auto &n : list_dir(d)) {
     const std::string p = d + "/" + n;
@@ -476,6 +529,7 @@ int main() {
     test_atomic(base + "/d");
     test_restart(base + "/e");
     test_no_shared_memory(base + "/f");
+    test_muse_qsa_spill(base + "/g");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

@@ -13,6 +13,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/arch/muse/config.hpp"
+#include "xenithium/arch/muse/kvqsa_spill_layout.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -57,12 +58,19 @@ class MuseKvQsa {
   int64_t min_sparse_pos() const { return min_sparse_pos_; }
   size_t vram_bytes_per_card() const { return vram_bytes_per_card_; }
 
-  // A slot's block keys of one global layer (Tier-2 spill saves and restores them next to that layer's KV pages; a
-  // restored slot would otherwise select blocks by the keys of the sequence that used the slot before).
+  // Spill / snapshot layout constants & raw per-slot accessors (Issue #110).
   static constexpr size_t kKeyBytesPerPage = (64 / kBlockSize) * kDim * sizeof(sycl::half);
+  static constexpr size_t kRawRingBytesPerLayer = static_cast<size_t>(kRawRing) * kDim * sizeof(float);
+  static constexpr uint64_t kSpillFormatVersion = kQsaSpillFormatVersion;
+  static_assert(kBlockSize == kQsaBlockSize && kDim == kQsaDim && kRawRing == kQsaRawRing);
+  static_assert(kKeyBytesPerPage == kQsaKeyBytesPerPage && kRawRingBytesPerLayer == kQsaRawRingBytesPerLayer);
   char *block_keys(int card, int gi, int slot) const {
     return reinterpret_cast<char *>(cards_[static_cast<size_t>(card)].k_blk[static_cast<size_t>(gi)] +
                                     static_cast<size_t>(slot) * static_cast<size_t>(max_blocks_) * kDim);
+  }
+  char *raw_ring(int card, int gi, int slot) const {
+    return reinterpret_cast<char *>(cards_[static_cast<size_t>(card)].k_raw_ring[static_cast<size_t>(gi)] +
+                                    static_cast<size_t>(slot) * static_cast<size_t>(kRawRing) * kDim);
   }
 
   // Prefill path (cnt >= 1): project K only ([128, H]), RMSNorm, update seam ring, and pool complete 4-token blocks into k_blk.

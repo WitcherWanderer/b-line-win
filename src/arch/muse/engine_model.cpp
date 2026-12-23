@@ -538,6 +538,16 @@ struct EngineModel::Impl {
         off += len;
       });
     }
+    if (kvqsa) {
+      for (int l = 0; l < cfg.layers; ++l) {
+        if (cfg.local[static_cast<size_t>(l)] != 0) continue;
+        const int gi = kvqsa->global_index(l);
+        if (gi >= 0) {
+          out.push_back(DevSpan{kvqsa->raw_ring(c, gi, slot), host_base + off, MuseKvQsa::kRawRingBytesPerLayer});
+          off += MuseKvQsa::kRawRingBytesPerLayer;
+        }
+      }
+    }
   }
 
   void collect_glob_spans(int c, int slot, int n_pages, char *host_base, std::vector<DevSpan> &out) const {
@@ -589,6 +599,9 @@ struct EngineModel::Impl {
         glob_page_shard_bytes += bpp + (kvqsa && kvqsa->global_index(l) >= 0 ? MuseKvQsa::kKeyBytesPerPage : 0);
       }
     }
+    if (kvqsa) {
+      loc_shard_bytes += static_cast<size_t>(kvqsa->n_global()) * MuseKvQsa::kRawRingBytesPerLayer;
+    }
     df_card_bytes.assign(static_cast<size_t>(C), 0);
     if (dflash) {
       for (int c = 0; c < C; ++c) df_card_bytes[static_cast<size_t>(c)] = dflash->ring_slot_bytes(c);
@@ -638,7 +651,11 @@ struct EngineModel::Impl {
       mix_str(opts.drafter_dir);
     }
     mix_u64(kvqsa ? 1ULL : 0ULL);
-    if (kvqsa) { mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks())); mix_str(opts.qsa_model); }
+    if (kvqsa) {
+      mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks()));
+      mix_str(opts.qsa_model);
+      mix_muse_qsa_spill_tag(true, mix_u64);
+    }
     mix_str(model_dir);
     uint64_t base_tag = h ? h : 1ULL;
     spill_tag = engram_graft::combine_spill_tag(
@@ -746,6 +763,13 @@ struct EngineModel::Impl {
         } else {
           cp(S.kv_k[static_cast<size_t>(l)] + elem0, n * sizeof(bf16));
           cp(S.kv_v[static_cast<size_t>(l)] + elem0, n * sizeof(bf16));
+        }
+      }
+      if (kvqsa) {
+        for (int l = 0; l < cfg.layers; ++l) {
+          if (cfg.local[static_cast<size_t>(l)] != 0) continue;
+          const int gi = kvqsa->global_index(l);
+          if (gi >= 0) cp(kvqsa->raw_ring(c, gi, slot), MuseKvQsa::kRawRingBytesPerLayer);
         }
       }
       if (dflash) {
@@ -958,6 +982,7 @@ struct EngineModel::Impl {
           else if (kv_i8) b += 2 * n + 2 * sn * sizeof(float);
           else b += 2 * n * sizeof(bf16);
         }
+        if (kvqsa) b += static_cast<size_t>(kvqsa->n_global()) * MuseKvQsa::kRawRingBytesPerLayer;
         if (dflash) b += dflash->ring_slot_bytes(c);
         snap_card_bytes[static_cast<size_t>(c)] = b;
       }
