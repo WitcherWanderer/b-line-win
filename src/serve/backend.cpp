@@ -79,6 +79,24 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   return lo < 1e30 ? lo / 1073741824.0 : -1.0;
 }
 
+double card0_vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
+  if (fab.size() == 0) return -1.0;
+  const auto vs = l0::vram_state(loader.info(fab.rank_index(0)));
+  return vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0;
+}
+
+double card0_vram_free_gib(int card_index) {
+  if (card_index < 0) return -1.0;
+  try {
+    const auto loader = l0::Loader::open();
+    if (static_cast<size_t>(card_index) >= loader.size()) return -1.0;
+    const auto vs = l0::vram_state(loader.info(static_cast<size_t>(card_index)));
+    return vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0;
+  } catch (...) {
+    return -1.0;
+  }
+}
+
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
   char b[160];
   if (tp == 4) {  // qwen38 at TP4 (devices 0-3)

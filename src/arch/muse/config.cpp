@@ -2,6 +2,10 @@
 // Changed in 2026 by nxtlvltech: new arch module for an unofficial B-Line port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/muse/config.hpp"
 
+#include <filesystem>
+#include <string>
+#include <string_view>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -111,5 +115,77 @@ Config Config::parse(const std::string &text) {
 }
 
 Config Config::load(const std::string &model_dir) { return parse(model::read_text_file(model_dir + "/config.json")); }
+
+bool muse_kv_host_env_on(const char *env_kv_host) {
+  return env_kv_host && std::string_view(env_kv_host) == "1";
+}
+
+Tp2RowPolicy resolve_muse_tp2_row_policy(int tp, bool need_col_split, const char *tp2_row_env) {
+  Tp2RowPolicy p;
+  if (tp != 2) return p;
+  if (tp2_row_env && tp2_row_env[0] != '\0') {
+    const bool want_row = std::string_view(tp2_row_env) != "0";
+    p.row_split = want_row;
+    p.conflict = want_row && need_col_split;
+    return p;
+  }
+  p.row_split = !need_col_split;
+  p.conflict = false;
+  return p;
+}
+
+QatPolicy resolve_muse_qat_policy(const std::string &model_dir, bool mix_on,
+                                  const char *env_qat_dir, const char *env_qat,
+                                  const char *env_qat_full, const char *env_qat_onednn,
+                                  const char *env_qat_head) {
+  namespace fs = std::filesystem;
+  QatPolicy out;
+  if (mix_on || (env_qat && std::string_view(env_qat) == "0")) return out;
+
+  auto has_layer0 = [](const fs::path &d) {
+    std::error_code ec;
+    return fs::is_regular_file(d / "layer-000.bin", ec);
+  };
+
+  fs::path chosen;
+  if (env_qat_dir && env_qat_dir[0] != '\0') {
+    fs::path p(env_qat_dir);
+    if (has_layer0(p)) chosen = p;
+  } else {
+    std::string md_clean = model_dir;
+    while (md_clean.size() > 1 && (md_clean.back() == '/' || md_clean.back() == '\\')) md_clean.pop_back();
+    fs::path md(md_clean);
+    if (md.parent_path().empty()) {
+      std::error_code ec;
+      const fs::path abs_md = fs::absolute(md, ec);
+      if (!ec && !abs_md.empty()) md = abs_md;
+    }
+    const fs::path cands[] = {md / "qat", md / "QAT-g256" / "qat", md.parent_path() / "QAT-g256" / "qat"};
+    for (size_t i = 0; i < 3; ++i) {
+      if (has_layer0(cands[i])) {
+        chosen = cands[i];
+        out.auto_discovered_sibling = (i > 0);
+        break;
+      }
+    }
+  }
+  if (chosen.empty()) return out;
+
+  out.qdir = chosen.string();
+  out.qat_on = true;
+  out.qat_onednn = !(env_qat_onednn && std::string_view(env_qat_onednn) == "0");
+  out.qat_full = !(env_qat_full && std::string_view(env_qat_full) == "0");
+  if (out.qat_onednn && !(env_qat_head && std::string_view(env_qat_head) == "0")) {
+    std::error_code ec;
+    if (fs::is_regular_file(chosen / "head.bin", ec)) out.qat_head = true;
+  }
+  return out;
+}
+
+std::string muse_kv_host_tip(bool kv_host_global, bool has_qsa_model) {
+  if (!kv_host_global || has_qsa_model) return {};
+  return "tip: XEN_MUSE_KV_HOST=1 without --qsa-model runs dense attention over PCIe; "
+         "pass --qsa-model <KVQSA-13Global/muse_kvqsa_13global.safetensors> for 2-3x faster long-context Host-KV.";
+}
 
 }  // namespace xenithium::arch::muse

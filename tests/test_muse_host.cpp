@@ -1,3 +1,5 @@
+#include <filesystem>
+#include <fstream>
 // Gate for the muse arch host reference (Muse-Glimmer-1.5-30B, text only): config (the real 52-layer
 // [L,L,L,G] pattern vs the weights), the INT4 fractional_q4 and BF16 checkpoint readers, and the tiny
 // forward against the independent NumPy reference tests/muse_ref.py (tests/data/muse: golden.json).
@@ -272,11 +274,82 @@ void test_kvqsa_multislot_invariants() {
   }
 }
 
+
+void test_muse_v152_ux_policies() {
+  namespace fs = std::filesystem;
+  using namespace xenithium::arch::muse;
+
+  // 1. TP2 row_split auto-selection (never aborts unless XEN_MUSE_TP2_ROW=1 explicitly set)
+  {
+    const auto p_def_bf16 = resolve_muse_tp2_row_policy(2, false, nullptr);
+    CHECK(p_def_bf16.row_split && !p_def_bf16.conflict, "TP2 plain bf16 slot=1 defaults to row_split=true");
+    const auto p_auto_col = resolve_muse_tp2_row_policy(2, true, nullptr);
+    CHECK(!p_auto_col.row_split && !p_auto_col.conflict, "TP2 with slots>1/int4/engram/KV_HOST auto-selects row_split=false");
+    const auto p_auto_empty = resolve_muse_tp2_row_policy(2, true, "");
+    CHECK(!p_auto_empty.row_split && !p_auto_empty.conflict, "TP2 empty env auto-selects row_split=false");
+    const auto p_explicit_0 = resolve_muse_tp2_row_policy(2, true, "0");
+    CHECK(!p_explicit_0.row_split && !p_explicit_0.conflict, "TP2 explicit XEN_MUSE_TP2_ROW=0 selects weight split");
+    const auto p_explicit_1 = resolve_muse_tp2_row_policy(2, true, "1");
+    CHECK(p_explicit_1.row_split && p_explicit_1.conflict, "TP2 explicit XEN_MUSE_TP2_ROW=1 with need_col reports conflict");
+    const auto p_tp4 = resolve_muse_tp2_row_policy(4, true, "1");
+    CHECK(!p_tp4.row_split && !p_tp4.conflict, "TP4 always uses weight split");
+    CHECK(muse_kv_host_env_on("1") && !muse_kv_host_env_on("0") && !muse_kv_host_env_on(nullptr), "muse_kv_host_env_on helper");
+  }
+
+  // 2. Sibling ../QAT-g256/qat auto-discovery (with & without trailing slash) + defaults + explicit =0 overrides
+  {
+    const fs::path root = fs::temp_directory_path() / "xen_test_muse_ux_qat";
+    fs::remove_all(root);
+    const fs::path mdir = root / "W4-Pack";
+    const fs::path qsib = root / "QAT-g256" / "qat";
+    fs::create_directories(mdir);
+
+    // No QAT dir present -> all OFF
+    const auto q_none = resolve_muse_qat_policy(mdir.string(), false, nullptr, nullptr, nullptr, nullptr, nullptr);
+    CHECK(!q_none.qat_on && !q_none.qat_full && !q_none.qat_head && !q_none.qat_onednn, "no qat/ pack -> QAT defaults OFF");
+
+    // Create sibling ../QAT-g256/qat with layer-000.bin and head.bin
+    fs::create_directories(qsib);
+    { std::ofstream f(qsib / "layer-000.bin", std::ios::binary); f << "x"; }
+    { std::ofstream f(qsib / "head.bin", std::ios::binary); f << "x"; }
+
+    const auto q_sib = resolve_muse_qat_policy(mdir.string(), false, nullptr, nullptr, nullptr, nullptr, nullptr);
+    CHECK(q_sib.qat_on && q_sib.qat_full && q_sib.qat_onednn && q_sib.qat_head && q_sib.auto_discovered_sibling,
+          "sibling ../QAT-g256/qat auto-discovered and defaults FULL/HEAD/ONEDNN ON");
+    CHECK(q_sib.qdir == qsib.string(), "sibling qdir path exact");
+
+    // Trailing slash on model_dir must STILL discover sibling ../QAT-g256/qat!
+    const auto q_slash = resolve_muse_qat_policy(mdir.string() + "/", false, nullptr, nullptr, nullptr, nullptr, nullptr);
+    CHECK(q_slash.qat_on && q_slash.qdir == qsib.string(), "trailing slash on model_dir still discovers ../QAT-g256/qat");
+
+    // Explicit =0 overrides strictly respected
+    const auto q_off = resolve_muse_qat_policy(mdir.string(), false, nullptr, "0", nullptr, nullptr, nullptr);
+    CHECK(!q_off.qat_on, "explicit XEN_MUSE_QAT=0 disables auto-discovered QAT");
+    const auto q_partial = resolve_muse_qat_policy(mdir.string(), false, nullptr, nullptr, "0", nullptr, "0");
+    CHECK(q_partial.qat_on && !q_partial.qat_full && !q_partial.qat_head && q_partial.qat_onednn,
+          "explicit XEN_MUSE_QAT_FULL=0 / HEAD=0 overrides respected");
+    const auto q_mix = resolve_muse_qat_policy(mdir.string(), true, nullptr, nullptr, nullptr, nullptr, nullptr);
+    CHECK(!q_mix.qat_on, "mix_on=true disables QAT pack");
+
+    fs::remove_all(root);
+  }
+
+  // 3. KV_HOST actionable startup tip
+  {
+    const std::string tip = muse_kv_host_tip(true, false);
+    CHECK(!tip.empty() && tip.find("--qsa-model") != std::string::npos && tip.find("XEN_MUSE_KV_HOST=1") != std::string::npos,
+          "KV_HOST=1 without --qsa-model emits actionable tip");
+    CHECK(muse_kv_host_tip(true, true).empty(), "KV_HOST=1 with --qsa-model emits no tip");
+    CHECK(muse_kv_host_tip(false, false).empty(), "KV_HOST=0 emits no tip");
+  }
+}
+
 int main() {
   test_config();
   test_mxfp4_and_bf16_units();
   test_tiny_forward();
   test_kvqsa_multislot_invariants();
+  test_muse_v152_ux_policies();
   test_real_checkpoint();
   std::printf("muse-host: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

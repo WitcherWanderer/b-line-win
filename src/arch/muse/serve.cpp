@@ -20,6 +20,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::arch::muse {
@@ -32,8 +33,9 @@ int drafter_depth_of(const serve::Options &o) {
 
 bool muse_needs_col_split(const serve::Options &o) {
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
+  const bool kv_host = muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"));
   return o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
-         !o.engram_graft.empty() || !o.qsa_model.empty() || (o.drafter != 0 && !o.drafter_model.empty());
+         !o.engram_graft.empty() || !o.qsa_model.empty() || kv_host || (o.drafter != 0 && !o.drafter_model.empty());
 }
 
 void check(const serve::Options &o) {
@@ -41,12 +43,12 @@ void check(const serve::Options &o) {
     throw serve::OptionError("Muse runs on 1, 2, or 4 cards: --tp 1|2|4 --card 0");
   if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4")
     throw serve::OptionError("Muse serves --kv bf16, int8, or int4 (int4 KV: all 52 layers rotated g64 asym int4 K/V, 4.5 bits/elem)");
-  const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
   const bool need_col = muse_needs_col_split(o);
-  const bool tp2_row = o.tp == 2 && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
-  if (tp2_row && need_col)
-    throw serve::OptionError("Muse TP2 (row split) runs --kv bf16 --slots 1 without vision, spill, engram-graft, qsa-model, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
+  const Tp2RowPolicy tp2_pol = resolve_muse_tp2_row_policy(o.tp, need_col, std::getenv("XEN_MUSE_TP2_ROW"));
+  const bool tp2_row = tp2_pol.row_split;
+  if (tp2_pol.conflict)
+    throw serve::OptionError("Muse TP2 (row split, explicit XEN_MUSE_TP2_ROW=1) runs --kv bf16 --slots 1 without vision, spill, engram-graft, qsa-model, XEN_MUSE_KV_HOST=1, or a drafter; unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0 for TP2 weight split");
   const bool step_wide = step_rows_env() > 16 && o.drafter != 0 && !o.drafter_model.empty();
   if (o.slots < 1 || o.slots > (step_wide ? 16 : 8))
     throw serve::OptionError(step_wide ? "Muse serves --slots 1..16 with XEN_MUSE_STEP_ROWS=32" : "Muse serves --slots 1..8 (1..16 with XEN_MUSE_STEP_ROWS=32 and the drafter)");
@@ -97,8 +99,7 @@ void check(const serve::Options &o) {
 int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
 
 bool is_tp2_row(const serve::Options &o) {
-  const char *e = std::getenv("XEN_MUSE_TP2_ROW");
-  return o.tp == 2 && (!e || std::string(e) != "0");
+  return resolve_muse_tp2_row_policy(o.tp, muse_needs_col_split(o), std::getenv("XEN_MUSE_TP2_ROW")).row_split;
 }
 
 // Host-RAM prefix-cache snapshots (0 GPU VRAM): what --prefix-cache-gib holds, up to 8 per slot.
@@ -192,7 +193,10 @@ class Backend final : public serve::Backend {
       }
     }
     if (o.vision != 0 || o.vision_cpu != 0) {
-      const bool cpu_offload = (o.vision_cpu != 0);
+      const auto vdec = serve::decide_vision_cpu_fallback(
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(*loader_, *fab_), 2.1);
+      serve::log_vision_cpu_fallback(vdec);
+      const bool cpu_offload = vdec.use_cpu;
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
       auto enc = std::make_unique<MuseVisionEncoder>(cpu_offload ? nullptr : fab_.get(), pack_dir, cpu_offload, o.threads);
       const VisionStats vst = enc->stats();

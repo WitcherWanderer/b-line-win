@@ -849,16 +849,31 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_SELFSPEC_LORA"); v && v[0] != '\0') o.selfspec_lora = v;
     if (!given("--qsa-topk"))
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
+    o.drafter_explicit = given("--drafter");
+    o.vision_explicit = given("--vision");
+    o.vision_cpu_explicit = given("--vision-cpu");
     if (!given("--vision"))
-      if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') o.vision = bit(v);
+      if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') {
+        const int b = bit(v);
+        o.vision = b;
+        if (b >= 0) o.vision_explicit = true;
+      }
     if (!given("--vision-cpu")) {
-      if (const char *v = std::getenv("XEN_VISION_CPU"); v && v[0] != '\0') o.vision_cpu = bit(v);
-      else if (const char *v2 = std::getenv("XEN_MUSE_VISION_CPU"); v2 && v2[0] != '\0') o.vision_cpu = bit(v2);
+      const char *v = std::getenv("XEN_VISION_CPU");
+      if (!v || v[0] == '\0') v = std::getenv("XEN_MUSE_VISION_CPU");
+      if (v && v[0] != '\0') {
+        const int b = bit(v);
+        o.vision_cpu = b;
+        if (b >= 0) o.vision_cpu_explicit = true;
+      }
     }
     if (!given("--vision-model") && o.vision_model.empty()) {
       if (const char *v = std::getenv("XEN_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
       else if (const char *v2 = std::getenv("XEN_MUSE_VISION_MODEL"); v2 && v2[0] != '\0') o.vision_model = v2;
     }
+    // v1.5.2 UX: passing --vision-model or --drafter-model auto-enables the feature unless explicitly disabled.
+    if (!o.vision_model.empty() && !o.vision_explicit && o.vision == 0) o.vision = 1;
+    if (!o.drafter_model.empty() && !o.drafter_explicit && o.drafter == 0) o.drafter = 1;
     if (!given("--vision-bridge") && o.vision_bridge.empty())
       if (const char *v = std::getenv("XEN_VISION_BRIDGE"); v && v[0] != '\0') o.vision_bridge = v;
     if (!given("--prefix-live"))

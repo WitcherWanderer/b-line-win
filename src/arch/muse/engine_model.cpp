@@ -887,11 +887,13 @@ struct EngineModel::Impl {
     kv_i8 = opts.kv == "int8";
     kv_i4 = opts.kv == "int4";
     {
-      const char *e = std::getenv("XEN_MUSE_TP2_ROW");
-      const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() || !opts.engram_graft_path.empty();
-      row_split = C == 2 && (e && *e ? std::string(e) != "0" : !need_col);
-      if (row_split && need_col)
-        fail("--kv int8/int4, --slots > 1, --engram-graft, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0)");
+      const bool kv_host_env = muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"));
+      const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() ||
+                            !opts.engram_graft_path.empty() || !opts.qsa_model.empty() || kv_host_env;
+      const Tp2RowPolicy tp2_pol = resolve_muse_tp2_row_policy(C, need_col, std::getenv("XEN_MUSE_TP2_ROW"));
+      row_split = tp2_pol.row_split;
+      if (tp2_pol.conflict)
+        fail("--kv int8/int4, --slots > 1, --engram-graft, --qsa-model, XEN_MUSE_KV_HOST=1, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0)");
       if (row_split && cfg.heads % 2) fail("TP2 row split needs an even q head count");
       if (C > 1 && !row_split) {
         const int hkv_l = kv_heads_local();
@@ -978,6 +980,8 @@ struct EngineModel::Impl {
       }
     } else if (kv_host_global && !opts.quiet) {
       std::fprintf(stderr, "muse: global KV allocated in USM host-RAM (XEN_MUSE_KV_HOST=1, dense attention)\n");
+      const std::string tip = muse_kv_host_tip(kv_host_global, !opts.qsa_model.empty());
+      if (!tip.empty()) std::fprintf(stderr, "%s\n", tip.c_str());
     }
     if (!row_split) {
       const int hkv_l = kv_heads_local();
@@ -1153,27 +1157,21 @@ struct EngineModel::Impl {
     if (mix_on && C > 1 && !row_split)
       fail("kind=mix packs on TP2/TP4 require TP2 row_split (not supported on TP4 or TP2 weight split)");
     std::string qdir = ck.dir() + "/qat";
-    if (const char *d = std::getenv("XEN_MUSE_QAT_DIR")) qdir = d;
     {
-      const char *e = std::getenv("XEN_MUSE_QAT");
-      const char *f = std::getenv("XEN_MUSE_QAT_FULL");
-      char probe[1024];
-      std::snprintf(probe, sizeof(probe), "%s/layer-000.bin", qdir.c_str());
-      std::FILE *pf = (e && std::string(e) == "0") ? nullptr : std::fopen(probe, "rb");
-      if (!mix_on && pf) {  // TP1, TP2 row split (replicated), or TP2/TP4 weight split (sharded)
-        std::fclose(pf);
-        qat_on = true;
-        qat_full = f && std::string(f) == "1";
-        const char *od = std::getenv("XEN_MUSE_QAT_ONEDNN");
-        qat_onednn = !od || std::string(od) != "0";
-        const char *qh = std::getenv("XEN_MUSE_QAT_HEAD");
-        if (qat_onednn && qh && std::string(qh) == "1") {
-          char hprobe[1024];
-          std::snprintf(hprobe, sizeof(hprobe), "%s/head.bin", qdir.c_str());
-          if (std::FILE *hf = std::fopen(hprobe, "rb")) {
-            std::fclose(hf);
-            qat_head = true;
-          }
+      const QatPolicy qp = resolve_muse_qat_policy(
+          ck.dir(), mix_on,
+          std::getenv("XEN_MUSE_QAT_DIR"), std::getenv("XEN_MUSE_QAT"),
+          std::getenv("XEN_MUSE_QAT_FULL"), std::getenv("XEN_MUSE_QAT_ONEDNN"),
+          std::getenv("XEN_MUSE_QAT_HEAD"));
+      if (qp.qat_on) {
+        qdir = qp.qdir;
+        qat_on = qp.qat_on;
+        qat_full = qp.qat_full;
+        qat_onednn = qp.qat_onednn;
+        qat_head = qp.qat_head;
+        if (!opts.quiet) {
+          std::fprintf(stderr, "muse: QAT g256 pack active (%s, full=%d, head=%d, onednn=%d; set XEN_MUSE_QAT=0 to disable)\n",
+                       qdir.c_str(), static_cast<int>(qat_full), static_cast<int>(qat_head), static_cast<int>(qat_onednn));
         }
       }
     }

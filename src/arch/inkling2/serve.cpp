@@ -14,6 +14,7 @@
 #include "xenithium/arch/inkling2/vision.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/serve/backend.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
 
 namespace xenithium::arch::inkling2 {
 namespace {
@@ -123,7 +124,10 @@ class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
     if (o.vision != 0 || o.vision_cpu != 0) {
-      const bool cpu_offload = (o.vision_cpu != 0);
+      const auto vdec = serve::decide_vision_cpu_fallback(
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.card), 0.5);
+      serve::log_vision_cpu_fallback(vdec);
+      const bool cpu_offload = vdec.use_cpu;
       const std::string vdir = resolve_inkling2_vision_dir(o.model_dir, o.vision_model);
       auto enc = std::make_unique<Inkling2VisionEncoder>(cpu_offload ? nullptr : &model_.queue(), vdir, cpu_offload, 16);
       const auto vst = enc->stats();

@@ -161,6 +161,7 @@ struct Options {
   bool drafter_tree_wide_explicit = false;
   bool drafter_wide_explicit = false;
   bool drafter_feat_tap_explicit = false;
+  bool drafter_explicit = false;
   // With a block drafter: the block drafter drafts steps of fewer sequences than this, the checkpoint's MTP layer
   // steps from this many on (the default 9: the block drafter for 1-8 sequences)
   int drafter_mtp_from = 9;
@@ -225,6 +226,8 @@ struct Options {
   std::string vision_model;  // muse: vision pack directory (--vision-model / XEN_MUSE_VISION_MODEL); empty = auto
   std::string vision_bridge;  // nemotron_h: vision projector bridge safetensors/dir (--vision-bridge / XEN_VISION_BRIDGE); empty = auto
   int vision_cpu = 0;  // muse: 1 = run vision encoder on CPU (0.00 GiB GPU VRAM; --vision-cpu / XEN_MUSE_VISION_CPU)
+  bool vision_explicit = false;
+  bool vision_cpu_explicit = false;
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always

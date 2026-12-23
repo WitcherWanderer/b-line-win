@@ -1,4 +1,5 @@
 #include "xenithium/arch/nemochonk/serve.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
 #include "serve_options.hpp"
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/util/cards.hpp"
@@ -166,7 +167,10 @@ public:
                    double(model_.spill_record_bytes(o.context)) / 1048576.);
     }
     if (o.vision != 0 || o.vision_cpu != 0) {
-      const bool cpu_offload = (o.vision_cpu != 0);
+      const auto vdec = serve::decide_vision_cpu_fallback(
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 1.9);
+      serve::log_vision_cpu_fallback(vdec);
+      const bool cpu_offload = vdec.use_cpu;
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
       auto enc = std::make_unique<PixtralVisionEncoder>(cpu_offload ? nullptr : model_.card0_queue(), pack_dir,
                                                         cpu_offload, o.threads);

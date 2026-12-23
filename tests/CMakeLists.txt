@@ -91,6 +91,9 @@ target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE
 xenithium_test(inkling2-vision-host TIMEOUT 120 LIBS xenithium_arch xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+if(XENITHIUM_NEMOCHONK)
+  target_compile_definitions(xenithium-test-inkling2-vision-host PRIVATE XENITHIUM_HAS_NEMOCHONK=1)
+endif()
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(XENITHIUM_NEMOCHONK)

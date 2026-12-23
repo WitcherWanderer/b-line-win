@@ -10,6 +10,10 @@
 #include <vector>
 
 #include "xenithium/arch/inkling2/vision.hpp"
+#include "xenithium/arch/muse/vision.hpp"
+#ifdef XENITHIUM_HAS_NEMOCHONK
+#include "xenithium/arch/nemochonk/vision.hpp"
+#endif
 #include "xenithium/util/image.hpp"
 
 namespace {
@@ -217,6 +221,49 @@ int main(int argc, char **argv) {
                   name, im.w, im.h, ht, wt, ht * wt, enc_ms, cos);
       check(cos > 0.999, std::string("GPU encode_embeddings cos > 0.999 vs PyTorch BF16 for ") + name);
     }
+  }
+
+
+  // v1.5.2 UX: .safetensors direct file path + sibling ../Vision-Q8/ auto-discovery across Inkling2, Muse, NemoChonk
+  {
+    const fs::path root = fs::temp_directory_path() / "xen_test_v152_vision_resolvers";
+    fs::remove_all(root);
+    const fs::path mdir = root / "Quant-Pack";
+    const fs::path vdir = root / "Vision-Q8";
+    fs::create_directories(mdir);
+    fs::create_directories(vdir);
+    auto touch = [](const fs::path &fp) { std::ofstream f(fp, std::ios::binary); f << "{}"; };
+    touch(vdir / "vision_config.json");
+    touch(vdir / "vision.safetensors");
+    touch(vdir / "muse_vision_q8g128.safetensors");
+    touch(vdir / "pixtral_vision_q8g128.safetensors");
+
+    // Direct .safetensors file path -> parent dir
+    check(resolve_inkling2_vision_dir(mdir.string(), (vdir / "vision.safetensors").string()) == vdir.string(),
+          "inkling2 resolve_inkling2_vision_dir accepts direct .safetensors file path");
+    check(xenithium::arch::muse::resolve_vision_pack_dir((vdir / "muse_vision_q8g128.safetensors").string(), mdir.string()) == vdir.string(),
+          "muse resolve_vision_pack_dir accepts direct .safetensors file path");
+#ifdef XENITHIUM_HAS_NEMOCHONK
+    check(xenithium::arch::nemochonk::resolve_vision_pack_dir((vdir / "pixtral_vision_q8g128.safetensors").string(), mdir.string()) == vdir.string(),
+          "nemochonk resolve_vision_pack_dir accepts direct .safetensors file path");
+#endif
+
+    // Sibling ../Vision-Q8/ auto-discovery (with and without trailing slash on model_dir)
+    unsetenv("XEN_INKLING2_VISION_MODEL");
+    unsetenv("XEN_VISION_MODEL");
+    unsetenv("XEN_NEMO_VISION_MODEL");
+    check(resolve_inkling2_vision_dir(mdir.string(), "") == vdir.string(),
+          "inkling2 auto-discovers sibling ../Vision-Q8");
+    check(resolve_inkling2_vision_dir(mdir.string() + "/", "") == vdir.string(),
+          "inkling2 auto-discovers sibling ../Vision-Q8 with trailing slash");
+    check(xenithium::arch::muse::resolve_vision_pack_dir("", mdir.string() + "/") == vdir.string(),
+          "muse auto-discovers sibling ../Vision-Q8 with trailing slash");
+#ifdef XENITHIUM_HAS_NEMOCHONK
+    check(xenithium::arch::nemochonk::resolve_vision_pack_dir("", mdir.string() + "/") == vdir.string(),
+          "nemochonk auto-discovers sibling ../Vision-Q8 with trailing slash");
+#endif
+
+    fs::remove_all(root);
   }
 
   std::printf("inkling2-vision-host: %d checks, %d failed\n", g_checks, g_fails);

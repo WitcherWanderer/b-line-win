@@ -440,27 +440,45 @@ util::Image maybe_downscale(const util::Image &img, int64_t max_pixels) {
 
 std::string resolve_inkling2_vision_dir(const std::string &model_dir, const std::string &vision_model) {
   auto has_pack = [](const fs::path &d) {
-    return fs::is_regular_file(d / "vision.safetensors") && fs::is_regular_file(d / "vision_config.json");
+    std::error_code ec;
+    return fs::is_regular_file(d / "vision.safetensors", ec) &&
+           fs::is_regular_file(d / "vision_config.json", ec);
+  };
+  auto normalize_dir = [](const fs::path &p) -> fs::path {
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec) || (!fs::is_directory(p, ec) && p.extension() == ".safetensors")) {
+      const fs::path par = p.parent_path();
+      return par.empty() ? fs::path(".") : par;
+    }
+    return p;
   };
   if (!vision_model.empty()) {
-    fs::path p(vision_model);
-    if (has_pack(p)) return p.string();
+    const fs::path dir = normalize_dir(fs::path(vision_model));
+    if (has_pack(dir)) return dir.string();
     vfail("vision pack not found at --vision-model " + vision_model + " (need vision.safetensors + vision_config.json)");
   }
   if (const char *e = std::getenv("XEN_INKLING2_VISION_MODEL"); e && e[0] != 0) {
-    fs::path p(e);
-    if (has_pack(p)) return p.string();
+    const fs::path dir = normalize_dir(fs::path(e));
+    if (has_pack(dir)) return dir.string();
   }
   if (const char *e = std::getenv("XEN_VISION_MODEL"); e && e[0] != 0) {
-    fs::path p(e);
-    if (has_pack(p)) return p.string();
+    const fs::path dir = normalize_dir(fs::path(e));
+    if (has_pack(dir)) return dir.string();
   }
-  fs::path md(model_dir);
-  for (const fs::path &cand : {md / "vision", md, md.parent_path() / "bline-mini-vision-q8"}) {
+  std::string md_clean = model_dir;
+  while (md_clean.size() > 1 && (md_clean.back() == '/' || md_clean.back() == '\\')) md_clean.pop_back();
+  fs::path md(md_clean);
+  if (md.parent_path().empty()) {
+    std::error_code ec;
+    const fs::path abs_md = fs::absolute(md, ec);
+    if (!ec && !abs_md.empty()) md = abs_md;
+  }
+  for (const fs::path &cand : {md / "vision", md / "Vision-Q8", md,
+                               md.parent_path() / "Vision-Q8", md.parent_path() / "bline-mini-vision-q8"}) {
     if (has_pack(cand)) return cand.string();
   }
   vfail("no Inkling2 vision pack found (checked " + model_dir + "/vision, " + model_dir +
-        ", sibling bline-mini-vision-q8; pass --vision-model <dir>)");
+        "/Vision-Q8, " + model_dir + ", sibling Vision-Q8 & bline-mini-vision-q8; pass --vision-model <dir>)");
 }
 
 // Exact Inkling2ImageProcessor preprocessing:

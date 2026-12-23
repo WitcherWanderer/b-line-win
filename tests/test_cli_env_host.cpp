@@ -9,6 +9,7 @@
 
 #include "../tools/server/options.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
 
 namespace {
 int g_failures = 0;
@@ -22,7 +23,7 @@ int parse_line(const std::vector<const char *> &args, xenithium::serve::Options 
   return xenithium::server_cli::parse(static_cast<int>(argv.size()), argv.data(), o);
 }
 void clear_env() {
-  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_DRAFTER_FEAT_TAP", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
+  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_DRAFTER_FEAT_TAP", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS", "XEN_VISION", "XEN_VISION_CPU", "XEN_MUSE_VISION_CPU", "XEN_VISION_MODEL", "XEN_MUSE_VISION_MODEL", "XEN_MUSE_TP2_ROW", "XEN_MUSE_KV_HOST", "XEN_MUSE_QAT", "XEN_MUSE_QAT_DIR", "XEN_MUSE_QAT_FULL", "XEN_MUSE_QAT_HEAD", "XEN_MUSE_QAT_ONEDNN"})
     unsetenv(k);
 }
 }  // namespace
@@ -159,6 +160,104 @@ int main() {
     expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter-feat-tap", "0"}, o) == -1 && o.drafter_feat_tap == 0 && o.drafter_feat_tap_explicit,
            "CLI --drafter-feat-tap 0 overrides XEN_DRAFTER_FEAT_TAP=1");
   }
+
+  // v1.5.2 UX: auto-enable --vision / --drafter on explicit model path unless explicitly disabled
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision-model", "/tmp/Vision-Q8"}, o) == -1 &&
+               o.vision == 1 && !o.vision_explicit && o.vision_model == "/tmp/Vision-Q8",
+           "--vision-model auto-enables vision=1 when --vision is omitted");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision", "0", "--vision-model", "/tmp/Vision-Q8"}, o) == -1 &&
+               o.vision == 0 && o.vision_explicit,
+           "explicit --vision 0 wins over --vision-model auto-enable");
+  }
+  {
+    clear_env();
+    setenv("XEN_VISION", "0", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision-model", "/tmp/Vision-Q8"}, o) == -1 &&
+               o.vision == 0 && o.vision_explicit,
+           "explicit XEN_VISION=0 wins over --vision-model auto-enable");
+  }
+  {
+    clear_env();
+    setenv("XEN_VISION_CPU", "2", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision", "1"}, o) == 2,
+           "invalid XEN_VISION_CPU=2 exits 2");
+  }
+  {
+    clear_env();
+    setenv("XEN_VISION", "2", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision-model", "/tmp/Vision-Q8"}, o) == 2,
+           "invalid XEN_VISION=2 is not masked by --vision-model auto-enable");
+  }
+  {
+    clear_env();
+    setenv("XEN_VISION_MODEL", "/tmp/Vision-Q8/vision.safetensors", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 &&
+               o.vision == 1 && !o.vision_explicit && o.vision_model == "/tmp/Vision-Q8/vision.safetensors",
+           "XEN_VISION_MODEL auto-enables vision=1 when XEN_VISION is unset");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter-model", "/tmp/dblaze"}, o) == -1 &&
+               o.drafter == 1 && !o.drafter_explicit && o.drafter_model == "/tmp/dblaze",
+           "--drafter-model keeps drafter=1 when --drafter is omitted");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter", "0", "--drafter-model", "/tmp/dblaze"}, o) == -1 &&
+               o.drafter == 0 && o.drafter_explicit,
+           "explicit --drafter 0 wins over --drafter-model");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision", "1"}, o) == -1 &&
+               o.vision_cpu == 0 && !o.vision_cpu_explicit,
+           "--vision 1 without --vision-cpu leaves vision_cpu_explicit=false");
+  }
+  {
+    clear_env();
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision", "1", "--vision-cpu", "0"}, o) == -1 &&
+               o.vision_cpu == 0 && o.vision_cpu_explicit,
+           "explicit --vision-cpu 0 sets vision_cpu_explicit=true");
+  }
+  {
+    clear_env();
+    setenv("XEN_VISION_CPU", "0", 1);
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--vision", "1"}, o) == -1 &&
+               o.vision_cpu == 0 && o.vision_cpu_explicit,
+           "explicit XEN_VISION_CPU=0 sets vision_cpu_explicit=true");
+  }
+  // Smart tight-VRAM CPU vision fallback policy
+  {
+    const auto d_tight = xenithium::serve::decide_vision_cpu_fallback(0, false, 1.2, 2.1);
+    expect(d_tight.use_cpu && d_tight.auto_fallback, "tight VRAM (1.2 < 2.1 GiB) auto-falls back to CPU vision");
+    const auto d_forced = xenithium::serve::decide_vision_cpu_fallback(0, true, 1.2, 2.1);
+    expect(!d_forced.use_cpu && !d_forced.auto_fallback, "explicit --vision-cpu 0 forces GPU even on tight VRAM");
+    const auto d_ok = xenithium::serve::decide_vision_cpu_fallback(0, false, 4.5, 2.1);
+    expect(!d_ok.use_cpu && !d_ok.auto_fallback, "sufficient VRAM (4.5 >= 2.1 GiB) keeps GPU vision");
+    const auto d_cpu = xenithium::serve::decide_vision_cpu_fallback(1, true, 10.0, 2.1);
+    expect(d_cpu.use_cpu && !d_cpu.auto_fallback, "explicit --vision-cpu 1 uses CPU without fallback flag");
+    const auto d_unk = xenithium::serve::decide_vision_cpu_fallback(0, false, -1.0, 2.1);
+    expect(!d_unk.use_cpu && !d_unk.auto_fallback, "unknown VRAM (-1.0) keeps GPU default");
+    const auto d_neg = xenithium::serve::decide_vision_cpu_fallback(-1, false, 10.0, 2.1);
+    expect(!d_neg.use_cpu && !d_neg.auto_fallback, "negative sentinel vision_cpu_opt=-1 does not force CPU");
+  }
+
   clear_env();
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
