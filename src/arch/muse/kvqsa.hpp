@@ -27,6 +27,17 @@ class MuseKvQsa {
   static constexpr int kPageSize = 64;
   static constexpr int kRawRing = 64;
   static constexpr int kMaxDecodeRows = 32;
+  static constexpr int kMaxSegments = 16;
+
+  struct CommitItem {
+    int32_t slot = 0;
+    int32_t row_offset = 0;
+    int32_t n_acc = 0;
+    int32_t n_closed = 0;
+    int64_t p0 = 0;
+    int64_t b_first = 0;
+    const int32_t *path_d = nullptr;
+  };
 
   MuseKvQsa() = default;
   ~MuseKvQsa();
@@ -58,9 +69,21 @@ class MuseKvQsa {
                                          const sycl::ext::oneapi::bfloat16 *xn,
                                          bool is_speculative);
 
+  // Multi-slot decode / verify path (1 <= n_segs <= 16, 1 <= seg_m <= 16, cnt = n_segs * seg_m <= 32):
+  // Batches Q/K projection, per-slot K staging/flushing, Xe2 FP16 XMX DPAS scoring across each segment's
+  // own slot k_blk, 8-way SLM histogram, threshold, mask packing, and page compaction.
+  // 100% SYCL step-graph safe: reads per-segment (pos0, slot) from device-resident seg_rec_d.
+  kernels::GqaTrainedPrefill decode_plan_multi(int card, sycl::queue &q, int gi,
+                                               const int32_t *seg_rec_d, int n_segs, int seg_m,
+                                               const sycl::ext::oneapi::bfloat16 *xn,
+                                               bool is_speculative);
+
   // Commit accepted speculative (chain or tree) path `path_d[0..n_acc-1]` from staged K into k_raw_ring and flush
   // any newly completed 4-token blocks into k_blk for ALL global layers on `card`.
   void commit_accepted(int card, sycl::queue &q, int slot, int64_t p0, const int32_t *path_d, int n_acc);
+
+  // Batched commit across 1..kMaxSegments slots and ALL global layers on `card` in 2 kernel launches total.
+  void commit_accepted_batch(int card, sycl::queue &q, const CommitItem *items, int n_items);
 
   // Fork/copy a slot's block-key cache and seam ring (mirrors EngineModel::copy_global_kv).
   void copy_slot(int card, sycl::queue &q, int dst_slot, int src_slot, int64_t pos_limit);
@@ -81,12 +104,19 @@ class MuseKvQsa {
     float *proj_f = nullptr;          // [rows_max * 640] FP32
     sycl::half *q_h = nullptr;        // [32 * 4 * 128] FP16
     float *scores = nullptr;          // [32 * max_blocks] FP32
-    int32_t *plan_pages = nullptr;    // [2 * max_pages] int32
-    int32_t *plan_counts = nullptr;   // [2] int32
+    int32_t *plan_pages = nullptr;    // [kMaxSegments * max_pages] int32
+    int32_t *plan_counts = nullptr;   // [kMaxSegments] int32
     uint16_t *plan_masks = nullptr;   // [32 * max_pages] uint16
-    uint32_t *page_used = nullptr;    // [2 * max_pages] uint32
+    uint32_t *page_used = nullptr;    // [kMaxSegments * max_pages] uint32
     uint32_t *global_hist = nullptr;  // [32 * 256] uint32 fused score histogram
     uint32_t *thresh_meta = nullptr;  // [32 * 3] uint32 (thresh8, tie_budget, tie_counter)
+    // Device pointer tables & commit staging for 2-kernel batched multi-slot commit across all global layers
+    float **k_stage_ptrs = nullptr;      // [n_global]
+    float **k_ring_ptrs = nullptr;       // [n_global]
+    sycl::half **k_blk_ptrs = nullptr;   // [n_global]
+    float **norms_ptrs = nullptr;        // [n_global]
+    CommitItem *commit_h = nullptr;      // [kMaxSegments] pinned host
+    CommitItem *commit_d = nullptr;      // [kMaxSegments] device
   };
 
   int hidden_ = 0;

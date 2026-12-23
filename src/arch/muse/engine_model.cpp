@@ -283,8 +283,8 @@ struct EngineModel::Impl {
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
   };
-  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active)
-  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool>;
+  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
+  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
   std::map<StepGraphKey, StepGraphEntry> step_graphs;
   bool graphs_on = true;
   bool graphs_logged = false;
@@ -2203,7 +2203,10 @@ struct EngineModel::Impl {
     auto sync_q = [&](int c) { fab.compute(static_cast<size_t>(c)).wait(); };
     auto t_step0 = now(), t0 = t_step0;
     const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
-    const bool use_graph = sp.decode_head && graphs_on && !kvqsa && rows <= head_rows &&
+    static const bool kvqsa_graphs = [] { const char *e = std::getenv("XEN_MUSE_KVQSA_GRAPHS"); return !e || std::string(e) != "0"; }();
+    const bool use_graph = sp.decode_head && graphs_on &&
+                           (!kvqsa || (kvqsa_graphs && rows <= MuseKvQsa::kMaxDecodeRows && sp.n_segs <= MuseKvQsa::kMaxSegments)) &&
+                           rows <= head_rows &&
                            (!graft_on || rows <= graft->max_rows()) && !rs && !do_p && !debug && !mix_on &&
                            (!sp.img_spans || sp.img_spans->empty()) &&
                            (sp.multi_slot || pos0_single > 0);
@@ -2653,9 +2656,21 @@ struct EngineModel::Impl {
           if (sp.multi_slot) {
             gc.pages = pt_base;
             gc.slot_pages = spg;
+            kernels::GqaTrainedPrefill qplan{};
+            const kernels::GqaTrainedPrefill *qplan_ptr = nullptr;
+            if (!local && kvqsa && !rs && sp.n_segs <= MuseKvQsa::kMaxSegments && cnt <= MuseKvQsa::kMaxDecodeRows) {
+              const int gi = kvqsa->global_index(l);
+              if (gi >= 0) {
+                auto tq0 = now();
+                qplan = kvqsa->decode_plan_multi(c, q, gi, S.seg_rec_d, sp.n_segs, sp.seg_m, S.xn, sp.is_verify);
+                qplan_ptr = &qplan;
+                if (do_p) { q.wait(); PA.kvqsa_ms += ms(tq0, now()); t0 = now(); }
+              }
+            }
             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
-                                      sp.is_tree ? S.seg_rec_d : nullptr, S.seg_rec_d, sp.seg_m);
+                                      sp.is_tree ? S.seg_rec_d : nullptr, S.seg_rec_d, sp.seg_m,
+                                      nullptr, nullptr, qplan_ptr);
           } else {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
@@ -2928,7 +2943,7 @@ struct EngineModel::Impl {
     }
     };
     if (use_graph) {
-      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on};
+      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on, sp.is_verify};
       auto git = step_graphs.find(gkey);
       step_graph_new = git == step_graphs.end();
       bool replayed = false;
@@ -2967,8 +2982,8 @@ struct EngineModel::Impl {
           rec_ok = true;
           if (!graphs_logged) {
             graphs_logged = true;
-            std::fprintf(stderr, "muse: SYCL step graph recorded (segs=%dx%d, C=%d, tree=%d, qat=%d, ms=%d, graft=%d)\n",
-                         sp.n_segs, sp.seg_m, C, static_cast<int>(sp.is_tree), static_cast<int>(qat_used(rows)), static_cast<int>(sp.multi_slot), static_cast<int>(graft_on));
+            std::fprintf(stderr, "muse: SYCL step graph recorded (segs=%dx%d, C=%d, tree=%d, qat=%d, ms=%d, graft=%d, qsa=%d)\n",
+                         sp.n_segs, sp.seg_m, C, static_cast<int>(sp.is_tree), static_cast<int>(qat_used(rows)), static_cast<int>(sp.multi_slot), static_cast<int>(graft_on), static_cast<int>(kvqsa != nullptr));
           }
         } catch (const std::exception &ex) {
           for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
@@ -3653,6 +3668,11 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     const int slot = impl_->verify_slots[0];
     const int64_t p0 = impl_->verify_p0s[0];
     if (x.n < 1 || x.n > R || !x.next) fail("accept: rows/keep");
+    if (impl_->kvqsa && R <= MuseKvQsa::kMaxDecodeRows) {
+      for (int c = 0; c < impl_->C; ++c) {
+        impl_->kvqsa->commit_accepted(c, impl_->fab.compute(static_cast<size_t>(c)), slot, p0, nullptr, x.n);
+      }
+    }
     impl_->pos[static_cast<size_t>(slot)] = p0 + x.n;
     if (impl_->graft) impl_->graft->commit_verify(slot, x.n - 1);
     std::vector<std::vector<int32_t>> out(1);
@@ -3701,6 +3721,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
   int feat_map[arch::DFlash::kRows] = {};
   for (int r = 0; r < stage_n; ++r) feat_map[r] = r;
   bool any_off_chain = false;
+  std::array<bool, MuseKvQsa::kMaxSegments> off_chain_qsa_arr{};
   const int KVHl = impl_->kv_heads_local();
   for (int i = 0; i < N; ++i) {
     const SpecAccept &x = a[static_cast<size_t>(i)];
@@ -3745,17 +3766,27 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
         for (int r = 0; r < ctx_R; ++r) feat_map[i * ctx_R + r] = i * R + x.path[std::min(r, x.n - 1)];
       }
     }
-    if (impl_->kvqsa && N == 1 && R <= MuseKvQsa::kMaxDecodeRows) {
-      for (int c = 0; c < impl_->C; ++c) {
-        auto &S = impl_->cs[static_cast<size_t>(c)];
-        sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
-        impl_->kvqsa->commit_accepted(c, qc, slot, p0, off_chain_qsa ? (S.path_d + static_cast<size_t>(i) * 16) : nullptr, x.n);
-      }
-    }
+    if (i < MuseKvQsa::kMaxSegments) off_chain_qsa_arr[static_cast<size_t>(i)] = off_chain_qsa;
     impl_->pos[static_cast<size_t>(slot)] = p0 + x.n;
     if (impl_->graft) {
       const int accepted_node = x.path ? x.path[x.n - 1] : (x.n - 1);
       impl_->graft->commit_verify(slot, accepted_node);
+    }
+  }
+  if (impl_->kvqsa && N >= 1 && N <= MuseKvQsa::kMaxSegments && total_R <= MuseKvQsa::kMaxDecodeRows) {
+    for (int c = 0; c < impl_->C; ++c) {
+      auto &S = impl_->cs[static_cast<size_t>(c)];
+      sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+      std::array<MuseKvQsa::CommitItem, MuseKvQsa::kMaxSegments> items{};
+      for (int i = 0; i < N; ++i) {
+        auto &ci = items[static_cast<size_t>(i)];
+        ci.slot = impl_->verify_slots[static_cast<size_t>(i)];
+        ci.row_offset = i * R;
+        ci.n_acc = a[static_cast<size_t>(i)].n;
+        ci.p0 = impl_->verify_p0s[static_cast<size_t>(i)];
+        ci.path_d = off_chain_qsa_arr[static_cast<size_t>(i)] ? (S.path_d + static_cast<size_t>(i) * 16) : nullptr;
+      }
+      impl_->kvqsa->commit_accepted_batch(c, qc, items.data(), N);
     }
   }
   if (any_off_chain) {
