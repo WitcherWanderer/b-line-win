@@ -91,9 +91,11 @@ class CausalUtf8Bridge {
   uint64_t total_committed_bytes_ = 0;
 };
 
-// Tree-aware speculative verification batch for rows = 1..16 (chain or wide tree).
+// Tree-aware speculative verification batch for rows = 1..512 (chain, wide tree, copy-lookup, or multi-slot).
 // Each node `r` clones its suffix state from exact `parents[r]` (-1 = base slot state, else 0 <= parent < r).
 struct TreeBridgeBatch {
+  static constexpr size_t kMaxRows = 512u;
+
   std::vector<CausalUtf8Bridge> node_states;
   std::vector<BridgeStepResult> results;
 

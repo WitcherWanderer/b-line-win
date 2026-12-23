@@ -14,6 +14,7 @@
 #include "engram_graft/graft_adapter.hpp"
 #include "engram_graft/graft_plan.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include <cstdio>
 #include <filesystem>
 #include "gdp.hpp"
@@ -135,9 +136,12 @@ public:
       if (!gqs.empty()) {
         const auto layout = model_.is_tp() ? engram_graft::StreamLayout::Planar
                                            : engram_graft::StreamLayout::Interleaved;
+        const int graft_max_rows = std::min(
+            kernels::kMaxShape,
+            std::max({64, model_.max_rows(), o.copy_lookup ? 128 : 64}));
         engram_layer_ = std::make_unique<engram_graft::GraftLayer>(
             gqs, ad, std::move(store), std::move(hasher),
-            std::max(64, model_.max_rows()), /*hc_streams=*/3,
+            graft_max_rows, /*hc_streams=*/3,
             static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
             layout, std::move(donor_tok));
         model_.set_engram_graft(engram_layer_.get());

@@ -2202,10 +2202,11 @@ struct EngineModel::Impl {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     auto sync_q = [&](int c) { fab.compute(static_cast<size_t>(c)).wait(); };
     auto t_step0 = now(), t0 = t_step0;
-    const bool use_graph = sp.decode_head && graphs_on && !kvqsa && rows <= head_rows && !rs && !do_p && !debug && !mix_on &&
+    const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
+    const bool use_graph = sp.decode_head && graphs_on && !kvqsa && rows <= head_rows &&
+                           (!graft_on || rows <= graft->max_rows()) && !rs && !do_p && !debug && !mix_on &&
                            (!sp.img_spans || sp.img_spans->empty()) &&
                            (sp.multi_slot || pos0_single > 0);
-    const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
     for (int c = 0; c < C; ++c) {
       CardState &S = cs[static_cast<size_t>(c)];
       const int r0 = rs ? (c == 0 ? 0 : rows / 2) : 0;

@@ -272,8 +272,8 @@ TreeBridgeBatch TreeBridgeBatch::evaluate(const CausalUtf8Bridge &base_state,
                                           std::span<const int32_t> parents) {
   if (token_bytes_per_row.size() != parents.size())
     throw std::invalid_argument("engram_graft: TreeBridgeBatch token/parent size mismatch");
-  if (token_bytes_per_row.size() > 64u)
-    throw std::invalid_argument("engram_graft: TreeBridgeBatch exceeds 64 verify rows");
+  if (token_bytes_per_row.size() > kMaxRows)
+    throw std::invalid_argument("engram_graft: TreeBridgeBatch exceeds 512 verify rows");
   TreeBridgeBatch out;
   const size_t n = token_bytes_per_row.size();
   out.node_states.reserve(n);

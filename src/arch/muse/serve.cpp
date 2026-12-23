@@ -15,6 +15,7 @@
 #include "engram_graft/graft_adapter.hpp"
 #include "engram_graft/graft_plan.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -152,9 +153,12 @@ class Backend final : public serve::Backend {
       std::vector<sycl::queue *> gqs;
       gqs.reserve(static_cast<size_t>(o.tp));
       for (int c = 0; c < o.tp; ++c) gqs.push_back(&fab_->compute(static_cast<size_t>(c)));
+      const int graft_max_rows = std::min(
+          kernels::kMaxShape,
+          std::max({64, o.drafter_tree_wide + 1, step_rows_env(), eo.copy_lookup ? 128 : 64}));
       engram_layer_ = std::make_unique<engram_graft::GraftLayer>(
           gqs, ad, std::move(store), std::move(hasher),
-          std::max(64, o.drafter_tree_wide + 1), /*hc_streams=*/1,
+          graft_max_rows, /*hc_streams=*/1,
           static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
           engram_graft::StreamLayout::Planar, std::move(donor_tok));
       std::fprintf(stderr,

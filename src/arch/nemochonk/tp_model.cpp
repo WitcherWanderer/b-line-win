@@ -9664,7 +9664,8 @@ public:
           bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
         }
       }
-      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_;
+      const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
+      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
 
       if (engram_graft_) {
         std::vector<const int *> seg_parents(static_cast<size_t>(n_seqs), nullptr);
@@ -9846,7 +9847,8 @@ public:
     }
     stage_tokens_host(s.tokens, s.rows);
     const bool boundary = (p0 < kDsaTop && p0 + s.rows > kDsaTop);
-    const bool try_graph = graphs_on_ && !verify_used_host_tape_ && !boundary;
+    const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || s.rows <= engram_graft_->max_rows());
+    const bool try_graph = graphs_on_ && !verify_used_host_tape_ && !boundary && graft_fits;
     const int32_t cur_pos = static_cast<int32_t>(p0);
     const int sparse = (p0 >= kDsaTop) ? 1 : 0;
     const int bucket = sparse ? idx_bucket_for(p0 + s.rows - 1, ctx_) : 0;

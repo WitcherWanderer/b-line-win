@@ -251,6 +251,85 @@ void test_tree_clone_rollback_and_snapshots() {
   check(threw, "corrupted snapshot magic rejected");
 }
 
+void test_tree_bridge_wide_copy_lookup_96_256_and_cap512() {
+  EG::CausalUtf8Bridge base(256);
+  (void)base.step("The quick brown fox ");
+
+  // 96-row linear chain (exact Muse copy_max_rows=96 copy-lookup verify batch)
+  {
+    constexpr size_t kRows = 96;
+    std::vector<std::string> pieces(kRows, "ab ");
+    std::vector<std::string_view> views(kRows);
+    std::vector<int32_t> parents(kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+      views[r] = pieces[r];
+      parents[r] = (r == 0) ? -1 : static_cast<int32_t>(r - 1);
+    }
+    const EG::TreeBridgeBatch b96 = EG::TreeBridgeBatch::evaluate(base, views, parents);
+    check(b96.node_states.size() == kRows && b96.results.size() == kRows && b96.results[kRows - 1].valid_commit,
+          "TreeBridgeBatch evaluates 96-row copy-lookup verify chain cleanly");
+    EG::CausalUtf8Bridge committed = base.clone();
+    b96.commit_leaf(committed, static_cast<int32_t>(kRows - 1));
+    EG::CausalUtf8Bridge oracle = base.clone();
+    for (size_t r = 0; r < kRows; ++r) (void)oracle.step(pieces[r]);
+    check(committed.committed_view() == oracle.committed_view(),
+          "TreeBridgeBatch 96-row commit_leaf matches linear replay oracle");
+  }
+
+  // 256-row wide tree verify batch (multi-slot / future wide copy-lookup)
+  {
+    constexpr size_t kRows = 256;
+    std::vector<std::string_view> views(kRows, "x");
+    std::vector<int32_t> parents(kRows);
+    for (size_t r = 0; r < kRows; ++r) parents[r] = (r == 0) ? -1 : static_cast<int32_t>((r - 1) / 2);
+    const EG::TreeBridgeBatch b256 = EG::TreeBridgeBatch::evaluate(base, views, parents);
+    check(b256.node_states.size() == kRows && b256.results[kRows - 1].valid_commit,
+          "TreeBridgeBatch evaluates 256-row binary tree cleanly");
+  }
+
+  // 512-row boundary succeeds; 513-row exceeds kMaxRows and throws
+  {
+    std::vector<std::string_view> v512(EG::TreeBridgeBatch::kMaxRows, "a");
+    std::vector<int32_t> p512(EG::TreeBridgeBatch::kMaxRows);
+    for (size_t r = 0; r < p512.size(); ++r) p512[r] = (r == 0) ? -1 : static_cast<int32_t>(r - 1);
+    const EG::TreeBridgeBatch b512 = EG::TreeBridgeBatch::evaluate(base, v512, p512);
+    check(b512.node_states.size() == EG::TreeBridgeBatch::kMaxRows,
+          "TreeBridgeBatch accepts exact kMaxRows=512 rows");
+
+    std::vector<std::string_view> v513(EG::TreeBridgeBatch::kMaxRows + 1, "a");
+    std::vector<int32_t> p513(EG::TreeBridgeBatch::kMaxRows + 1, -1);
+    bool threw = false;
+    try {
+      (void)EG::TreeBridgeBatch::evaluate(base, v513, p513);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    check(threw, "TreeBridgeBatch rejects >512 rows with std::invalid_argument");
+  }
+
+  // GraftSlotTracker::prepare_verify_segments + prepare_verify_windows at 96 and 256 rows (no-throw + exact row counts)
+  {
+    EG::GraftSlotTracker tr;
+    tr.init_slots(4, 0);
+    std::vector<int32_t> toks96(96, 1);
+    const int sl1[1] = {0};
+    const int ln96[1] = {96};
+    const int *pr1[1] = {nullptr};
+    std::vector<int64_t> ids;
+    std::vector<uint8_t> valid;
+    std::vector<std::string> wins;
+    tr.prepare_verify_segments(sl1, ln96, toks96.data(), pr1, ids, valid, /*skip_hash=*/true);
+    check(valid.size() == 96u, "GraftSlotTracker prepare_verify_segments handles 96-row copy-lookup verify");
+    tr.prepare_verify_windows(sl1, ln96, toks96.data(), pr1, wins, valid);
+    check(wins.size() == 96u && valid.size() == 96u, "GraftSlotTracker prepare_verify_windows handles 96-row copy-lookup verify");
+
+    std::vector<int32_t> toks256(256, 1);
+    const int ln256[1] = {256};
+    tr.prepare_verify_segments(sl1, ln256, toks256.data(), pr1, ids, valid, /*skip_hash=*/true);
+    check(valid.size() == 256u, "GraftSlotTracker prepare_verify_segments handles 256-row verify batch");
+  }
+}
+
 void test_100k_utf8_fuzz() {
   std::mt19937 rng(0xB11E15u);
   EG::CausalUtf8Bridge br(256);
@@ -941,6 +1020,7 @@ int main() {
     test_utf8_holdback_and_trim();
     test_tree_clone_rollback_and_snapshots();
     test_100k_utf8_fuzz();
+    test_tree_bridge_wide_copy_lookup_96_256_and_cap512();
     test_canonicalizer_and_layer1_hasher();
     test_layer1_plan_and_row_store(tmp);
     test_adapter_load_bypass_and_spill_tag(tmp);
