@@ -9,6 +9,13 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 enum class KvMode : uint8_t { int8 = 0, int4 = 1 };
 
+// Device-resident sparse top-K 4-token block plan for Inkling-2 global visits (value-captured in SYCL graphs).
+struct QsaPlan {
+  const int32_t *blocks = nullptr;  // [rows, pitch] selected prior 4-token block indices
+  const int32_t *counts = nullptr;  // [rows] number of selected blocks (< 0 => dense fallback)
+  int pitch = 0;
+};
+
 // Write K/V [rows, kv_heads, head_dim] bf16 into KV cache at positions [pos0, pos0 + rows).
 // For local visits (ring_cap == 1024): slot index is (pos % ring_cap).
 // For global visits (ring_cap == max_seq): slot index is pos.
@@ -33,6 +40,6 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
                                 const int32_t *parent_dev,
                                 bf16 *out, float *split_buf, int max_splits,
                                 int rows, int heads, int kv_heads, int head_dim, int rel_extent,
-                                int pos0, int cap, bool is_local, KvMode kv_mode, const int32_t *pos0_dev = nullptr, int gate_stride = 0, int gate_col_off = 0, int force_nsplit = 0);
+                                int pos0, int cap, bool is_local, KvMode kv_mode, const int32_t *pos0_dev = nullptr, int gate_stride = 0, int gate_col_off = 0, int force_nsplit = 0, const QsaPlan *qsa = nullptr);
 
 }  // namespace xenithium::arch::inkling2

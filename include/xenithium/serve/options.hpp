@@ -174,7 +174,8 @@ struct Options {
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
   int copy_lookup = 0;  // lossless suffix/n-gram context copy lookup (0 = off, 1 = on; --copy-lookup / XEN_MUSE_COPY_LOOKUP)
-  std::string qsa_model;  // opt-in distilled KVQSA 13-global indexer safetensors (--qsa-model / XEN_MUSE_QSA_MODEL)
+  std::string qsa_model;  // opt-in distilled KVQSA global indexer safetensors (--qsa-model / XEN_MUSE_QSA_MODEL / XEN_QSA_MODEL)
+  std::string selfspec_lora;  // opt-in 1-Loop Self-Speculative LoRA adapter dir/file (--selfspec-lora / XEN_SELFSPEC_LORA; inkling2)
   int qsa_topk = 512;     // selected 4-token blocks per global layer (--qsa-topk / XEN_MUSE_QSA_TOPK, 64..2048)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 

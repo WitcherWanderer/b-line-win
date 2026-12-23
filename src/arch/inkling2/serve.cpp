@@ -32,6 +32,19 @@ void check_options(const serve::Options &o) {
         !std::filesystem::exists(o.drafter_model + "/mtp.safetensors"))
       throw serve::OptionError("inkling2 --drafter-model directory missing dflare.safetensors/mtp.safetensors: " + o.drafter_model);
   }
+  if (!o.qsa_model.empty()) {
+    if (!std::filesystem::exists(o.qsa_model))
+      throw serve::OptionError("inkling2 --qsa-model does not exist: " + o.qsa_model);
+    if (o.qsa_topk < 64 || o.qsa_topk > 2048)
+      throw serve::OptionError("inkling2 --qsa-topk must be 64..2048");
+  }
+  if (!o.selfspec_lora.empty()) {
+    if (!std::filesystem::exists(o.selfspec_lora))
+      throw serve::OptionError("inkling2 --selfspec-lora does not exist: " + o.selfspec_lora);
+    if (std::filesystem::is_directory(o.selfspec_lora) &&
+        !std::filesystem::exists(o.selfspec_lora + "/adapter_model.safetensors"))
+      throw serve::OptionError("inkling2 --selfspec-lora directory missing adapter_model.safetensors: " + o.selfspec_lora);
+  }
   if (!o.engram_graft.empty()) {
     try {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
@@ -79,6 +92,9 @@ ModelOptions make_opts(const serve::Options &o) {
   const int req_d = (o.drafter_depth > 0) ? o.drafter_depth : ((o.drafter_wide_explicit && o.drafter_wide > 0) ? o.drafter_wide : 5);
   mo.drafter_depth = std::clamp(req_d, 1, 7);
   mo.drafter_int4 = (o.drafter_int4 != 0);
+  mo.qsa_model = o.qsa_model;
+  mo.qsa_topk = o.qsa_topk;
+  mo.selfspec_lora = o.selfspec_lora;
   mo.copy_lookup = (o.copy_lookup != 0);
   mo.graphs = (o.graphs != 0);
   mo.card = o.card;

@@ -432,6 +432,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--copy-lookup", "0|1", i32(o.copy_lookup)},
       {"--qsa-model", "PATH", str(o.qsa_model)},
       {"--qsa-topk", "64..2048", i32(o.qsa_topk)},
+      {"--selfspec-lora", "PATH", str(o.selfspec_lora)},
       {"--conf-rows", "0|1", i32(o.conf_rows)},
       // adapters
       {"--lora", "DIR", str(o.lora)},
@@ -839,8 +840,12 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
     if (!given("--copy-lookup"))
       if (const char *v = std::getenv("XEN_MUSE_COPY_LOOKUP"); v && v[0] != '\0') o.copy_lookup = bit(v);
-    if (!given("--qsa-model"))
-      if (const char *v = std::getenv("XEN_MUSE_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;
+    if (!given("--qsa-model")) {
+      if (const char *v = std::getenv("XEN_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;
+      else if (const char *v = std::getenv("XEN_MUSE_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;
+    }
+    if (!given("--selfspec-lora"))
+      if (const char *v = std::getenv("XEN_SELFSPEC_LORA"); v && v[0] != '\0') o.selfspec_lora = v;
     if (!given("--qsa-topk"))
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
     if (!given("--vision"))

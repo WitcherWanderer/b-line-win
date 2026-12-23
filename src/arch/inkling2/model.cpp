@@ -4,6 +4,8 @@
 #include "attn_kernels.hpp"
 #include "dflare.hpp"
 #include "gpu_sample.hpp"
+#include "kvqsa.hpp"
+#include "selfspec_lora.hpp"
 #include "kernels.hpp"
 #include "moe_iq_kernels.hpp"
 #include "moe_kernels.hpp"
@@ -312,6 +314,22 @@ struct Model::Impl {
     bf16 *sconv_ver_slab = nullptr;   // [visits * max_rows_cap * (2*KVD + 2*H)]
     size_t sconv_hist_elems = 0;
     std::vector<VisitState> vs;  // 48 visits
+    // Self-Speculative LoRA local-KV ring snapshot (20 draft-touched local visits x 16 tokens = ~0.68 MiB)
+    uint8_t *ss_kq_snap = nullptr;
+    uint8_t *ss_vq_snap = nullptr;
+    sycl::half *ss_ks_snap = nullptr;
+    sycl::half *ss_vs_snap = nullptr;
+    void **ss_kq_ptrs = nullptr;
+    void **ss_vq_ptrs = nullptr;
+    sycl::half **ss_ks_ptrs = nullptr;
+    sycl::half **ss_vs_ptrs = nullptr;
+    int ss_snap_pos0 = 0;
+    int ss_snap_n = 0;
+    // Prelude L0..5 cache for 42-visit verify reuse
+    bool prelude_valid = false;
+    bool verify_used_prelude = false;
+    int prelude_pos0 = 0;
+    std::vector<int32_t> prelude_tokens;
   };
   std::vector<SlotState> slot_st;
 
@@ -386,6 +404,26 @@ struct Model::Impl {
   int coda_visit_idx = 42;
   int coda_num_blocks = 3;
   std::unique_ptr<DFlare> dflare;
+  std::unique_ptr<InklingKvQsa> kvqsa;
+  std::unique_ptr<SelfSpecLoRA> selfspec_lora;
+  bool selfspec_prelude_reuse = true;
+  bf16 *d_pre_stack0 = nullptr;  // [max_rows_cap, H] cached Prelude d_stack[0]
+  bf16 *d_pre_stack1 = nullptr;  // [max_rows_cap, H] cached Prelude d_stack[1]
+  bf16 *d_ss_pre_k = nullptr;    // [6, KVD] 1-row staging for Prelude sconv_ver
+  bf16 *d_ss_pre_v = nullptr;    // [6, KVD]
+  bf16 *d_ss_pre_attn = nullptr; // [6, H]
+  bf16 *d_ss_pre_mlp = nullptr;  // [6, H]
+  int32_t *d_pre_row = nullptr;  // [1] >=0 saves Prelude row in-graph, <0 skips
+  // Draft 1-loop graphs (key: slot, loc_sp, glob_sp) and 42-visit verify graphs (key: slot, rows, loc_sp, glob_sp)
+  using DraftGKey = std::tuple<int, int, int>;
+  std::map<DraftGKey, ExecGraph> draft_graphs;
+  using CoreGKey = std::tuple<int, int, int, int>;
+  std::map<CoreGKey, ExecGraph> core_verify_graphs;
+  // Indices of the 20 local visits touched during 1-loop drafting (v=0..4, 6..10, 12..16, 42..46)
+  static constexpr int kDraftLocalVisits = 20;
+  inline static constexpr int kDraftLocalIdx[kDraftLocalVisits] = {
+      0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 42, 43, 44, 45, 46};
+  static constexpr int kPreludeLocalCount = 5;  // v = 0..4
   int last_rows = 0;
   std::vector<int> last_slots;
   std::vector<int> last_seg_rows;
@@ -791,20 +829,39 @@ struct Model::Impl {
     for (int i = cfg.core_end; i < cfg.layers; ++i) visits.push_back({i, 0, cfg.is_local(i)});
     coda_num_blocks = (cfg.core_end + cfg.attn_res_block - 1) / cfg.attn_res_block;
 
-    // 5. Optional native DFlare drafter (loaded BEFORE KV fit so PR #90 accounts for its VRAM!)
-    std::string df_path = opt.drafter_file;
-    if (df_path.empty() && opt.drafter != 0) {
-      const std::string p1 = opt.model_dir + "/mtp/dflare.safetensors";
-      const std::string p2 = opt.model_dir + "/mtp.safetensors";
-      if (std::filesystem::exists(p1)) df_path = p1;
-      else if (std::filesystem::exists(p2)) df_path = p2;
+    // 5. Optional Self-Speculative LoRA (31 MB Q8) OR native DFlare drafter (loaded BEFORE KV fit!)
+    if (!opt.selfspec_lora.empty() && opt.drafter != 0) {
+      selfspec_lora = SelfSpecLoRA::load(opt.selfspec_lora, cfg, q);
+      selfspec_prelude_reuse = env_flag("XEN_SELFSPEC_PRELUDE_REUSE", true);
+      std::fprintf(stderr,
+                   "inkling2: 1-Loop Self-Speculative LoRA loaded (%s, %.2f MiB Q8, max_draft=%d, conf_tau=%.2f, cum_tau=%.2f, prelude_reuse=%d)\n",
+                   opt.selfspec_lora.c_str(), static_cast<double>(selfspec_lora->vram_bytes()) / 1048576.0,
+                   selfspec_lora->default_max_draft(), selfspec_lora->conf_tau(), selfspec_lora->cum_tau(),
+                   selfspec_prelude_reuse ? 1 : 0);
+    } else {
+      std::string df_path = opt.drafter_file;
+      if (df_path.empty() && opt.drafter != 0) {
+        const std::string p1 = opt.model_dir + "/mtp/dflare.safetensors";
+        const std::string p2 = opt.model_dir + "/mtp.safetensors";
+        if (std::filesystem::exists(p1)) df_path = p1;
+        else if (std::filesystem::exists(p2)) df_path = p2;
+      }
+      if (!df_path.empty() && opt.drafter != 0 && cfg.mtp.present) {
+        dflare = std::make_unique<DFlare>(q, cfg, df_path, emb_q8, embed_norm, unembed_bf16, lm_head,
+                                          opt.slots, opt.context, opt.drafter_int4, stream_l2);
+        std::fprintf(stderr, "inkling2: native DFlare drafter loaded (%s, depth=%d, weights=%s, shared_lm_head=1)\n",
+                     df_path.c_str(), std::min(opt.drafter_depth, dflare->max_depth()),
+                     opt.drafter_int4 ? "int4-w4g128" : "int8");
+      }
     }
-    if (!df_path.empty() && opt.drafter != 0 && cfg.mtp.present) {
-      dflare = std::make_unique<DFlare>(q, cfg, df_path, emb_q8, embed_norm, unembed_bf16, lm_head,
-                                        opt.slots, opt.context, opt.drafter_int4, stream_l2);
-      std::fprintf(stderr, "inkling2: native DFlare drafter loaded (%s, depth=%d, weights=%s, shared_lm_head=1)\n",
-                   df_path.c_str(), std::min(opt.drafter_depth, dflare->max_depth()),
-                   opt.drafter_int4 ? "int4-w4g128" : "int8");
+    if (!opt.qsa_model.empty()) {
+      const char *me = std::getenv("XEN_INKLING2_QSA_MIN_POS");
+      const int min_sp = (me && me[0] != '\0') ? std::atoi(me) : 2048;
+      kvqsa = InklingKvQsa::load(opt.qsa_model, cfg, q, opt.context, opt.slots, max_b, opt.qsa_topk, min_sp);
+      std::fprintf(stderr,
+                   "inkling2: KVQSA active (8 global visits, top_k=%d blocks, min_pos=%d, %.1f MiB VRAM, file=%s)\n",
+                   kvqsa->top_k_blocks(), kvqsa->min_sparse_pos(),
+                   static_cast<double>(kvqsa->vram_bytes()) / 1048576.0, opt.qsa_model.c_str());
     }
     unembed_bf16.clear();
     unembed_bf16.shrink_to_fit();
@@ -910,6 +967,40 @@ struct Model::Impl {
         vs.attn_ver = vb + static_cast<size_t>(max_rows_cap) * (2 * KVD);
         vs.mlp_ver = vb + static_cast<size_t>(max_rows_cap) * (2 * KVD + H);
       }
+      if (selfspec_lora) {
+        const size_t q_snap_bytes = static_cast<size_t>(kDraftLocalVisits) * max_rows_cap * cfg.kv_heads * q_bytes_per_tok_head;
+        const size_t s_snap_elems = static_cast<size_t>(kDraftLocalVisits) * max_rows_cap * cfg.kv_heads * s_elems_per_tok_head;
+        ss.ss_kq_snap = dev_alloc<uint8_t>(q_snap_bytes);
+        ss.ss_vq_snap = dev_alloc<uint8_t>(q_snap_bytes);
+        ss.ss_ks_snap = dev_alloc<sycl::half>(s_snap_elems);
+        ss.ss_vs_snap = dev_alloc<sycl::half>(s_snap_elems);
+        void *hkq[kDraftLocalVisits], *hvq[kDraftLocalVisits];
+        sycl::half *hks[kDraftLocalVisits], *hvs[kDraftLocalVisits];
+        for (int li = 0; li < kDraftLocalVisits; ++li) {
+          const auto &vs = ss.vs[kDraftLocalIdx[li]];
+          hkq[li] = vs.k_q;
+          hvq[li] = vs.v_q;
+          hks[li] = vs.k_s;
+          hvs[li] = vs.v_s;
+        }
+        ss.ss_kq_ptrs = dev_alloc<void *>(kDraftLocalVisits);
+        ss.ss_vq_ptrs = dev_alloc<void *>(kDraftLocalVisits);
+        ss.ss_ks_ptrs = dev_alloc<sycl::half *>(kDraftLocalVisits);
+        ss.ss_vs_ptrs = dev_alloc<sycl::half *>(kDraftLocalVisits);
+        q.memcpy(ss.ss_kq_ptrs, hkq, sizeof(hkq));
+        q.memcpy(ss.ss_vq_ptrs, hvq, sizeof(hvq));
+        q.memcpy(ss.ss_ks_ptrs, hks, sizeof(hks));
+        q.memcpy(ss.ss_vs_ptrs, hvs, sizeof(hvs));
+      }
+    }
+    if (selfspec_lora) {
+      d_pre_stack0 = dev_alloc<bf16>(static_cast<size_t>(max_rows_cap) * H);
+      d_pre_stack1 = dev_alloc<bf16>(static_cast<size_t>(max_rows_cap) * H);
+      d_ss_pre_k = dev_alloc<bf16>(static_cast<size_t>(cfg.core_start) * KVD);
+      d_ss_pre_v = dev_alloc<bf16>(static_cast<size_t>(cfg.core_start) * KVD);
+      d_ss_pre_attn = dev_alloc<bf16>(static_cast<size_t>(cfg.core_start) * H);
+      d_ss_pre_mlp = dev_alloc<bf16>(static_cast<size_t>(cfg.core_start) * H);
+      d_pre_row = dev_alloc<int32_t>(1);
     }
     q.wait();
     int n_nv = 0, n_mx = 0, n_iq3 = 0, n_iq2 = 0;
@@ -930,7 +1021,11 @@ struct Model::Impl {
     ms_graphs.clear();
     graft_graphs.clear();
     ms_graft_graphs.clear();
+    draft_graphs.clear();
+    core_verify_graphs.clear();
     dflare.reset();
+    kvqsa.reset();
+    selfspec_lora.reset();
     moe_sc.destroy(q);
     sampler.destroy(q);
     for (void *p : allocs) sycl::free(p, q);
@@ -1122,11 +1217,24 @@ struct Model::Impl {
 
       mark(t_attn, [&] {
         const int fsp = lw.is_local ? loc_sp : glob_sp;
+        QsaPlan qplan{};
+        const QsaPlan *qplan_ptr = nullptr;
+        if (!lw.is_local && kvqsa) {
+          const int gi = InklingKvQsa::global_index_of(i, pass_idx);
+          if (gi >= 0) {
+            if (rows > InklingKvQsa::kMaxDecodeRows || !pos0_dev) {
+              kvqsa->prefill_keys(gi, slot, pos0, rows, x_k);
+            } else {
+              qplan = kvqsa->decode_plan(gi, slot, pos0_dev, rows, x_q, x_k, save_ver_sconv);
+              qplan_ptr = &qplan;
+            }
+          }
+        }
         k_inkling_attention(q, d_q_ready, d_rel_logits, d_qg_f, d_sink_f,
                             vs.k_q, vs.k_s, vs.v_q, vs.v_s, parent_dev,
                             d_attn_ctx, d_attn_split, max_splits,
                             rows, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rel_extent,
-                            pos0, vs.cap, vs.is_local, kv_mode, pos0_dev, 2 * QD, QD, fsp);
+                            pos0, vs.cap, vs.is_local, kv_mode, pos0_dev, 2 * QD, QD, fsp, qplan_ptr);
       });
       mark(t_wo_sconv, [&] {
         run_dense(d_attn_ctx, lw.wo, d_wo_f, rows);
@@ -1261,7 +1369,10 @@ struct Model::Impl {
     q.memcpy(d_ids, h_ids.data(), static_cast<size_t>(rows) * sizeof(int32_t));
 
     const int loc_sp = bucket_splits(std::min(pos0 + rows, cfg.sliding_window), true, max_splits, rows, cfg.heads);
-    const int glob_sp = bucket_splits(pos0 + rows, false, max_splits, rows, cfg.heads);
+    const int eff_glob_len = (kvqsa && rows <= InklingKvQsa::kMaxDecodeRows && pos0 >= kvqsa->min_sparse_pos())
+                                 ? std::min(pos0 + rows, kvqsa->top_k_blocks() * 4 + rows + 4)
+                                 : (pos0 + rows);
+    const int glob_sp = bucket_splits(eff_glob_len, false, max_splits, rows, cfg.heads);
     const bool graft_on = (graft != nullptr && graft->alpha() != 0.0f);
 
     if (graphs_on && rows <= max_rows_cap && (logits_dst == nullptr || logits_dst == d_logits)) {
@@ -1321,7 +1432,12 @@ struct Model::Impl {
         }
       }
     }
-    forward_slot_body(slot, rows, pos0, nullptr, parent_dev, save_ver_sconv, capture_taps,
+    const int32_t *eager_pos_d = nullptr;
+    if (kvqsa && rows <= InklingKvQsa::kMaxDecodeRows && compute_logits_rows > 0) {
+      q.fill<int32_t>(d_pos0, pos0, 1);
+      eager_pos_d = d_pos0;
+    }
+    forward_slot_body(slot, rows, pos0, eager_pos_d, parent_dev, save_ver_sconv, capture_taps,
                       logits_dst, compute_logits_rows, loc_sp, glob_sp, 0, graft_on);
   }
 
@@ -1443,13 +1559,24 @@ struct Model::Impl {
                            1, cfg.heads, cfg.head_dim, cfg.d_rel, cfg.rel_extent,
                            0, cfg.qk_l2_clip, cfg.rel_l2_clip, cfg.rms_eps,
                            !lw.is_local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, p_dev, 2 * QD);
+        QsaPlan qplan{};
+        const QsaPlan *qplan_ptr = nullptr;
+        if (!lw.is_local && kvqsa) {
+          const int gi = InklingKvQsa::global_index_of(i, pass_idx);
+          if (gi >= 0) {
+            qplan = kvqsa->decode_plan(gi, slots_v[b], p_dev, 1,
+                                       x_q + static_cast<size_t>(b) * H,
+                                       x_k + static_cast<size_t>(b) * H, false);
+            qplan_ptr = &qplan;
+          }
+        }
         k_inkling_attention(q, d_q_ready + static_cast<size_t>(b) * QD,
                             d_rel_logits + static_cast<size_t>(b) * cfg.heads * cfg.rel_extent,
                             d_qg_f + static_cast<size_t>(b) * (2 * QD), d_sink_f + static_cast<size_t>(b) * cfg.heads,
                             vs.k_q, vs.k_s, vs.v_q, vs.v_s, nullptr,
                             d_attn_ctx + static_cast<size_t>(b) * QD, d_attn_split, max_splits,
                             1, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rel_extent,
-                            0, vs.cap, vs.is_local, kv_mode, p_dev, 2 * QD, QD, fsp);
+                            0, vs.cap, vs.is_local, kv_mode, p_dev, 2 * QD, QD, fsp, qplan_ptr);
       }
 
       run_dense(d_attn_ctx, lw.wo, d_wo_f, N);
@@ -1563,7 +1690,10 @@ struct Model::Impl {
     q.memcpy(d_slot_pos, h_slot_pos.data(), static_cast<size_t>(N) * sizeof(int32_t));
 
     const int loc_sp = bucket_splits(std::min(max_pos + 1, cfg.sliding_window), true, max_splits, 1, cfg.heads);
-    const int glob_sp = bucket_splits(max_pos + 1, false, max_splits, 1, cfg.heads);
+    const int eff_glob_len = (kvqsa && max_pos >= kvqsa->min_sparse_pos())
+                                 ? std::min(max_pos + 1, kvqsa->top_k_blocks() * 4 + 8)
+                                 : (max_pos + 1);
+    const int glob_sp = bucket_splits(eff_glob_len, false, max_splits, 1, cfg.heads);
     const bool graft_on = (graft != nullptr && graft->alpha() != 0.0f);
     if (graphs_on) {
       uint64_t key = 14695981039346656037ull;
@@ -1695,6 +1825,598 @@ struct Model::Impl {
       });
     });
   }
+
+  // Save or restore local KV ring slots [pos0 + t_beg .. pos0 + t_end) mod cap for draft-touched local visits [li_beg .. li_end).
+  void local_kv_ring_xfer(int slot, int pos0, int t_beg, int t_end, int li_beg, int li_end, bool to_snap) {
+    if (t_end <= t_beg || li_end <= li_beg) return;
+    auto &ss = slot_st[slot];
+    const int n_vis = li_end - li_beg;
+    const int n_tok = t_end - t_beg;
+    const int cap = cfg.sliding_window;
+    const int kvh = cfg.kv_heads;
+    const int q_b = (kv_mode == KvMode::int4) ? 64 : 128;
+    const int s_e = (kv_mode == KvMode::int4) ? 2 : 1;
+    const int max_r = max_rows_cap;
+    void *const *kq_ptrs = ss.ss_kq_ptrs;
+    void *const *vq_ptrs = ss.ss_vq_ptrs;
+    sycl::half *const *ks_ptrs = ss.ss_ks_ptrs;
+    sycl::half *const *vs_ptrs = ss.ss_vs_ptrs;
+    uint8_t *kq_snap = ss.ss_kq_snap;
+    uint8_t *vq_snap = ss.ss_vq_snap;
+    sycl::half *ks_snap = ss.ss_ks_snap;
+    sycl::half *vs_snap = ss.ss_vs_snap;
+    const int total_pairs = n_vis * n_tok * kvh;
+    q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(total_pairs) * 32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+          const int wg = static_cast<int>(it.get_group(0));
+          const int lane = static_cast<int>(it.get_local_id(0));
+          const int kh = wg % kvh;
+          const int rem = wg / kvh;
+          const int ti = rem % n_tok;
+          const int vi = rem / n_tok;
+          const int li = li_beg + vi;
+          const int t = t_beg + ti;
+          const int ring_pos = (pos0 + t) % cap;
+          const size_t ring_h = static_cast<size_t>(ring_pos) * kvh + kh;
+          const size_t snap_h = (static_cast<size_t>(li) * max_r + t) * kvh + kh;
+          uint8_t *rkq = static_cast<uint8_t *>(kq_ptrs[li]) + ring_h * q_b;
+          uint8_t *rvq = static_cast<uint8_t *>(vq_ptrs[li]) + ring_h * q_b;
+          uint8_t *skq = kq_snap + snap_h * q_b;
+          uint8_t *svq = vq_snap + snap_h * q_b;
+          const int iters = q_b / 32;  // 2 for int4, 4 for int8
+          if (to_snap) {
+            for (int c = 0; c < iters; ++c) {
+              skq[lane + c * 32] = rkq[lane + c * 32];
+              svq[lane + c * 32] = rvq[lane + c * 32];
+            }
+            if (lane < s_e) {
+              ks_snap[snap_h * s_e + lane] = ks_ptrs[li][ring_h * s_e + lane];
+              vs_snap[snap_h * s_e + lane] = vs_ptrs[li][ring_h * s_e + lane];
+            }
+          } else {
+            for (int c = 0; c < iters; ++c) {
+              rkq[lane + c * 32] = skq[lane + c * 32];
+              rvq[lane + c * 32] = svq[lane + c * 32];
+            }
+            if (lane < s_e) {
+              ks_ptrs[li][ring_h * s_e + lane] = ks_snap[snap_h * s_e + lane];
+              vs_ptrs[li][ring_h * s_e + lane] = vs_snap[snap_h * s_e + lane];
+            }
+          }
+        });
+  }
+
+
+  void abort_prelude_cache(int slot) {
+    auto &ss = slot_st[slot];
+    if (!ss.prelude_valid) return;
+    restore_sconv_range(slot, 0, cfg.core_start);
+    local_kv_ring_xfer(slot, ss.ss_snap_pos0, 0, static_cast<int>(ss.prelude_tokens.size()),
+                       0, kPreludeLocalCount, /*to_snap=*/false);
+    ss.prelude_valid = false;
+    ss.prelude_tokens.clear();
+  }
+  void restore_sconv_range(int slot, int v_beg, int v_end) {
+    auto &ss = slot_st[slot];
+    const size_t visit_hist = static_cast<size_t>(4) * (2 * cfg.kv_heads * cfg.head_dim + 2 * cfg.hidden);
+    const size_t off = static_cast<size_t>(v_beg) * visit_hist;
+    const size_t cnt = static_cast<size_t>(v_end - v_beg) * visit_hist;
+    q.memcpy(ss.sconv_hist_slab + off, ss.sconv_snap_slab + off, cnt * sizeof(bf16));
+  }
+
+  // Run 1-row frozen Prelude L0..5 (visits 0..5) and save d_stack[0..1] + sconv_ver row `pre_row`.
+  void run_prelude_1row(int slot, int32_t token, int pos0, int pre_row, int loc_sp, int glob_sp) {
+    const int H = cfg.hidden;
+    const int QD = cfg.heads * cfg.head_dim;
+    const int KVD = cfg.kv_heads * cfg.head_dim;
+    auto &ss = slot_st[slot];
+    q.fill<int32_t>(d_ids, token, 1);
+    q.fill<int32_t>(d_pos0, pos0, 1);
+    k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, 1, H, cfg.rms_eps);
+    int num_blocks = 0;
+    int cur_in_streams = 1;
+    for (int v = 0; v < cfg.core_start; ++v) {
+      const int i = visits[v].layer;
+      const auto &lw = layers[i];
+      auto &vs = ss.vs[v];
+      int attn_streams = 1;
+      if (v == 0) {
+        k_rmsnorm_bf16(q, d_stack, lw.attn_norm, d_in_bf16, 1, H, cfg.rms_eps);
+      } else {
+        attn_streams = cur_in_streams;
+      }
+      const bf16 *x_q = d_in_bf16;
+      const bf16 *x_k = (attn_streams == 3) ? (d_in_bf16 + H) : d_in_bf16;
+      const bf16 *x_v = (attn_streams == 3) ? (d_in_bf16 + 2 * H) : d_in_bf16;
+      run_dense(x_q, lw.w_qg, d_qg_f, 1);
+      run_dense(x_q, lw.wr, d_r_f, 1);
+      k_bf16_gemm_f32(q, x_q, lw.sink_w, d_sink_f, 1, cfg.heads, H);
+      run_dense(x_k, lw.wk, d_k_f, 1);
+      run_dense(x_v, lw.wv, d_v_f, 1);
+      k_f32_to_bf16(q, d_k_f, vs.k_ver + static_cast<size_t>(pre_row) * KVD, KVD);
+      k_f32_to_bf16(q, d_v_f, vs.v_ver + static_cast<size_t>(pre_row) * KVD, KVD);
+      const float *dk_ptr = nullptr, *dv_ptr = nullptr;
+      if (!lw.is_local) {
+        k_bf16_gemm_f32(q, x_k, lw.k_sconv_proj, d_dyn_k, 1, cfg.kv_heads * 4, H);
+        k_bf16_gemm_f32(q, x_v, lw.v_sconv_proj, d_dyn_v, 1, cfg.kv_heads * 4, H);
+        dk_ptr = d_dyn_k; dv_ptr = d_dyn_v;
+      }
+      k_attn_kv_sconv_norm(q, nullptr, nullptr, lw.k_sconv_w, lw.v_sconv_w, dk_ptr, dv_ptr,
+                           vs.k_hist, vs.k_hist, vs.v_hist, vs.v_hist, d_k_norm, d_v_norm,
+                           1, cfg.kv_heads, cfg.head_dim, pos0, cfg.qk_l2_clip, cfg.rms_eps, true,
+                           d_pos0, d_k_f, d_v_f, KVD, 0, 0);
+      k_kv_write(q, d_k_norm, d_v_norm, vs.k_q, vs.k_s, vs.v_q, vs.v_s,
+                 1, cfg.kv_heads, cfg.head_dim, pos0, vs.cap, vs.is_local, kv_mode, d_pos0);
+      k_attn_qr_prologue(q, d_qg_f, d_r_f, lw.q_scale, lw.r_scale, lw.rel_proj,
+                         d_q_ready, d_rel_logits, 1, cfg.heads, cfg.head_dim, cfg.d_rel, cfg.rel_extent,
+                         pos0, cfg.qk_l2_clip, cfg.rel_l2_clip, cfg.rms_eps,
+                         !lw.is_local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, d_pos0, 2 * QD);
+      const int fsp = lw.is_local ? loc_sp : glob_sp;
+      k_inkling_attention(q, d_q_ready, d_rel_logits, d_qg_f, d_sink_f,
+                          vs.k_q, vs.k_s, vs.v_q, vs.v_s, nullptr,
+                          d_attn_ctx, d_attn_split, max_splits,
+                          1, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rel_extent,
+                          pos0, vs.cap, vs.is_local, kv_mode, d_pos0, 2 * QD, QD, fsp, nullptr);
+      run_dense(d_attn_ctx, lw.wo, d_wo_f, 1);
+      k_f32_to_bf16(q, d_wo_f, vs.attn_ver + static_cast<size_t>(pre_row) * H, H);
+      const bool first = (i % cfg.attn_res_block == 0);
+      k_sconv_static(q, nullptr, lw.attn_sconv_w, vs.attn_hist, vs.attn_hist, nullptr, nullptr,
+                     d_attn_out, 1, H, pos0, true, d_pos0, d_wo_f);
+      const bf16 *partial = d_stack + static_cast<size_t>(num_blocks) * H;
+      k_attn_res(q, d_stack, num_blocks + (first ? 1 : 0), H,
+                 first ? nullptr : partial, d_attn_out, attn_res_mlp_q[i], 1,
+                 lw.mlp_norm, d_mlp_in_b, nullptr, 1, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      run_dense(d_mlp_in_b, lw.router_w, d_router_f, 1);
+      k_inkling_route(q, d_router_f, lw.router_b, d_topk_ids, d_topk_w, 1, cfg.n_experts, cfg.topk, cfg.route_scale);
+      if (lw.moe_fmt == MoeFmt::nvfp4) {
+        k_moe_nvfp4_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w13_amax, lw.w13_denom,
+                            lw.w2_w, lw.w2_s, lw.w2_amax, lw.w2_denom, d_moe_act, d_moe_out, &moe_sc,
+                            1, H, cfg.intermediate, cfg.topk, cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else if (lw.moe_fmt == MoeFmt::mxfp8) {
+        k_moe_mxfp8_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w2_w, lw.w2_s,
+                            d_moe_act, d_moe_out, &moe_sc, 1, H, cfg.intermediate, cfg.topk,
+                            cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else {
+        k_moe_iq_forward(q, lw.moe_fmt, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w2_w, d_iq3s_grid, d_iq2s_grid,
+                         d_moe_act, d_moe_out, &moe_sc, 1, H, cfg.intermediate, cfg.topk,
+                         cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      }
+      q.memcpy(vs.mlp_ver + static_cast<size_t>(pre_row) * H, d_moe_out, static_cast<size_t>(H) * sizeof(bf16));
+      const bf16 *res = first ? nullptr : partial;
+      if (first) num_blocks += 1;
+      bf16 *dst_blk = d_stack + static_cast<size_t>(num_blocks) * H;
+      k_sconv_static(q, d_moe_out, lw.mlp_sconv_w, vs.mlp_hist, vs.mlp_hist, res, d_attn_out,
+                     dst_blk, 1, H, pos0, true, d_pos0, nullptr);
+      if (v + 1 < cfg.core_start) {
+        const int next_i = visits[v + 1].layer;
+        const int nq = layers[next_i].is_local ? 1 : 3;
+        cur_in_streams = nq;
+        k_attn_res(q, d_stack, num_blocks, H, dst_blk, nullptr,
+                   attn_res_attn_q[next_i - 1], nq, layers[next_i].attn_norm, d_in_bf16, nullptr,
+                   1, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      }
+    }
+    q.memcpy(d_pre_stack0 + static_cast<size_t>(pre_row) * H, d_stack, static_cast<size_t>(H) * sizeof(bf16));
+    q.memcpy(d_pre_stack1 + static_cast<size_t>(pre_row) * H, d_stack + H, static_cast<size_t>(H) * sizeof(bf16));
+  }
+
+  // 1-Loop 24-visit draft step (rows=1, SYCL step-graph safe via d_pos0):
+  //   v=0..5 (Prelude, base weights) -> v=6..17 (Core pass 0, with Q8 LoRA) -> v=42..47 (Coda, with Q8 LoRA) -> logits.
+  void forward_1loop_draft_body(int slot, int loc_sp, int glob_sp) {
+    const int H = cfg.hidden;
+    const int QD = cfg.heads * cfg.head_dim;
+    const int KVD = cfg.kv_heads * cfg.head_dim;
+    auto &ss = slot_st[slot];
+    k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, 1, H, cfg.rms_eps);
+    int num_blocks = 0;
+    int cur_in_streams = 1;
+    // 24 visits: 0..17, then 42..47
+    constexpr int kDraftVisits = 24;
+    for (int dv = 0; dv < kDraftVisits; ++dv) {
+      const int v = (dv < 18) ? dv : (coda_visit_idx + (dv - 18));
+      const int i = visits[v].layer;
+      const int pass_idx = visits[v].pass;
+      const auto &lw = layers[i];
+      auto &vs = ss.vs[v];
+      const bool use_lora = selfspec_lora && selfspec_lora->has_layer(i);
+
+      int attn_streams = 1;
+      if (dv == 0) {
+        k_rmsnorm_bf16(q, d_stack, lw.attn_norm, d_in_bf16, 1, H, cfg.rms_eps);
+      } else {
+        attn_streams = cur_in_streams;
+      }
+      const bf16 *x_q = d_in_bf16;
+      const bf16 *x_k = (attn_streams == 3) ? (d_in_bf16 + H) : d_in_bf16;
+      const bf16 *x_v = (attn_streams == 3) ? (d_in_bf16 + 2 * H) : d_in_bf16;
+
+      run_dense(x_q, lw.w_qg, d_qg_f, 1);
+      run_dense(x_q, lw.wr, d_r_f, 1);
+      k_bf16_gemm_f32(q, x_q, lw.sink_w, d_sink_f, 1, cfg.heads, H);
+      run_dense(x_k, lw.wk, d_k_f, 1);
+      run_dense(x_v, lw.wv, d_v_f, 1);
+      if (use_lora) {
+        const auto &lm = selfspec_lora->layer(i);
+        selfspec_lora->add_pair_f32(x_q, lm.wq_du, d_qg_f, 0, x_q, lm.gate_attn, d_qg_f, QD);
+        selfspec_lora->add_pair_f32(x_k, lm.wk_dv, d_k_f, 0, x_v, lm.wv_dv, d_v_f, 0);
+      }
+      if (dv < cfg.core_start) {
+        k_f32_to_bf16(q, d_k_f, d_ss_pre_k + static_cast<size_t>(dv) * KVD, KVD);
+        k_f32_to_bf16(q, d_v_f, d_ss_pre_v + static_cast<size_t>(dv) * KVD, KVD);
+      }
+      const float *dk_ptr = nullptr, *dv_ptr = nullptr;
+      if (!lw.is_local) {
+        k_bf16_gemm_f32(q, x_k, lw.k_sconv_proj, d_dyn_k, 1, cfg.kv_heads * 4, H);
+        k_bf16_gemm_f32(q, x_v, lw.v_sconv_proj, d_dyn_v, 1, cfg.kv_heads * 4, H);
+        dk_ptr = d_dyn_k; dv_ptr = d_dyn_v;
+      }
+      k_attn_kv_sconv_norm(q, nullptr, nullptr, lw.k_sconv_w, lw.v_sconv_w, dk_ptr, dv_ptr,
+                           vs.k_hist, vs.k_hist, vs.v_hist, vs.v_hist, d_k_norm, d_v_norm,
+                           1, cfg.kv_heads, cfg.head_dim, 0, cfg.qk_l2_clip, cfg.rms_eps, true,
+                           d_pos0, d_k_f, d_v_f, KVD, 0, 0);
+      k_kv_write(q, d_k_norm, d_v_norm, vs.k_q, vs.k_s, vs.v_q, vs.v_s,
+                 1, cfg.kv_heads, cfg.head_dim, 0, vs.cap, vs.is_local, kv_mode, d_pos0);
+      k_attn_qr_prologue(q, d_qg_f, d_r_f, lw.q_scale, lw.r_scale, lw.rel_proj,
+                         d_q_ready, d_rel_logits, 1, cfg.heads, cfg.head_dim, cfg.d_rel, cfg.rel_extent,
+                         0, cfg.qk_l2_clip, cfg.rel_l2_clip, cfg.rms_eps,
+                         !lw.is_local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, d_pos0, 2 * QD);
+      const int fsp = lw.is_local ? loc_sp : glob_sp;
+      QsaPlan qplan{};
+      const QsaPlan *qplan_ptr = nullptr;
+      if (!lw.is_local && kvqsa) {
+        const int gi = InklingKvQsa::global_index_of(i, pass_idx);
+        if (gi >= 0) {
+          qplan = kvqsa->decode_plan(gi, slot, d_pos0, 1, x_q, x_k, /*is_speculative=*/true);
+          qplan_ptr = &qplan;
+        }
+      }
+      k_inkling_attention(q, d_q_ready, d_rel_logits, d_qg_f, d_sink_f,
+                          vs.k_q, vs.k_s, vs.v_q, vs.v_s, nullptr,
+                          d_attn_ctx, d_attn_split, max_splits,
+                          1, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rel_extent,
+                          0, vs.cap, vs.is_local, kv_mode, d_pos0, 2 * QD, QD, fsp, qplan_ptr);
+      run_dense(d_attn_ctx, lw.wo, d_wo_f, 1);
+      if (use_lora) selfspec_lora->add_f32(d_attn_ctx, selfspec_lora->layer(i).wo_ud, d_wo_f, 0);
+      if (dv < cfg.core_start) k_f32_to_bf16(q, d_wo_f, d_ss_pre_attn + static_cast<size_t>(dv) * H, H);
+
+      const bool first = (i % cfg.attn_res_block == 0);
+      k_sconv_static(q, nullptr, lw.attn_sconv_w, vs.attn_hist, vs.attn_hist, nullptr, nullptr,
+                     d_attn_out, 1, H, 0, true, d_pos0, d_wo_f);
+      const bf16 *partial = d_stack + static_cast<size_t>(num_blocks) * H;
+      k_attn_res(q, d_stack, num_blocks + (first ? 1 : 0), H,
+                 first ? nullptr : partial, d_attn_out, attn_res_mlp_q[i], 1,
+                 lw.mlp_norm, d_mlp_in_b, nullptr, 1, H, cfg.rms_eps, cfg.attn_res_norm_values);
+
+      run_dense(d_mlp_in_b, lw.router_w, d_router_f, 1);
+      if (use_lora) selfspec_lora->add_f32(d_mlp_in_b, selfspec_lora->layer(i).mlp_gate, d_router_f, 0);
+      k_inkling_route(q, d_router_f, lw.router_b, d_topk_ids, d_topk_w, 1, cfg.n_experts, cfg.topk, cfg.route_scale);
+      if (lw.moe_fmt == MoeFmt::nvfp4) {
+        k_moe_nvfp4_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w13_amax, lw.w13_denom,
+                            lw.w2_w, lw.w2_s, lw.w2_amax, lw.w2_denom, d_moe_act, d_moe_out, &moe_sc,
+                            1, H, cfg.intermediate, cfg.topk, cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else if (lw.moe_fmt == MoeFmt::mxfp8) {
+        k_moe_mxfp8_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w2_w, lw.w2_s,
+                            d_moe_act, d_moe_out, &moe_sc, 1, H, cfg.intermediate, cfg.topk,
+                            cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else {
+        k_moe_iq_forward(q, lw.moe_fmt, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w2_w, d_iq3s_grid, d_iq2s_grid,
+                         d_moe_act, d_moe_out, &moe_sc, 1, H, cfg.intermediate, cfg.topk,
+                         cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      }
+      if (use_lora) selfspec_lora->add_bf16(d_mlp_in_b, selfspec_lora->layer(i).mlp_out, d_moe_out);
+      if (dv < cfg.core_start) q.memcpy(d_ss_pre_mlp + static_cast<size_t>(dv) * H, d_moe_out, static_cast<size_t>(H) * sizeof(bf16));
+
+      const bf16 *res = first ? nullptr : partial;
+      if (first) num_blocks += 1;
+      bf16 *dst_blk = d_stack + static_cast<size_t>(num_blocks) * H;
+      k_sconv_static(q, d_moe_out, lw.mlp_sconv_w, vs.mlp_hist, vs.mlp_hist, res, d_attn_out,
+                     dst_blk, 1, H, 0, true, d_pos0, nullptr);
+
+      if (dv == cfg.core_start - 1) {
+        // Single in-graph kernel saves Prelude outputs + v=0..5 sconv_ver rows when *d_pre_row >= 0
+        struct PrePtrs {
+          bf16 *k_ver[6];
+          bf16 *v_ver[6];
+          bf16 *a_ver[6];
+          bf16 *m_ver[6];
+        };
+        PrePtrs pp{};
+        for (int pv = 0; pv < 6; ++pv) {
+          pp.k_ver[pv] = ss.vs[pv].k_ver;
+          pp.v_ver[pv] = ss.vs[pv].v_ver;
+          pp.a_ver[pv] = ss.vs[pv].attn_ver;
+          pp.m_ver[pv] = ss.vs[pv].mlp_ver;
+        }
+        const int32_t *pre_row_p = d_pre_row;
+        const bf16 *src_s0 = d_stack;
+        const bf16 *src_s1 = dst_blk;
+        const bf16 *src_pk = d_ss_pre_k;
+        const bf16 *src_pv = d_ss_pre_v;
+        const bf16 *src_pa = d_ss_pre_attn;
+        const bf16 *src_pm = d_ss_pre_mlp;
+        bf16 *dst_s0 = d_pre_stack0;
+        bf16 *dst_s1 = d_pre_stack1;
+        const int total_elems = 2 * H + 6 * (2 * KVD + 2 * H);
+        constexpr int kWg = 256;
+        const size_t gsz = static_cast<size_t>((total_elems + kWg - 1) / kWg) * kWg;
+        q.parallel_for(sycl::nd_range<1>(gsz, kWg), [=](sycl::nd_item<1> it) {
+          const int row = *pre_row_p;
+          if (row < 0) return;
+          int idx = static_cast<int>(it.get_global_id(0));
+          if (idx >= total_elems) return;
+          if (idx < H) { dst_s0[static_cast<size_t>(row) * H + idx] = src_s0[idx]; return; }
+          idx -= H;
+          if (idx < H) { dst_s1[static_cast<size_t>(row) * H + idx] = src_s1[idx]; return; }
+          idx -= H;
+          const int per_v = 2 * KVD + 2 * H;
+          const int pv = idx / per_v;
+          int rem = idx - pv * per_v;
+          if (rem < KVD) { pp.k_ver[pv][static_cast<size_t>(row) * KVD + rem] = src_pk[static_cast<size_t>(pv) * KVD + rem]; return; }
+          rem -= KVD;
+          if (rem < KVD) { pp.v_ver[pv][static_cast<size_t>(row) * KVD + rem] = src_pv[static_cast<size_t>(pv) * KVD + rem]; return; }
+          rem -= KVD;
+          if (rem < H) { pp.a_ver[pv][static_cast<size_t>(row) * H + rem] = src_pa[static_cast<size_t>(pv) * H + rem]; return; }
+          rem -= H;
+          pp.m_ver[pv][static_cast<size_t>(row) * H + rem] = src_pm[static_cast<size_t>(pv) * H + rem];
+        });
+      }
+
+      if (dv + 1 == kDraftVisits) {
+        k_attn_res(q, d_stack, num_blocks, H, dst_blk, nullptr,
+                   attn_res_out_q, 1, final_norm, d_final_h, nullptr,
+                   1, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      } else {
+        const int next_v = (dv + 1 < 18) ? (dv + 1) : (coda_visit_idx + (dv + 1 - 18));
+        const int next_i = visits[next_v].layer;
+        const int nq = layers[next_i].is_local ? 1 : 3;
+        cur_in_streams = nq;
+        k_attn_res(q, d_stack, num_blocks, H, dst_blk, nullptr,
+                   attn_res_attn_q[next_i - 1], nq, layers[next_i].attn_norm, d_in_bf16, nullptr,
+                   1, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      }
+    }
+    run_dense(d_final_h, lm_head, d_logits, 1);
+    k_softcap_logits(q, d_logits, 1, cfg.vocab, cfg.unpadded_vocab, cfg.final_logit_softcap);
+    selfspec_lora->launch_argmax_and_conf(d_logits, cfg.unpadded_vocab);
+  }
+
+  // 42-visit verify body starting at v=6 (Core L6..17 x 3 + Coda L18..23, base weights, ZERO LoRA, SYCL graph safe!)
+  void forward_core_verify_body(int slot, int rows, int loc_sp, int glob_sp) {
+    const int H = cfg.hidden;
+    const int QD = cfg.heads * cfg.head_dim;
+    const int KVD = cfg.kv_heads * cfg.head_dim;
+    const int stack_stride = rows * H;
+    auto &ss = slot_st[slot];
+    int num_blocks = 1;  // Prelude L0..5 produced d_stack[0] and d_stack[1] (num_blocks=1)
+    int prelude_blocks = 1;
+    bool have_prelude_dests = false;
+    int cur_in_streams = layers[cfg.core_start].is_local ? 1 : 3;
+
+    // Populate d_stack[0..1] from d_pre_stack0/1 and run attn_res for layer 6
+    q.memcpy(d_stack, d_pre_stack0, static_cast<size_t>(stack_stride) * sizeof(bf16));
+    q.memcpy(d_stack + stack_stride, d_pre_stack1, static_cast<size_t>(stack_stride) * sizeof(bf16));
+    k_attn_res(q, d_stack, num_blocks, stack_stride, d_stack + stack_stride, nullptr,
+               attn_res_attn_q[cfg.core_start - 1], cur_in_streams, layers[cfg.core_start].attn_norm,
+               d_in_bf16, nullptr, rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+
+    for (int v = cfg.core_start; v < static_cast<int>(visits.size()); ++v) {
+      const int i = visits[v].layer;
+      const int pass_idx = visits[v].pass;
+      const bool looped = (pass_idx > 0);
+      const auto &lw = layers[i];
+      auto &vs = ss.vs[v];
+
+      if (i == cfg.core_start && !looped) {
+        prelude_blocks = num_blocks;
+        q.memcpy(d_prelude_partial, d_stack + static_cast<size_t>(num_blocks) * stack_stride,
+                 static_cast<size_t>(stack_stride) * sizeof(bf16));
+      } else if (i == cfg.core_start && looped) {
+        q.memcpy(d_bank, d_stack + static_cast<size_t>(prelude_blocks + 1) * stack_stride,
+                 static_cast<size_t>(2 * stack_stride) * sizeof(bf16));
+        num_blocks = prelude_blocks;
+        q.memcpy(d_stack + static_cast<size_t>(num_blocks) * stack_stride, d_prelude_partial,
+                 static_cast<size_t>(stack_stride) * sizeof(bf16));
+        if (!have_prelude_dests) {
+          k_attn_res(q, d_stack, num_blocks, stack_stride, d_prelude_partial, nullptr,
+                     attn_res_attn_q[i - 1], 1, nullptr, nullptr, d_prelude_dests,
+                     rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+          have_prelude_dests = true;
+        }
+        q.memcpy(d_in_f32, d_prelude_dests, static_cast<size_t>(stack_stride) * sizeof(float));
+        cur_in_streams = 1;
+      }
+
+      int attn_streams = 1;
+      if (looped) {
+        k_attn_res(q, d_bank, 1, stack_stride, d_bank + stack_stride, nullptr,
+                   msg_queries[i - cfg.core_start], 4, nullptr, nullptr, d_msg_f32,
+                   rows, H, cfg.rms_eps, true);
+        run_blend(i, 0, 3, d_in_f32, lw.is_local, d_msg_f32, lw.attn_norm, lw.is_local, d_in_bf16, rows);
+        attn_streams = 3;
+      } else {
+        attn_streams = cur_in_streams;
+      }
+      const bf16 *x_q = d_in_bf16;
+      const bf16 *x_k = (attn_streams == 3) ? (d_in_bf16 + stack_stride) : d_in_bf16;
+      const bf16 *x_v = (attn_streams == 3) ? (d_in_bf16 + 2 * stack_stride) : d_in_bf16;
+
+      run_dense(x_q, lw.w_qg, d_qg_f, rows);
+      run_dense(x_q, lw.wr, d_r_f, rows);
+      k_bf16_gemm_f32(q, x_q, lw.sink_w, d_sink_f, rows, cfg.heads, H);
+      run_dense(x_k, lw.wk, d_k_f, rows);
+      run_dense(x_v, lw.wv, d_v_f, rows);
+      k_f32_to_bf16(q, d_k_f, vs.k_ver, static_cast<int64_t>(rows) * KVD);
+      k_f32_to_bf16(q, d_v_f, vs.v_ver, static_cast<int64_t>(rows) * KVD);
+
+      const float *dk_ptr = nullptr, *dv_ptr = nullptr;
+      if (!lw.is_local) {
+        k_bf16_gemm_f32(q, x_k, lw.k_sconv_proj, d_dyn_k, rows, cfg.kv_heads * 4, H);
+        k_bf16_gemm_f32(q, x_v, lw.v_sconv_proj, d_dyn_v, rows, cfg.kv_heads * 4, H);
+        dk_ptr = d_dyn_k; dv_ptr = d_dyn_v;
+      }
+      k_attn_kv_sconv_norm(q, nullptr, nullptr, lw.k_sconv_w, lw.v_sconv_w, dk_ptr, dv_ptr,
+                           vs.k_hist, vs.k_hist, vs.v_hist, vs.v_hist, d_k_norm, d_v_norm,
+                           rows, cfg.kv_heads, cfg.head_dim, 0, cfg.qk_l2_clip, cfg.rms_eps, true,
+                           d_pos0, d_k_f, d_v_f, KVD, 0, 0);
+      k_kv_write(q, d_k_norm, d_v_norm, vs.k_q, vs.k_s, vs.v_q, vs.v_s,
+                 rows, cfg.kv_heads, cfg.head_dim, 0, vs.cap, vs.is_local, kv_mode, d_pos0);
+      k_attn_qr_prologue(q, d_qg_f, d_r_f, lw.q_scale, lw.r_scale, lw.rel_proj,
+                         d_q_ready, d_rel_logits, rows, cfg.heads, cfg.head_dim, cfg.d_rel, cfg.rel_extent,
+                         0, cfg.qk_l2_clip, cfg.rel_l2_clip, cfg.rms_eps,
+                         !lw.is_local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, d_pos0, 2 * QD);
+      const int fsp = lw.is_local ? loc_sp : glob_sp;
+      k_inkling_attention(q, d_q_ready, d_rel_logits, d_qg_f, d_sink_f,
+                          vs.k_q, vs.k_s, vs.v_q, vs.v_s, nullptr,
+                          d_attn_ctx, d_attn_split, max_splits,
+                          rows, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rel_extent,
+                          0, vs.cap, vs.is_local, kv_mode, d_pos0, 2 * QD, QD, fsp, nullptr);
+      run_dense(d_attn_ctx, lw.wo, d_wo_f, rows);
+      k_f32_to_bf16(q, d_wo_f, vs.attn_ver, static_cast<int64_t>(rows) * H);
+
+      const bool first = (i % cfg.attn_res_block == 0);
+      k_sconv_static(q, nullptr, lw.attn_sconv_w, vs.attn_hist, vs.attn_hist, nullptr, nullptr,
+                     d_attn_out, rows, H, 0, true, d_pos0, d_wo_f);
+      const bf16 *partial = d_stack + static_cast<size_t>(num_blocks) * stack_stride;
+      if (looped) {
+        k_attn_res(q, d_stack, num_blocks + (first ? 1 : 0), stack_stride,
+                   first ? nullptr : partial, d_attn_out, attn_res_mlp_q[i], 1,
+                   nullptr, nullptr, d_mlp_in_f, rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+        run_blend(i, 3, 1, d_mlp_in_f, false, d_msg_f32 + 3 * stack_stride, lw.mlp_norm, false, d_mlp_in_b, rows);
+      } else {
+        k_attn_res(q, d_stack, num_blocks + (first ? 1 : 0), stack_stride,
+                   first ? nullptr : partial, d_attn_out, attn_res_mlp_q[i], 1,
+                   lw.mlp_norm, d_mlp_in_b, nullptr, rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      }
+      run_dense(d_mlp_in_b, lw.router_w, d_router_f, rows);
+      k_inkling_route(q, d_router_f, lw.router_b, d_topk_ids, d_topk_w, rows, cfg.n_experts, cfg.topk, cfg.route_scale);
+      if (lw.moe_fmt == MoeFmt::nvfp4) {
+        k_moe_nvfp4_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w13_amax, lw.w13_denom,
+                            lw.w2_w, lw.w2_s, lw.w2_amax, lw.w2_denom, d_moe_act, d_moe_out, &moe_sc,
+                            rows, H, cfg.intermediate, cfg.topk, cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else if (lw.moe_fmt == MoeFmt::mxfp8) {
+        k_moe_mxfp8_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w13_s, lw.w2_w, lw.w2_s,
+                            d_moe_act, d_moe_out, &moe_sc, rows, H, cfg.intermediate, cfg.topk,
+                            cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else {
+        k_moe_iq_forward(q, lw.moe_fmt, d_mlp_in_b, d_topk_ids, d_topk_w, lw.w13_w, lw.w2_w, d_iq3s_grid, d_iq2s_grid,
+                         d_moe_act, d_moe_out, &moe_sc, rows, H, cfg.intermediate, cfg.topk,
+                         cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      }
+      q.memcpy(vs.mlp_ver, d_moe_out, static_cast<size_t>(rows) * H * sizeof(bf16));
+
+      const bf16 *res = first ? nullptr : partial;
+      if (first) num_blocks += 1;
+      bf16 *dst_blk = d_stack + static_cast<size_t>(num_blocks) * stack_stride;
+      k_sconv_static(q, d_moe_out, lw.mlp_sconv_w, vs.mlp_hist, vs.mlp_hist, res, d_attn_out,
+                     dst_blk, rows, H, 0, true, d_pos0, nullptr);
+
+      if (v + 1 == static_cast<int>(visits.size())) {
+        k_attn_res(q, d_stack, num_blocks, stack_stride, dst_blk, nullptr,
+                   attn_res_out_q, 1, final_norm, d_final_h, nullptr,
+                   rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+      } else {
+        const int next_i = visits[v + 1].layer;
+        const int next_pass = visits[v + 1].pass;
+        if (next_i == cfg.core_start && next_pass > 0) continue;
+        const int nq = layers[next_i].is_local ? 1 : 3;
+        cur_in_streams = nq;
+        if (next_pass > 0) {
+          k_attn_res(q, d_stack, num_blocks, stack_stride, dst_blk, nullptr,
+                     attn_res_attn_q[next_i - 1], nq, nullptr, nullptr, d_in_f32,
+                     rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+        } else {
+          k_attn_res(q, d_stack, num_blocks, stack_stride, dst_blk, nullptr,
+                     attn_res_attn_q[next_i - 1], nq, layers[next_i].attn_norm, d_in_bf16, nullptr,
+                     rows, H, cfg.rms_eps, cfg.attn_res_norm_values);
+        }
+      }
+    }
+    run_dense(d_final_h, lm_head, d_logits, rows);
+    k_softcap_logits(q, d_logits, rows, cfg.vocab, cfg.unpadded_vocab, cfg.final_logit_softcap);
+  }
+
+  std::vector<int32_t> selfspec_draft(int slot, int32_t anchor, int depth) {
+    auto &ss = slot_st[slot];
+    const int pos0 = ss.pos;
+    const int max_k = std::min({depth, max_rows_cap - 1, opt.context - pos0 - 1});
+    if (max_k <= 0) return {};
+
+    // 1. Snapshot sconv history + 20 draft-touched local KV ring slices for positions [pos0 .. pos0 + max_k]
+    snapshot_sconv(slot);
+    ss.ss_snap_pos0 = pos0;
+    ss.ss_snap_n = max_k + 1;
+    local_kv_ring_xfer(slot, pos0, 0, max_k + 1, 0, kDraftLocalVisits, /*to_snap=*/true);
+
+    // 2. Autoregressive 1-Loop (+Q8 LoRA) drafting up to max_k tokens with confidence early-stop
+    const float conf_tau = selfspec_lora->conf_tau();
+    const float cum_tau = selfspec_lora->cum_tau();
+    const bool cache_prelude = selfspec_prelude_reuse && !kvqsa && !(graft && graft->alpha() != 0.0f);
+    std::vector<int32_t> drafts;
+    drafts.reserve(static_cast<size_t>(max_k));
+    ss.prelude_tokens.clear();
+    ss.prelude_valid = false;
+
+    int32_t cur = anchor;
+    float cum_conf = 1.0f;
+    for (int d_i = 0; d_i < max_k; ++d_i) {
+      const int p = pos0 + d_i;
+      const int loc_sp = bucket_splits(std::min(p + 1, cfg.sliding_window), true, max_splits, 1, cfg.heads);
+      const int eff_g = (kvqsa && p >= kvqsa->min_sparse_pos())
+                            ? std::min(p + 1, kvqsa->top_k_blocks() * 4 + 8)
+                            : (p + 1);
+      const int glob_sp = bucket_splits(eff_g, false, max_splits, 1, cfg.heads);
+      q.fill<int32_t>(d_ids, cur, 1);
+      q.fill<int32_t>(d_pos0, p, 1);
+      q.fill<int32_t>(d_pre_row, cache_prelude ? d_i : -1, 1);
+
+      bool ran_graph = false;
+      if (graphs_on) {
+        const DraftGKey key{slot, loc_sp, glob_sp};
+        auto it = draft_graphs.find(key);
+        if (it == draft_graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          try {
+            if (draft_graphs.size() >= 32) { q.wait(); draft_graphs.clear(); }
+            q.wait();
+            sx::command_graph<sx::graph_state::modifiable> g(ctx, dev);
+            g.begin_recording(q);
+            forward_1loop_draft_body(slot, loc_sp, glob_sp);
+            g.end_recording(q);
+            it = draft_graphs.emplace(key, g.finalize()).first;
+          } catch (...) {
+            graphs_on = false;
+          }
+        }
+        if (graphs_on && it != draft_graphs.end()) {
+          q.ext_oneapi_graph(it->second);
+          ran_graph = true;
+        }
+      }
+      if (!ran_graph) forward_1loop_draft_body(slot, loc_sp, glob_sp);
+
+      if (cache_prelude) ss.prelude_tokens.push_back(cur);
+      auto [tok, conf] = selfspec_lora->read_argmax_and_conf();
+      drafts.push_back(tok);
+      cum_conf *= conf;
+      cur = tok;
+      if (conf < conf_tau || cum_conf < cum_tau) break;
+    }
+
+    // 3. Roll back post-prelude (v=6..47) sconv & local KV ring cleanly (keep v=0..5 if Prelude cache armed)
+    const int k_done = static_cast<int>(drafts.size());
+    if (cache_prelude && k_done > 0) {
+      restore_sconv_range(slot, cfg.core_start, static_cast<int>(visits.size()));
+      local_kv_ring_xfer(slot, pos0, 0, k_done, kPreludeLocalCount, kDraftLocalVisits, /*to_snap=*/false);
+      ss.prelude_pos0 = pos0;
+      ss.prelude_valid = true;
+    } else {
+      restore_sconv_range(slot, 0, static_cast<int>(visits.size()));
+      local_kv_ring_xfer(slot, pos0, 0, k_done, 0, kDraftLocalVisits, /*to_snap=*/false);
+      ss.prelude_valid = false;
+    }
+    return drafts;
+  }
 };
 
 Model::Model(const ModelOptions &opt) : m_(std::make_unique<Impl>(opt)) {}
@@ -1702,7 +2424,11 @@ Model::~Model() = default;
 
 const Config &Model::config() const { return m_->cfg; }
 std::vector<server::Device> Model::devices() const { return {m_->dev_info}; }
-std::string Model::drafter_name() const { return (m_->dflare && m_->dflare->ready()) ? "dflare" : "none"; }
+std::string Model::drafter_name() const {
+  if (m_->selfspec_lora) return "selfspec-lora";
+  if (m_->dflare && m_->dflare->ready()) return "dflare";
+  return "none";
+}
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 sycl::queue &Model::queue() { return m_->q; }
 void Model::set_engram_graft(engram_graft::GraftLayer *graft) {
@@ -1730,8 +2456,10 @@ bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows
 }
 
 int Model::draft_depth(int sequences) const {
-  if (!m_->dflare || !m_->dflare->ready() || sequences != 1) return 0;
-  return std::min(m_->opt.drafter_depth, m_->dflare->max_depth());
+  if (sequences != 1) return 0;
+  if (m_->selfspec_lora) return std::min(m_->selfspec_lora->default_max_draft(), m_->max_rows_cap - 1);
+  if (m_->dflare && m_->dflare->ready()) return std::min(m_->opt.drafter_depth, m_->dflare->max_depth());
+  return 0;
 }
 
 void Model::begin(int slot) {
@@ -1743,11 +2471,16 @@ void Model::begin(int slot) {
   (void)H;
   (void)KVD;
   m_->q.memset(ss.sconv_hist_slab, 0, ss.sconv_hist_elems * sizeof(bf16));
+  ss.prelude_valid = false;
+  ss.verify_used_prelude = false;
+  ss.prelude_tokens.clear();
   if (m_->dflare) m_->dflare->reset_slot(slot);
+  if (m_->kvqsa) m_->kvqsa->reset_slot(slot);
   if (m_->graft) m_->graft->reset_slot(slot);
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  m_->abort_prelude_cache(slot);
   (void)next;  // lookahead token belongs to the next chunk, never re-prefilled here
   if (n <= 0) return;
   auto &ss = m_->slot_st[slot];
@@ -1820,6 +2553,7 @@ void Model::prefill_logits(std::vector<float> &row) {
 }
 
 void Model::step(const std::vector<int> &slots_v, const int32_t *tokens) {
+  for (int s : slots_v) m_->abort_prelude_cache(s);
   const int n = static_cast<int>(slots_v.size());
   const bool want_taps = (m_->dflare && m_->dflare->ready());
   if (n == 1) {
@@ -1857,7 +2591,9 @@ void Model::step(const std::vector<int> &slots_v, const int32_t *tokens) {
 }
 
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
-  if (!m_->dflare || !m_->dflare->ready() || depth <= 0 || sequences != 1) return {};
+  if (depth <= 0 || sequences != 1) return {};
+  if (m_->selfspec_lora) return m_->selfspec_draft(slot, first, depth);
+  if (!m_->dflare || !m_->dflare->ready()) return {};
   const int H = m_->cfg.hidden;
   return m_->dflare->draft(slot, first, m_->slot_st[slot].pos, m_->d_last_taps + static_cast<size_t>(slot) * 4 * H, depth);
 }
@@ -1873,20 +2609,70 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
     auto &ss = m_->slot_st[seg.slot];
     ss.verify_rows = seg.rows;
     ss.verify_pos0 = ss.pos;
-    m_->snapshot_sconv(seg.slot);
-    const int32_t *pdev = nullptr;
-    if (seg.parent) {
-      m_->q.memcpy(m_->d_parent, seg.parent, static_cast<size_t>(seg.rows) * sizeof(int32_t));
-      pdev = m_->d_parent;
+    ss.verify_used_prelude = false;
+    const bool prelude_hit = (m_->selfspec_lora && m_->selfspec_prelude_reuse && !m_->kvqsa &&
+                              !(m_->graft && m_->graft->alpha() != 0.0f) && !seg.parent && out_row == 0 &&
+                              ss.prelude_valid && ss.pos == ss.prelude_pos0 &&
+                              seg.rows == static_cast<int>(ss.prelude_tokens.size()) + 1 &&
+                              std::equal(ss.prelude_tokens.begin(), ss.prelude_tokens.end(), seg.tokens));
+    if (prelude_hit) {
+      // Exact 42-visit verify reusing frozen Prelude L0..5 for first k tokens + 1-row Prelude for token k!
+      const int k_cached = static_cast<int>(ss.prelude_tokens.size());
+      const int loc_sp_1 = Impl::bucket_splits(std::min(ss.pos + k_cached + 1, m_->cfg.sliding_window), true, m_->max_splits, 1, m_->cfg.heads);
+      const int glob_sp_1 = Impl::bucket_splits(ss.pos + k_cached + 1, false, m_->max_splits, 1, m_->cfg.heads);
+      m_->run_prelude_1row(seg.slot, seg.tokens[k_cached], ss.pos + k_cached, k_cached, loc_sp_1, glob_sp_1);
+      const int loc_sp = Impl::bucket_splits(std::min(ss.pos + seg.rows, m_->cfg.sliding_window), true, m_->max_splits, seg.rows, m_->cfg.heads);
+      const int glob_sp = Impl::bucket_splits(ss.pos + seg.rows, false, m_->max_splits, seg.rows, m_->cfg.heads);
+      m_->q.fill<int32_t>(m_->d_pos0, ss.pos, 1);
+      bool ran_g = false;
+      if (m_->graphs_on) {
+        const Impl::CoreGKey key{seg.slot, seg.rows, loc_sp, glob_sp};
+        auto it = m_->core_verify_graphs.find(key);
+        if (it == m_->core_verify_graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          try {
+            if (m_->core_verify_graphs.size() >= 64) { m_->q.wait(); m_->core_verify_graphs.clear(); }
+            m_->q.wait();
+            sx::command_graph<sx::graph_state::modifiable> g(m_->ctx, m_->dev);
+            g.begin_recording(m_->q);
+            m_->forward_core_verify_body(seg.slot, seg.rows, loc_sp, glob_sp);
+            g.end_recording(m_->q);
+            it = m_->core_verify_graphs.emplace(key, g.finalize()).first;
+          } catch (...) {
+            m_->graphs_on = false;
+          }
+        }
+        if (m_->graphs_on && it != m_->core_verify_graphs.end()) {
+          m_->q.ext_oneapi_graph(it->second);
+          ran_g = true;
+        }
+      }
+      if (!ran_g) m_->forward_core_verify_body(seg.slot, seg.rows, loc_sp, glob_sp);
+      ss.verify_used_prelude = true;
+      ss.prelude_valid = false;
+    } else {
+      if (ss.prelude_valid) {
+        // Miss (e.g. copy-lookup or KVQSA): restore Prelude v=0..5 sconv + local KV ring before full 48-visit verify
+        m_->restore_sconv_range(seg.slot, 0, m_->cfg.core_start);
+        m_->local_kv_ring_xfer(seg.slot, ss.ss_snap_pos0, 0, static_cast<int>(ss.prelude_tokens.size()),
+                               0, Impl::kPreludeLocalCount, /*to_snap=*/false);
+        ss.prelude_valid = false;
+      }
+      m_->snapshot_sconv(seg.slot);
+      const int32_t *pdev = nullptr;
+      if (seg.parent) {
+        m_->q.memcpy(m_->d_parent, seg.parent, static_cast<size_t>(seg.rows) * sizeof(int32_t));
+        pdev = m_->d_parent;
+      }
+      if (m_->graft) {
+        const int sl[1] = {seg.slot};
+        const int ln[1] = {seg.rows};
+        const int *pr[1] = {seg.parent};
+        m_->graft->begin_verify_segments(sl, ln, seg.tokens, pr);
+      }
+      m_->forward_slot(seg.slot, seg.tokens, seg.rows, ss.pos, pdev, true, want_taps,
+                       m_->d_logits + static_cast<size_t>(out_row) * m_->cfg.vocab, seg.rows);
     }
-    if (m_->graft) {
-      const int sl[1] = {seg.slot};
-      const int ln[1] = {seg.rows};
-      const int *pr[1] = {seg.parent};
-      m_->graft->begin_verify_segments(sl, ln, seg.tokens, pr);
-    }
-    m_->forward_slot(seg.slot, seg.tokens, seg.rows, ss.pos, pdev, true, want_taps,
-                     m_->d_logits + static_cast<size_t>(out_row) * m_->cfg.vocab, seg.rows);
     out_row += seg.rows;
     m_->last_slots.push_back(seg.slot);
     m_->last_seg_rows.push_back(seg.rows);
@@ -1903,7 +2689,14 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
     auto &ss = m_->slot_st[slot];
     const int keep = std::clamp(accepted[i].n, 0, ss.verify_rows);
     if (keep <= 0) continue;
+    if (ss.verify_used_prelude && keep < ss.verify_rows) {
+      // Restore rejected Prelude local KV ring entries [verify_pos0 + keep .. verify_pos0 + verify_rows)
+      m_->local_kv_ring_xfer(slot, ss.ss_snap_pos0, keep, ss.verify_rows,
+                             0, Impl::kPreludeLocalCount, /*to_snap=*/false);
+    }
+    ss.verify_used_prelude = false;
     m_->commit_sconv_prefix(slot, keep, ss.verify_pos0);
+    if (m_->kvqsa) m_->kvqsa->commit_accepted(slot, ss.verify_pos0, keep);
     if (m_->graft) {
       const int accepted_node = accepted[i].path ? accepted[i].path[keep - 1] : (keep - 1);
       m_->graft->commit_verify(slot, accepted_node);
@@ -1915,11 +2708,14 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
                    static_cast<size_t>(4 * H) * sizeof(bf16));
     }
     ss.pos = ss.verify_pos0 + keep;
-    if (m_->dflare && m_->dflare->ready() && accepted[i].depth > 0 && n_acc == 1 &&
-        accepted[i].next != nullptr) {
+    if (accepted[i].depth > 0 && n_acc == 1 && accepted[i].next != nullptr) {
       const int32_t anchor = accepted[i].next[keep - 1];
-      out[i] = m_->dflare->draft(slot, anchor, ss.pos,
-                                 m_->d_last_taps + static_cast<size_t>(slot) * 4 * H, accepted[i].depth);
+      if (m_->selfspec_lora) {
+        out[i] = m_->selfspec_draft(slot, anchor, accepted[i].depth);
+      } else if (m_->dflare && m_->dflare->ready()) {
+        out[i] = m_->dflare->draft(slot, anchor, ss.pos,
+                                   m_->d_last_taps + static_cast<size_t>(slot) * 4 * H, accepted[i].depth);
+      }
     }
   }
   return out;

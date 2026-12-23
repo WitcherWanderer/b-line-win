@@ -21,6 +21,9 @@ namespace xenithium::arch::inkling2 {
 struct ModelOptions {
   std::string model_dir;
   std::string drafter_file;       // optional path to mtp/dflare.safetensors (auto-resolved if empty & drafter != 0)
+  std::string qsa_model;          // optional path to inkling2_kvqsa_global.safetensors (--qsa-model)
+  int qsa_topk = 512;             // selected 4-token blocks per global visit (64..2048)
+  std::string selfspec_lora;      // optional path to 1-Loop Self-Speculative LoRA dir/file (--selfspec-lora)
   int context = 32768;
   int slots = 1;
   int prefill_chunk = 512;

@@ -502,7 +502,7 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
                                 bf16 *out, float *split_buf, int max_splits,
                                 int rows, int heads, int kv_heads, int head_dim, int rel_extent,
                                 int pos0_val, int cap, bool is_local, KvMode kv_mode,
-                                const int32_t *pos0_dev, int gate_stride, int gate_col_off, int force_nsplit) {
+                                const int32_t *pos0_dev, int gate_stride, int gate_col_off, int force_nsplit, const QsaPlan *qsa) {
   (void)head_dim;
   const int gqa = heads / kv_heads;  // 3 for Inkling-2-Mini (24 / 8 = 3)
   const float sm_scale = 1.0f / std::sqrt(128.0f);
@@ -675,7 +675,8 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
           });
     });
   };
-  if (rows >= 4 && rows <= 16 && gqa == 3 && max_kv_len <= 1024 && (force_nsplit <= 0 || force_nsplit == 16)) {
+  const bool use_qsa = (!is_local && qsa && qsa->blocks && qsa->counts && qsa->pitch > 0);
+  if (!use_qsa && rows >= 4 && rows <= 16 && gqa == 3 && max_kv_len <= 1024 && (force_nsplit <= 0 || force_nsplit == 16)) {
     return launch_fp1(std::integral_constant<int, 16>{});
   }
 
@@ -685,7 +686,7 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
     const char *v = std::getenv("XEN_INKLING2_ATTN_XMX");
     return !v || std::atoi(v) != 0;
   }();
-  if (use_xmx_pf && rows >= 32 && !parent_dev && gqa == 3 && head_dim == 128) {
+  if (!use_qsa && use_xmx_pf && rows >= 32 && !parent_dev && gqa == 3 && head_dim == 128) {
     if (is_i4) {
       return is_local
           ? launch_inkling_attn_prefill_xmx<true, true>(q, q_in, rel_logits, gate, sink, k_q, k_s, v_q, v_s, out,
@@ -702,7 +703,7 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
   }
 
   // FAST PATH 2B: Scalar Prefill GQA-3 fallback (rows 17..31 or XEN_INKLING2_ATTN_XMX=0)
-  if (rows > 16 && gqa == 3) {
+  if (!use_qsa && rows > 16 && gqa == 3) {
     const int total_rkh = rows * kv_heads;
     constexpr int kSgPerWg = 8;
     constexpr int kWgThreads = kSgPerWg * 16;
@@ -814,6 +815,7 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
                    ? std::min(max_splits, force_nsplit)
                    : std::min(max_splits, std::max(1, (max_kv_len + 63) / 64));
   const int stride = 128 + 2;
+  const QsaPlan qsa_val = use_qsa ? *qsa : QsaPlan{};
   if (gqa == 3) {
     const int sg_per_wg = (rows <= 3) ? 2 : 4;
     const int kWgThreads = sg_per_wg * 16;
@@ -861,9 +863,13 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
 
             const int q_pos = parent_dev ? (pos0 + static_cast<int>(sycl::popcount(anc_mask)) - 1) : (pos0 + r);
             const int k_beg = is_local ? sycl::max(0, q_pos - (cap - 1)) : 0;
-            const int k_span = (pos0 + r + 1) - k_beg;
-            const int k0 = k_beg + (k_span * sp) / nsplit;
-            const int k1 = k_beg + (k_span * (sp + 1)) / nsplit;
+            const int sel_cnt = (use_qsa && qsa_val.counts) ? qsa_val.counts[r] : -1;
+            const bool sparse = (sel_cnt >= 0);
+            const int seam_base = (pos0 / 4) * 4;
+            const int seam_len = (pos0 + r + 1) - seam_base;
+            const int tot_toks = sparse ? (sel_cnt * 4 + seam_len) : ((pos0 + r + 1) - k_beg);
+            const int i0 = (tot_toks * sp) / nsplit;
+            const int i1 = (tot_toks * (sp + 1)) / nsplit;
 
             float m_cur[3] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
                               -std::numeric_limits<float>::infinity()};
@@ -871,7 +877,13 @@ sycl::event k_inkling_attention(sycl::queue &q, const bf16 *q_in, const bf16 *re
             float acc[3][8] = {};
             constexpr float kLog2E = 1.4426950408889634f;
 
-            for (int kp = k0; kp < k1; ++kp) {
+            for (int idx = i0; idx < i1; ++idx) {
+              const int kp = sparse
+                  ? ((idx < sel_cnt * 4)
+                         ? (qsa_val.blocks[static_cast<size_t>(r) * qsa_val.pitch + (idx >> 2)] * 4 + (idx & 3))
+                         : (seam_base + (idx - sel_cnt * 4)))
+                  : (k_beg + idx);
+              if (sparse && (kp < 0 || kp > pos0 + r)) continue;
               int dist = q_pos - kp;
               if (parent_dev && kp >= pos0) {
                 const int kr = kp - pos0;

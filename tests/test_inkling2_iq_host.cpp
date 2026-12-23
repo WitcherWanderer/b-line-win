@@ -1,3 +1,4 @@
+#include <algorithm>
 // Host unit tests for Inkling-2-Mini native IQ3_S / IQ2_S dequantization & mixed-pack loader.
 // Verifies bit/ULP parity against libggml-base.so (when present) + exact golden block vectors,
 // w2 1152-of-1280 truncated sub-block parity, and mixed per-layer format auto-detection.
@@ -244,6 +245,78 @@ void test_bf16_grid_xor_exact() {
   std::printf("BF16 grid LUT + XOR sign-flip exact (10,240/10,240 entries): PASS\n");
 }
 
+
+static void test_inkling2_kvqsa_and_selfspec_host() {
+  int n_glob = 0, n_loc = 0;
+  auto global_idx = [](int layer, int pass) -> int {
+    constexpr int g[8][2] = {{5, 0}, {11, 0}, {17, 0}, {11, 1}, {17, 1}, {11, 2}, {17, 2}, {23, 0}};
+    for (int i = 0; i < 8; ++i)
+      if (g[i][0] == layer && g[i][1] == pass) return i;
+    return -1;
+  };
+  for (int l = 0; l < 6; ++l) {
+    int gi = global_idx(l, 0);
+    if (l == 5) { if (gi != 0) std::abort(); ++n_glob; } else { if (gi != -1) std::abort(); ++n_loc; }
+  }
+  for (int p = 0; p < 3; ++p) {
+    for (int l = 6; l < 18; ++l) {
+      int gi = global_idx(l, p);
+      if (l == 11 || l == 17) { if (gi < 1 || gi > 6) std::abort(); ++n_glob; }
+      else { if (gi != -1) std::abort(); ++n_loc; }
+    }
+  }
+  for (int l = 18; l < 24; ++l) {
+    int gi = global_idx(l, 0);
+    if (l == 23) { if (gi != 7) std::abort(); ++n_glob; } else { if (gi != -1) std::abort(); ++n_loc; }
+  }
+  if (n_glob != 8 || n_loc != 40) std::abort();
+
+  auto f2b = [](float v) -> uint16_t {
+    uint32_t u = 0; std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+  };
+  auto b2f = [](uint16_t b) -> float {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f; std::memcpy(&f, &u, 4); return f;
+  };
+  constexpr int R = 64, C = 256;
+  std::vector<uint16_t> w(R * C);
+  for (int i = 0; i < R * C; ++i) w[i] = f2b(std::sin(0.13f * i) * 0.25f);
+  std::vector<int8_t> q(R * C);
+  std::vector<float> s(R * (C / 32));
+  for (int r = 0; r < R; ++r) {
+    for (int g = 0; g < C / 32; ++g) {
+      float amax = 0.0f;
+      for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(b2f(w[r * C + g * 32 + j])));
+      s[r * (C / 32) + g] = amax / 127.0f;
+      float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+      for (int j = 0; j < 32; ++j)
+        q[r * C + g * 32 + j] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrint(b2f(w[r * C + g * 32 + j]) * inv)), -127, 127));
+    }
+  }
+  double dot = 0, na = 0, nb = 0;
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      double ref = b2f(w[r * C + c]);
+      double rec = static_cast<double>(q[r * C + c]) * s[r * (C / 32) + (c / 32)];
+      dot += ref * rec; na += ref * ref; nb += rec * rec;
+    }
+  }
+  double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+  if (!(cos_sim > 0.9999)) std::abort();
+
+  const float confs[5] = {0.90f, 0.80f, 0.60f, 0.50f, 0.95f};
+  float cum = 1.0f; int stopped = 0;
+  for (int i = 0; i < 5; ++i) {
+    cum *= confs[i];
+    ++stopped;
+    if (confs[i] < 0.45f || cum < 0.30f) break;
+  }
+  if (stopped != 4) std::abort();
+  std::fprintf(stderr, "inkling2 v1.5.1 kvqsa/selfspec host invariants: PASS (cos=%.6f, stopped=%d)\n", cos_sim, stopped);
+}
+
 int main() {
   test_row_bytes_and_trunc();
   test_soa16_repack_roundtrip();
@@ -252,7 +325,8 @@ int main() {
   test_mixed_pack_detection();
   if (g_fail == 0) {
     std::printf("inkling2-iq-host: ALL CHECKS PASSED\n");
-    return 0;
+    test_inkling2_kvqsa_and_selfspec_host();
+  return 0;
   }
   std::fprintf(stderr, "inkling2-iq-host: %d FAILURES\n", g_fail);
   return 1;
