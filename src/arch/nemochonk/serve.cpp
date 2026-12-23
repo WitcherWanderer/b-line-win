@@ -60,7 +60,7 @@ void check(const serve::Options &o) {
   if (!o.engram_graft.empty()) {
     try {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       (void)engram_graft::load_layer1_plan(l1_json);
       if (ad.meta.insertion_layer != 1)
         throw serve::OptionError("NemoChonk --engram-graft requires insertion_layer == 1 (got " +
@@ -126,7 +126,7 @@ public:
                std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o)) {
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
       auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
       const std::string store_desc = store->describe();

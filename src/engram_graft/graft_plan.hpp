@@ -17,7 +17,9 @@ namespace xenithium::engram_graft {
 
 // Resolve Layer-1 engram JSON inside `tables_dir` (accepts a direct .json file path, or a directory
 // containing `engram-L1.json` or `engram.json`). Throws std::runtime_error if neither exists.
-std::string resolve_layer1_engram_json(const std::string &tables_dir);
+// Resolve Layer-1 manifest: checks `--engram-tables` first (direct file, `engram-L1.json`, `engram.json`),
+// then falls back to checking the directory containing `--engram-graft` when `graft_path` is provided.
+std::string resolve_layer1_engram_json(const std::string &tables_dir, const std::string &graft_path = {});
 
 // Load and strictly validate ONLY Layer 1 from either a 1-layer `engram-L1.json` or the stock
 // 2-layer `engram.json` (never opens or validates Layer 14/15).

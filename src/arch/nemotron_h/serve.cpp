@@ -43,7 +43,7 @@ void check_options(const serve::Options &o) {
   if (!o.engram_graft.empty()) {
     try {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       (void)engram_graft::load_layer1_plan(l1_json);
       (void)engram_graft::resolve_donor_tokenizer_dir(o.engram_tables);
       if (ad.meta.insertion_layer != 1)
@@ -149,7 +149,7 @@ class Backend final : public serve::Backend {
 #endif
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
       auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
       const std::string store_desc = store->describe();
