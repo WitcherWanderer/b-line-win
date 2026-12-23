@@ -842,6 +842,57 @@ int main(int argc, char **argv) {
     }
   }
 
+
+  // Nemotron-H (B-Line Cascade 3) user + tool-result image_url test (Jinja content-as-one-string -> <SPECIAL_998>)
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "xen_test_chat_nemotron_h_tool_img";
+    std::filesystem::create_directories(tmp_dir);
+    {
+      std::ofstream jf(tmp_dir / "chat_template.jinja");
+      jf << R"JINJA({%- for message in messages -%}
+{%- if message.role == "user" -%}
+{{- "<|im_start|>user\n" ~ (message.content | string) ~ "<|im_end|>\n" -}}
+{%- elif message.role == "assistant" -%}
+{{- "<|im_start|>assistant\n" ~ (message.content | default("", true) | string) ~ "<|im_end|>\n" -}}
+{%- elif message.role == "tool" -%}
+{{- "<|im_start|>user\n<tool_response>\n" ~ (message.content | string) ~ "\n</tool_response><|im_end|>\n" -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- "<|im_start|>assistant\n" -}}{%- endif -%})JINJA";
+      check(jf.good(), "nemotron_h: temp chat_template.jinja written");
+    }
+    std::string note;
+    auto nhf = text::open_chat_format("nemotron_h", tmp_dir.string(), "auto", &note);
+    check(nhf != nullptr && note.find("Jinja") != std::string::npos, "nemotron_h: Jinja format opens (" + note + ")");
+    if (nhf) {
+      json::Value msgs;
+      json::parse(R"([
+        {"role":"user","content":[
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+          {"type":"text","text":"What is in this chart?"}]},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"call_1","type":"function","function":{"name":"crop","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_1","name":"crop","content":[
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}},
+          {"type":"text","text":"zoomed crop"}]}
+      ])", msgs);
+      text::ChatOptions opt;
+      opt.images = true;
+      std::string out, err;
+      const bool ok = nhf->render(msgs, nullptr, opt, out, err);
+      check(ok && out.find("<|im_start|>user\n<SPECIAL_998>\nWhat is in this chart?<|im_end|>\n") != std::string::npos,
+            "nemotron_h: user image renders <SPECIAL_998> before text");
+      check(ok && out.find("<tool_response>\n<SPECIAL_998>\nzoomed crop\n</tool_response><|im_end|>\n") != std::string::npos,
+            "nemotron_h: tool image_url renders <SPECIAL_998> inside <tool_response>");
+      text::ChatOptions opt_off;
+      opt_off.images = false;
+      std::string out_off, err_off;
+      check(!nhf->render(msgs, nullptr, opt_off, out_off, err_off),
+            "nemotron_h: tool image_url rejected when opt.images is false");
+    }
+    std::filesystem::remove_all(tmp_dir);
+  }
+
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
               "qwen4 %zu render (x2: built-in + Jinja), %zu parser; jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, q4_render, q4_parser, jinja_cases);

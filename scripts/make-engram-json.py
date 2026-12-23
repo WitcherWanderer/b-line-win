@@ -598,7 +598,15 @@ def validate_adapter(adapter_path: Path, alpha_override: float | None = None) ->
 
     digest, fbytes = sha256_file(adapter_path)
     recipient = meta.get("recipient", "")
-    arch_guess = "inkling2" if ("inkling" in recipient.lower() or d_model == 2304) else ("nemochonk" if (mhc_stream >= 0 or d_model == 3072 or "nemo" in recipient.lower()) else "muse")
+    rl = recipient.lower()
+    if "inkling" in rl or d_model == 2304:
+        arch_guess = "inkling2"
+    elif "cascade" in rl or "nemotron_h" in rl or d_model == 2688:
+        arch_guess = "nemotron_h"
+    elif mhc_stream >= 0 or d_model == 3072 or "nemo" in rl:
+        arch_guess = "nemochonk"
+    else:
+        arch_guess = "muse"
     return {
         "path": str(adapter_path.resolve()),
         "sha256": digest,
@@ -702,6 +710,8 @@ def format_launch_commands(
         mdl_q = shlex.quote(model_path)
     elif arch == "inkling2":
         mdl_q = "/path/to/Inkling-2-Mini"
+    elif arch == "nemotron_h":
+        mdl_q = "/path/to/bline-cascade3-nvfp4-q8"
     elif arch == "nemochonk":
         mdl_q = "/path/to/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8"
     else:
@@ -722,6 +732,16 @@ def format_launch_commands(
             f"./build/bline-server \\\n"
             f"  --model {mdl_q} \\\n"
             f"  --tp 1 --kv int8 --context 32768 --slots 1 --drafter 1 \\\n"
+            f"  --engram-graft {adapter_q} \\\n"
+            f"  --engram-tables {tdir_q} \\\n"
+            f"  --engram-graft-alpha {alpha:.4g}"
+        )
+    elif arch == "nemotron_h":
+        bline_cmd = (
+            f"XEN_DS41_ENGRAM_CACHE_PREFAULT=1 \\\n"
+            f"./build/bline-server \\\n"
+            f"  --model {mdl_q} \\\n"
+            f"  --tp 1 --kv int4 --context 131072 --slots 1 --graphs 1 \\\n"
             f"  --engram-graft {adapter_q} \\\n"
             f"  --engram-tables {tdir_q} \\\n"
             f"  --engram-graft-alpha {alpha:.4g}"

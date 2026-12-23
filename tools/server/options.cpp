@@ -463,6 +463,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-model", "DIR", str(o.vision_model)},
+      {"--vision-bridge", "PATH", str(o.vision_bridge)},
       {"--vision-cpu", "0|1", i32(o.vision_cpu)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
       {"--vision-images", "N", i32(o.vision_images)},
@@ -858,6 +859,8 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
       else if (const char *v2 = std::getenv("XEN_MUSE_VISION_MODEL"); v2 && v2[0] != '\0') o.vision_model = v2;
     }
+    if (!given("--vision-bridge") && o.vision_bridge.empty())
+      if (const char *v = std::getenv("XEN_VISION_BRIDGE"); v && v[0] != '\0') o.vision_bridge = v;
     if (!given("--prefix-live"))
       if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
     if (!given("--prefill-graphs"))

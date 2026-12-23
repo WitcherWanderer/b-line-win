@@ -10,6 +10,7 @@
 #endif
 #include "xenithium/arch/muse/arch.hpp"
 #include "xenithium/arch/inkling2/arch.hpp"
+#include "xenithium/arch/nemotron_h/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/model/arch.hpp"
@@ -67,6 +68,7 @@ const std::vector<ArchEntry> &arch_registry() {
 #endif
       arch::muse::entry(),
       arch::inkling2::entry(),
+      arch::nemotron_h::entry(),
   };
   return entries;
 }

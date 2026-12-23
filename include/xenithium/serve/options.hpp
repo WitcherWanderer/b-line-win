@@ -223,6 +223,7 @@ struct Options {
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38 / muse); 0 = text only
   std::string vision_model;  // muse: vision pack directory (--vision-model / XEN_MUSE_VISION_MODEL); empty = auto
+  std::string vision_bridge;  // nemotron_h: vision projector bridge safetensors/dir (--vision-bridge / XEN_VISION_BRIDGE); empty = auto
   int vision_cpu = 0;  // muse: 1 = run vision encoder on CPU (0.00 GiB GPU VRAM; --vision-cpu / XEN_MUSE_VISION_CPU)
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)

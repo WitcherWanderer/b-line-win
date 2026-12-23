@@ -319,3 +319,6 @@ target_compile_options(xenithium-test-ds41-core-xmx-card PRIVATE -ffp-contract=o
 # c840: one-card gate + bench for the XMX indexer score (idx_xmx.cpp, XEN_DS41_IDX_XMX=1) vs the scalar fast kernel (GPU label)
 xenithium_test(ds41-idx-xmx-card GPU TIMEOUT 1800 SOURCE ds41_idx_xmx_card_test.cpp LIBS xenithium_ds41)
 target_compile_options(xenithium-test-ds41-idx-xmx-card PRIVATE -ffp-contract=off -fno-fast-math)
+
+xenithium_test(nemotron-h-host SOURCE nemotron_h_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-nemotron-h-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
