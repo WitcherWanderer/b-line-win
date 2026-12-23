@@ -18,6 +18,8 @@ class GraftLayer;
 
 namespace xenithium::arch::inkling2 {
 
+class Inkling2VisionStore;
+
 struct ModelOptions {
   std::string model_dir;
   std::string drafter_file;       // optional path to mtp/dflare.safetensors (auto-resolved if empty & drafter != 0)
@@ -51,6 +53,7 @@ class Model final : public core::StepModel {
   int64_t vocab() const override;
   sycl::queue &queue();
   void set_engram_graft(engram_graft::GraftLayer *graft);
+  void set_vision_store(const Inkling2VisionStore *store);
 
   // StepModel overrides
   int slots() const override;

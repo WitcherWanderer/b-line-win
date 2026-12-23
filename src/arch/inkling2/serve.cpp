@@ -11,6 +11,7 @@
 #include "engram_graft/graft_plan.hpp"
 #include "xenithium/arch/inkling2/config.hpp"
 #include "xenithium/arch/inkling2/model.hpp"
+#include "xenithium/arch/inkling2/vision.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/serve/backend.hpp"
 
@@ -63,6 +64,22 @@ void check_options(const serve::Options &o) {
       throw serve::OptionError(std::string("inkling2 --engram-graft invalid: ") + e.what());
     }
   }
+  if (o.vision != 0 || o.vision_cpu != 0) {
+    try {
+      (void)resolve_inkling2_vision_dir(o.model_dir, o.vision_model);
+    } catch (const std::exception &e) {
+      throw serve::OptionError(e.what());
+    }
+  }
+}
+
+int64_t vision_pixels(const serve::Options &o) {
+  return (o.vision_max_pixels > 0) ? o.vision_max_pixels : (int64_t(1600) * 1600);
+}
+
+double vision_gib(const serve::Options &o) {
+  if (o.vision == 0 || o.vision_cpu != 0) return 0.0;
+  return 0.34 + static_cast<double>(Inkling2VisionConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.0;
 }
 
 double engram_graft_gib(const serve::Options &o) {
@@ -98,13 +115,30 @@ ModelOptions make_opts(const serve::Options &o) {
   mo.copy_lookup = (o.copy_lookup != 0);
   mo.graphs = (o.graphs != 0);
   mo.card = o.card;
-  mo.reserve_gib = std::max(0.5, o.reserve_gib) + engram_graft_gib(o);
+  mo.reserve_gib = std::max(0.5, o.reserve_gib) + engram_graft_gib(o) + vision_gib(o);
   return mo;
 }
 
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
+    if (o.vision != 0 || o.vision_cpu != 0) {
+      const bool cpu_offload = (o.vision_cpu != 0);
+      const std::string vdir = resolve_inkling2_vision_dir(o.model_dir, o.vision_model);
+      auto enc = std::make_unique<Inkling2VisionEncoder>(cpu_offload ? nullptr : &model_.queue(), vdir, cpu_offload, 16);
+      const auto vst = enc->stats();
+      const int64_t mpix = vision_pixels(o);
+      vision_store_ = std::make_unique<Inkling2VisionStore>(std::move(enc), model_.vocab(), mpix, o.vision_images);
+      media_hook_ = std::make_unique<Inkling2MediaHook>(*vision_store_, o.vision_ffmpeg);
+      model_.set_vision_store(vision_store_.get());
+      std::fprintf(stderr,
+                   "server: inkling2 vision loaded (%s, mode=%s, %d layers, %d Q8 + %d BF16, GPU %.2f GiB, host %.2f GiB, %.2fs, max_pixels=%lld, images=%d)\n",
+                   vdir.c_str(), cpu_offload ? "CPU (0.00 GiB VRAM)" : "GPU Q8-g128",
+                   vst.layers, vst.q8_modules, vst.bf16_modules,
+                   static_cast<double>(vst.gpu_bytes) / 1073741824.0,
+                   static_cast<double>(vst.host_bytes) / 1073741824.0,
+                   vst.load_seconds, static_cast<long long>(mpix), o.vision_images);
+    }
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
       const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
@@ -126,9 +160,13 @@ class Backend final : public serve::Backend {
     }
   }
   ~Backend() override {
+    model_.set_vision_store(nullptr);
+    media_hook_.reset();
+    vision_store_.reset();
     model_.set_engram_graft(nullptr);
     engram_layer_.reset();
   }
+  server::MediaHook *media() override { return media_hook_.get(); }
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 40.0; }
@@ -147,6 +185,8 @@ class Backend final : public serve::Backend {
  private:
   Model model_;
   std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
+  std::unique_ptr<Inkling2VisionStore> vision_store_;
+  std::unique_ptr<Inkling2MediaHook> media_hook_;
 };
 
 std::unique_ptr<serve::Backend> open_fn(const serve::Options &o, const model::ModelConfig &, std::string_view) {

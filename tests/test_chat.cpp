@@ -780,6 +780,68 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Inkling2 (B-Line Mini) user + tool-result image_url test (Jinja template with <|unused_200054|>)
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "xen_test_chat_inkling2_tool_img";
+    std::filesystem::create_directories(tmp_dir);
+    {
+      std::ofstream jf(tmp_dir / "chat_template.jinja");
+      jf << R"JINJA({%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+{%- for message in messages -%}
+{%- set header = namespace(text=role_token[message.role]) -%}
+{%- if message.role == "tool" -%}
+{%- if message.name is defined and message.name -%}{%- set header.text = header.text ~ message.name -%}
+{%- elif message.tool_call_id is defined and message.tool_call_id -%}
+{%- for prev in messages -%}{%- if prev.role == "assistant" and prev.tool_calls -%}
+{%- for tc in prev.tool_calls -%}{%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}{%- set header.text = header.text ~ tc.function.name -%}{%- endif -%}{%- endfor -%}
+{%- endif -%}{%- endfor -%}{%- endif -%}{%- endif -%}
+{%- set rtok = header.text -%}
+{%- if message.content is string -%}
+{{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+{%- elif message.content -%}
+{%- for part in message.content -%}
+{%- if part.type is not defined or part.type in ("text", "input_text") -%}
+{{- rtok ~ "<|content_text|>" ~ part.text ~ "<|end_message|>" -}}
+{%- elif part.type in ("image", "input_image", "image_url") -%}
+{%- if message.role not in ("user", "tool") -%}{{- raise_exception("Image content is only supported for user and tool messages") -}}{%- endif -%}
+{{- rtok ~ "<|content_image|><|unused_200054|><|end_message|>" -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%})JINJA";
+      check(jf.good(), "inkling2: temp chat_template.jinja written");
+    }
+    std::string note;
+    auto ikf = text::open_chat_format("inkling2", tmp_dir.string(), "auto", &note);
+    check(ikf != nullptr && note.find("Jinja") != std::string::npos, "inkling2: Jinja format opens (" + note + ")");
+    if (ikf) {
+      json::Value msgs;
+      json::parse(R"([
+        {"role":"user","content":[
+          {"type":"text","text":"Read this image"},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+        {"role":"assistant","content":null,"tool_calls":[
+          {"id":"call_1","type":"function","function":{"name":"snap","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_1","name":"snap","content":[
+          {"type":"text","text":"frame"},
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}}]}
+      ])", msgs);
+      text::ChatOptions opt;
+      opt.images = true;
+      std::string out, err;
+      const bool ok = ikf->render(msgs, nullptr, opt, out, err);
+      check(ok && out.find("<|message_user|><|content_image|><|unused_200054|><|end_message|>") != std::string::npos,
+            "inkling2: user image renders <|unused_200054|>");
+      check(ok && out.find("<|message_tool|>snap<|content_image|><|unused_200054|><|end_message|>") != std::string::npos,
+            "inkling2: tool image_url renders <|unused_200054|>");
+      text::ChatOptions opt_off;
+      opt_off.images = false;
+      std::string out_off, err_off;
+      check(!ikf->render(msgs, nullptr, opt_off, out_off, err_off),
+            "inkling2: tool image_url rejected when opt.images is false");
+    }
+  }
+
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
               "qwen4 %zu render (x2: built-in + Jinja), %zu parser; jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, q4_render, q4_parser, jinja_cases);

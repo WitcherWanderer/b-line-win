@@ -850,10 +850,14 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
     if (!given("--vision"))
       if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') o.vision = bit(v);
-    if (!given("--vision-cpu"))
-      if (const char *v = std::getenv("XEN_MUSE_VISION_CPU"); v && v[0] != '\0') o.vision_cpu = bit(v);
-    if (!given("--vision-model") && o.vision_model.empty())
-      if (const char *v = std::getenv("XEN_MUSE_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
+    if (!given("--vision-cpu")) {
+      if (const char *v = std::getenv("XEN_VISION_CPU"); v && v[0] != '\0') o.vision_cpu = bit(v);
+      else if (const char *v2 = std::getenv("XEN_MUSE_VISION_CPU"); v2 && v2[0] != '\0') o.vision_cpu = bit(v2);
+    }
+    if (!given("--vision-model") && o.vision_model.empty()) {
+      if (const char *v = std::getenv("XEN_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
+      else if (const char *v2 = std::getenv("XEN_MUSE_VISION_MODEL"); v2 && v2[0] != '\0') o.vision_model = v2;
+    }
     if (!given("--prefix-live"))
       if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
     if (!given("--prefill-graphs"))
