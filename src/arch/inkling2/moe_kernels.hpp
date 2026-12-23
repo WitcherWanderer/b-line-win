@@ -56,6 +56,10 @@ struct MoeScratch {
   }
 };
 
+void build_expert_bins(sycl::queue &q, const int32_t *topk_ids, int total_rk, MoeScratch &sc);
+
+sycl::event k_moe_reduce_sum(sycl::queue &q, const bf16 *w2_part, bf16 *out, int rows, int hidden, int topk);
+
 sycl::event k_inkling_route(sycl::queue &q, const float *logits, const float *bias,
                             int32_t *topk_ids, float *topk_w,
                             int rows, int n_experts, int topk, float route_scale);

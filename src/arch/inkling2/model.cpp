@@ -5,6 +5,7 @@
 #include "dflare.hpp"
 #include "gpu_sample.hpp"
 #include "kernels.hpp"
+#include "moe_iq_kernels.hpp"
 #include "moe_kernels.hpp"
 
 #include <fcntl.h>
@@ -226,9 +227,13 @@ struct Model::Impl {
   float *attn_res_out_q = nullptr;  // [1, 2304] pre-scaled by 1/48
   float *msg_queries[12] = {};      // [4, 2304] pre-scaled by 1/48 (attn, k, v, mlp)
 
+  uint64_t *d_iq3s_grid = nullptr;  // [512] allocated once if any IQ3_S layer is loaded
+  uint64_t *d_iq2s_grid = nullptr;  // [1024] allocated once if any IQ2_S layer is loaded
+
   struct LayerW {
     bool is_local = true;
     bool is_nvfp4 = true;
+    MoeFmt moe_fmt = MoeFmt::nvfp4;
     // Norms (bf16): local uses attn_norm [2304]; global uses qkv_norms [3, 2304] (q, k, v stacked!)
     bf16 *attn_norm = nullptr;
     bf16 *mlp_norm = nullptr;
@@ -560,6 +565,7 @@ struct Model::Impl {
       auto &lw = layers[l];
       lw.is_local = cfg.is_local(l);
       lw.is_nvfp4 = (l < cfg.nvfp4_layers());
+      lw.moe_fmt = lw.is_nvfp4 ? MoeFmt::nvfp4 : MoeFmt::mxfp8;
       const std::string p = "model.llm.layers." + std::to_string(l) + ".";
 
       if (lw.is_local) {
@@ -732,19 +738,45 @@ struct Model::Impl {
         }
       };
       if (is_pack) {
-        char buf_nv[64], buf_mx[64];
-        std::snprintf(buf_nv, sizeof(buf_nv), "/experts-nvfp4-L%02d.safetensors", l);
-        std::snprintf(buf_mx, sizeof(buf_mx), "/experts-mxfp8-L%02d.safetensors", l);
-        const std::string p_nv = opt.model_dir + buf_nv;
-        const std::string p_mx = opt.model_dir + buf_mx;
-        if (std::filesystem::exists(p_nv)) {
-          lw.is_nvfp4 = true;
-          SafeFile ef(p_nv);
+        MoeFmt det_fmt = MoeFmt::nvfp4;
+        std::string det_path;
+        if (!detect_layer_moe_fmt(opt.model_dir, l, det_fmt, det_path))
+          throw std::runtime_error("inkling2: missing expert shard for layer " + std::to_string(l));
+        lw.moe_fmt = det_fmt;
+        lw.is_nvfp4 = (det_fmt == MoeFmt::nvfp4);
+        SafeFile ef(det_path);
+        if (det_fmt == MoeFmt::nvfp4 || det_fmt == MoeFmt::mxfp8) {
           load_exp(ef);
         } else {
-          lw.is_nvfp4 = false;
-          SafeFile ef(p_mx);
-          load_exp(ef);
+          const std::string tag = (det_fmt == MoeFmt::iq3s) ? "iq3s" : "iq2s";
+          const auto &w13 = ef.at(p + "mlp.experts.w13_weight_" + tag);
+          const auto &w2 = ef.at(p + "mlp.experts.w2_weight_" + tag);
+          const size_t exp_w13 = static_cast<size_t>(cfg.n_experts) * (2 * cfg.intermediate) * iq_row_bytes_for(det_fmt, H);
+          const size_t exp_w2 = static_cast<size_t>(cfg.n_experts) * H * iq_row_bytes_for(det_fmt, cfg.intermediate);
+          if (w13.nbytes != exp_w13 || w2.nbytes != exp_w2)
+            throw std::runtime_error("inkling2: bad " + tag + " expert size on layer " + std::to_string(l));
+          const int blk_bytes = static_cast<int>(iq_block_bytes_for(det_fmt));
+          const int nb_w13 = (H + 255) / 256;
+          const int nb_w2 = (cfg.intermediate + 255) / 256;
+          std::vector<uint8_t> soa_w13(w13.nbytes);
+          std::vector<uint8_t> soa_w2(w2.nbytes);
+          repack_iq_soa16(w13.ptr, soa_w13.data(), cfg.n_experts, 2 * cfg.intermediate, nb_w13, blk_bytes);
+          repack_iq_soa16(w2.ptr, soa_w2.data(), cfg.n_experts, H, nb_w2, blk_bytes);
+          lw.w13_w = dev_alloc<uint8_t>(w13.nbytes);
+          lw.w2_w = dev_alloc<uint8_t>(w2.nbytes);
+          q.memcpy(lw.w13_w, soa_w13.data(), w13.nbytes).wait();
+          q.memcpy(lw.w2_w, soa_w2.data(), w2.nbytes).wait();
+          if (det_fmt == MoeFmt::iq3s && !d_iq3s_grid) {
+            uint64_t g3[512];
+            build_iq3s_grid_bf16(g3);
+            d_iq3s_grid = dev_alloc<uint64_t>(512);
+            q.memcpy(d_iq3s_grid, g3, sizeof(g3)).wait();
+          } else if (det_fmt == MoeFmt::iq2s && !d_iq2s_grid) {
+            uint64_t g2[2048];
+            build_iq2s_grid_bf16(g2);
+            d_iq2s_grid = dev_alloc<uint64_t>(2048);
+            q.memcpy(d_iq2s_grid, g2, sizeof(g2)).wait();
+          }
         }
       } else {
         load_exp(trunk);
@@ -770,8 +802,9 @@ struct Model::Impl {
     if (!df_path.empty() && opt.drafter != 0 && cfg.mtp.present) {
       dflare = std::make_unique<DFlare>(q, cfg, df_path, emb_q8, embed_norm, unembed_bf16, lm_head,
                                         opt.slots, opt.context, opt.drafter_int4, stream_l2);
-      std::fprintf(stderr, "inkling2: native DFlare drafter loaded (%s, depth=%d)\n",
-                   df_path.c_str(), std::min(opt.drafter_depth, dflare->max_depth()));
+      std::fprintf(stderr, "inkling2: native DFlare drafter loaded (%s, depth=%d, weights=%s, shared_lm_head=1)\n",
+                   df_path.c_str(), std::min(opt.drafter_depth, dflare->max_depth()),
+                   opt.drafter_int4 ? "int4-w4g128" : "int8");
     }
     unembed_bf16.clear();
     unembed_bf16.shrink_to_fit();
@@ -879,7 +912,15 @@ struct Model::Impl {
       }
     }
     q.wait();
-    std::fprintf(stderr, "inkling2: model ready (48 visits, 24 layers: 20 NVFP4 + 4 MXFP8)\n");
+    int n_nv = 0, n_mx = 0, n_iq3 = 0, n_iq2 = 0;
+    for (const auto &lw : layers) {
+      if (lw.moe_fmt == MoeFmt::nvfp4) ++n_nv;
+      else if (lw.moe_fmt == MoeFmt::mxfp8) ++n_mx;
+      else if (lw.moe_fmt == MoeFmt::iq3s) ++n_iq3;
+      else if (lw.moe_fmt == MoeFmt::iq2s) ++n_iq2;
+    }
+    std::fprintf(stderr, "inkling2: model ready (48 visits, %d layers: %d NVFP4 + %d MXFP8 + %d IQ3_S + %d IQ2_S)\n",
+                 cfg.layers, n_nv, n_mx, n_iq3, n_iq2);
   }
 
   ~Impl() {
@@ -1111,7 +1152,7 @@ struct Model::Impl {
         run_dense(d_mlp_in_b, lw.router_w, d_router_f, rows);
         k_inkling_route(q, d_router_f, lw.router_b, d_topk_ids, d_topk_w, rows, cfg.n_experts, cfg.topk, cfg.route_scale);
       });
-      if (lw.is_nvfp4) {
+      if (lw.moe_fmt == MoeFmt::nvfp4) {
         mark(t_moe4, [&] {
           k_moe_nvfp4_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w,
                               lw.w13_w, lw.w13_s, lw.w13_amax, lw.w13_denom,
@@ -1119,12 +1160,19 @@ struct Model::Impl {
                               d_moe_act, d_moe_out, &moe_sc, rows, H, cfg.intermediate, cfg.topk,
                               cfg.gate_softcap, cfg.up_softcap, stream_l2);
         });
-      } else {
+      } else if (lw.moe_fmt == MoeFmt::mxfp8) {
         mark(t_moe8, [&] {
           k_moe_mxfp8_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w,
                               lw.w13_w, lw.w13_s, lw.w2_w, lw.w2_s,
                               d_moe_act, d_moe_out, &moe_sc, rows, H, cfg.intermediate, cfg.topk,
                               cfg.gate_softcap, cfg.up_softcap, stream_l2);
+        });
+      } else {
+        mark(t_moe4, [&] {
+          k_moe_iq_forward(q, lw.moe_fmt, d_mlp_in_b, d_topk_ids, d_topk_w,
+                           lw.w13_w, lw.w2_w, d_iq3s_grid, d_iq2s_grid,
+                           d_moe_act, d_moe_out, &moe_sc, rows, H, cfg.intermediate, cfg.topk,
+                           cfg.gate_softcap, cfg.up_softcap, stream_l2);
         });
       }
       if (save_ver_sconv) q.memcpy(vs.mlp_ver, d_moe_out, static_cast<size_t>(rows) * H * sizeof(bf16));
@@ -1428,17 +1476,22 @@ struct Model::Impl {
 
       run_dense(d_mlp_in_b, lw.router_w, d_router_f, N);
       k_inkling_route(q, d_router_f, lw.router_b, d_topk_ids, d_topk_w, N, cfg.n_experts, cfg.topk, cfg.route_scale);
-      if (lw.is_nvfp4) {
+      if (lw.moe_fmt == MoeFmt::nvfp4) {
         k_moe_nvfp4_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w,
                             lw.w13_w, lw.w13_s, lw.w13_amax, lw.w13_denom,
                             lw.w2_w, lw.w2_s, lw.w2_amax, lw.w2_denom,
                             d_moe_act, d_moe_out, &moe_sc, N, H, cfg.intermediate, cfg.topk,
                             cfg.gate_softcap, cfg.up_softcap, stream_l2);
-      } else {
+      } else if (lw.moe_fmt == MoeFmt::mxfp8) {
         k_moe_mxfp8_forward(q, d_mlp_in_b, d_topk_ids, d_topk_w,
                             lw.w13_w, lw.w13_s, lw.w2_w, lw.w2_s,
                             d_moe_act, d_moe_out, &moe_sc, N, H, cfg.intermediate, cfg.topk,
                             cfg.gate_softcap, cfg.up_softcap, stream_l2);
+      } else {
+        k_moe_iq_forward(q, lw.moe_fmt, d_mlp_in_b, d_topk_ids, d_topk_w,
+                         lw.w13_w, lw.w2_w, d_iq3s_grid, d_iq2s_grid,
+                         d_moe_act, d_moe_out, &moe_sc, N, H, cfg.intermediate, cfg.topk,
+                         cfg.gate_softcap, cfg.up_softcap, stream_l2);
       }
 
       const bf16 *res = first ? nullptr : partial;

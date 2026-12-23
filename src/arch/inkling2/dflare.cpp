@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -415,6 +416,7 @@ struct DFlare::Impl {
   int slots = 1;
   int max_ctx = 32768;
   bool stream_l2 = true;
+  bool use_w4 = false;
   const uint8_t *emb_q8_dev = nullptr;
   const bf16 *embed_norm_dev = nullptr;
   std::vector<void *> allocs;
@@ -447,6 +449,92 @@ struct DFlare::Impl {
     return w;
   }
 
+  struct LinearMat {
+    bool is_w4 = false;
+    kernels::DenseWeights i8;
+    kernels::W4Mat w4;
+  };
+
+  // Symmetric g128 RTN INT4 quantization into W4Mat (n % 16 == 0, k % 128 == 0).
+  // Uses xenithium::kernels::pack_w4_ct_rows + ct_to_gptq_scales -> consumed directly by w4a16_gemm_rows!
+  kernels::W4Mat pack_w4(const uint16_t *bf16_w, int n, int k) {
+    if ((n % 16) != 0 || (k % kernels::kW4Group) != 0) {
+      throw std::invalid_argument("dflare::pack_w4: n%16!=0 or k%128!=0");
+    }
+    const int n_groups = k / kernels::kW4Group;
+    const int words_per_row = k / 8;
+    std::vector<uint32_t> ct_words(static_cast<size_t>(n) * words_per_row, 0u);
+    std::vector<uint16_t> ct_scales(static_cast<size_t>(n) * n_groups, 0u);
+
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < n; ++r) {
+      const uint16_t *row = bf16_w + static_cast<size_t>(r) * k;
+      uint32_t *wout = ct_words.data() + static_cast<size_t>(r) * words_per_row;
+      uint16_t *sout = ct_scales.data() + static_cast<size_t>(r) * n_groups;
+      for (int g = 0; g < n_groups; ++g) {
+        const uint16_t *grp = row + g * kernels::kW4Group;
+        float amax = 0.0f;
+        for (int j = 0; j < kernels::kW4Group; ++j) {
+          const float v = std::fabs(kernels::bf16_value(grp[j]));
+          if (v > amax) amax = v;
+        }
+        const sycl::half sh(amax > 0.0f ? (amax / 7.0f) : 1.0f);
+        const float sf = static_cast<float>(sh);
+        const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+        uint16_t sh_bits = 0;
+        std::memcpy(&sh_bits, &sh, sizeof(sh_bits));
+        sout[g] = sh_bits;
+        for (int wj = 0; wj < 16; ++wj) {
+          uint32_t word = 0;
+          for (int b = 0; b < 8; ++b) {
+            const float v = kernels::bf16_value(grp[wj * 8 + b]);
+            int qi = static_cast<int>(std::nearbyint(v * inv));
+            qi = std::max(-7, std::min(7, qi));
+            const uint32_t code = static_cast<uint32_t>(qi + kernels::kW4Zero);  // 1..15 (zero=8)
+            word |= (code & 0xfu) << (4 * b);
+          }
+          wout[g * 16 + wj] = word;
+        }
+      }
+    }
+
+    std::vector<uint8_t> packed(static_cast<size_t>(n) * k / 2);
+    std::vector<uint16_t> gptq_scales(static_cast<size_t>(n_groups) * n);
+    kernels::pack_w4_ct_rows(ct_words.data(), n, k, 0, n, packed.data());
+    kernels::ct_to_gptq_scales(ct_scales.data(), n, k, gptq_scales.data());
+
+    uint8_t *dw = dev_alloc<uint8_t>(packed.size());
+    sycl::half *ds = dev_alloc<sycl::half>(gptq_scales.size());
+    q.memcpy(dw, packed.data(), packed.size()).wait();
+    q.memcpy(ds, gptq_scales.data(), gptq_scales.size() * sizeof(uint16_t)).wait();
+    kernels::W4Mat m;
+    m.w = dw;
+    m.scales = ds;
+    m.n = n;
+    m.k = k;
+    return m;
+  }
+
+  LinearMat pack_lin(const uint16_t *bf16_w, int n, int k, bool stream) {
+    LinearMat m;
+    if (use_w4 && (n % 16) == 0 && (k % kernels::kW4Group) == 0) {
+      m.is_w4 = true;
+      m.w4 = pack_w4(bf16_w, n, k);
+    } else {
+      m.is_w4 = false;
+      m.i8 = pack_i8(bf16_w, n, k, stream);
+    }
+    return m;
+  }
+
+  void run_lin(int rows, const bf16 *a, const LinearMat &m, float *c) {
+    if (m.is_w4) {
+      kernels::w4a16_gemm_rows(q, rows, a, m.w4.w, m.w4.scales, c, m.w4.n, m.w4.k);
+    } else {
+      kernels::dense_gemm(q, rows, a, m.i8, c);
+    }
+  }
+
   struct DraftLayer {
     bool is_local = false;
     bf16 *input_norm = nullptr;
@@ -455,11 +543,11 @@ struct DFlare::Impl {
     bf16 *q_norm = nullptr;
     bf16 *k_norm = nullptr;
     bf16 *k_norm_ctx = nullptr;
-    kernels::DenseWeights qkv;      // [5120, 2304]
-    kernels::DenseWeights kv_ctx;   // [2048, 2304]
-    kernels::DenseWeights o_proj;   // [2304, 3072]
-    kernels::DenseWeights gate_up;  // [18432, 2304]
-    kernels::DenseWeights down;     // [2304, 9216]
+    LinearMat qkv;                  // [5120, 2304]
+    kernels::DenseWeights kv_ctx;   // [2048, 2304] (13.5 MiB total; stays i8 for 512-row ingest)
+    LinearMat o_proj;               // [2304, 3072]
+    LinearMat gate_up;              // [18432, 2304]
+    LinearMat down;                 // [2304, 9216]
     // Per-slot context KV cache (bf16: local cap=1024, global cap=min(max_ctx, 32768))
     int kv_cap = 1024;
     std::vector<bf16 *> k_cache;
@@ -475,7 +563,7 @@ struct DFlare::Impl {
   bf16 *markov_w1 = nullptr;    // [201024, 256]
   bf16 *rnn_proj_w = nullptr;   // [768, 5120]
   float *rnn_proj_b = nullptr;  // [768]
-  kernels::DenseWeights fold_w; // [201024, 256] (unembed @ hidden_out)
+  LinearMat fold_w;             // [201024, 256] (unembed @ hidden_out; W4 when --drafter-int4 1)
   float *fold_b = nullptr;      // [201024]
   kernels::DenseWeights lm_head_ref; // [201024, 2304] (unembed packed i8 for base logits)
 
@@ -510,9 +598,10 @@ struct DFlare::Impl {
   Impl(sycl::queue &qq, const Config &c, const std::string &mtp_path,
        const uint8_t *emb_q8, const bf16 *emb_norm,
        const std::vector<uint16_t> &unembed_bf16,
-       const kernels::DenseWeights &lm_head_shared,
-       int n_slots, int m_ctx, bool /*int4_w*/, bool sl2)
-      : q(qq), cfg(c), slots(n_slots), max_ctx(m_ctx), stream_l2(sl2), emb_q8_dev(emb_q8), embed_norm_dev(emb_norm) {
+       const kernels::DenseWeights &shared_lm_head,
+       int n_slots, int m_ctx, bool int4_w, bool sl2)
+      : q(qq), cfg(c), slots(n_slots), max_ctx(m_ctx), stream_l2(sl2), use_w4(int4_w),
+        emb_q8_dev(emb_q8), embed_norm_dev(emb_norm), lm_head_ref(shared_lm_head) {
     MappedSt st(mtp_path);
     const auto &mc = cfg.mtp;
     const int H = mc.hidden;
@@ -594,10 +683,11 @@ struct DFlare::Impl {
         fb_f32[v] = static_cast<float>(bs);
         for (int r = 0; r < R; ++r) fw_bf16[static_cast<size_t>(v) * R + r] = kernels::bf16_bits(static_cast<float>(acc[r]));
       }
-      fold_w = pack_i8(fw_bf16.data(), V, R, stream_l2);
+      fold_w.is_w4 = false;
+      fold_w.i8 = pack_i8(fw_bf16.data(), V, R, false);  // K=256 called 7x/step: stay i8 L2::keep!
       fold_b = dev_alloc<float>(V);
       q.memcpy(fold_b, fb_f32.data(), static_cast<size_t>(V) * sizeof(float)).wait();
-      lm_head_ref = lm_head_shared;
+      // Share target Model::Impl::lm_head directly (zero extra VRAM: saves ~463 MiB with 0.0000 loss!).
     }
 
     layers.resize(mc.layers);
@@ -622,7 +712,7 @@ struct DFlare::Impl {
         std::memcpy(cat.data(), qp.ptr, qp.nbytes);
         std::memcpy(cat.data() + static_cast<size_t>(QD) * H, kp.ptr, kp.nbytes);
         std::memcpy(cat.data() + static_cast<size_t>(QD + KVD) * H, vp.ptr, vp.nbytes);
-        dl.qkv = pack_i8(cat.data(), QD + 2 * KVD, H, stream_l2);
+        dl.qkv = pack_lin(cat.data(), QD + 2 * KVD, H, stream_l2);
       }
       // Concatenate k_proj_ctx + v_proj_ctx -> [2*KVD, H]
       {
@@ -633,16 +723,16 @@ struct DFlare::Impl {
         std::memcpy(cat.data() + static_cast<size_t>(KVD) * H, vp.ptr, vp.nbytes);
         dl.kv_ctx = pack_i8(cat.data(), 2 * KVD, H, stream_l2);
       }
-      dl.o_proj = pack_i8(reinterpret_cast<const uint16_t *>(st.at(p + "self_attn.o_proj.weight").ptr), H, QD, stream_l2);
+      dl.o_proj = pack_lin(reinterpret_cast<const uint16_t *>(st.at(p + "self_attn.o_proj.weight").ptr), H, QD, stream_l2);
       {
         const auto &gp = st.at(p + "mlp.gate_proj.weight");
         const auto &up = st.at(p + "mlp.up_proj.weight");
         std::vector<uint16_t> cat(static_cast<size_t>(2 * I) * H);
         std::memcpy(cat.data(), gp.ptr, gp.nbytes);
         std::memcpy(cat.data() + static_cast<size_t>(I) * H, up.ptr, up.nbytes);
-        dl.gate_up = pack_i8(cat.data(), 2 * I, H, stream_l2);
+        dl.gate_up = pack_lin(cat.data(), 2 * I, H, stream_l2);
       }
-      dl.down = pack_i8(reinterpret_cast<const uint16_t *>(st.at(p + "mlp.down_proj.weight").ptr), H, I, stream_l2);
+      dl.down = pack_lin(reinterpret_cast<const uint16_t *>(st.at(p + "mlp.down_proj.weight").ptr), H, I, stream_l2);
 
       dl.kv_cap = dl.is_local ? mc.sliding_window : global_cap;
       dl.k_cache.resize(slots);
@@ -689,9 +779,9 @@ struct DFlare::Impl {
 DFlare::DFlare(sycl::queue &q, const Config &cfg, const std::string &mtp_path,
                const uint8_t *emb_q8_dev, const bf16 *embed_norm_dev,
                const std::vector<uint16_t> &unembed_bf16_host,
-               const kernels::DenseWeights &lm_head_shared,
+               const kernels::DenseWeights &shared_lm_head,
                int slots, int max_ctx, bool int4_weights, bool stream_l2)
-    : p_(std::make_unique<Impl>(q, cfg, mtp_path, emb_q8_dev, embed_norm_dev, unembed_bf16_host, lm_head_shared, slots, max_ctx, int4_weights, stream_l2)),
+    : p_(std::make_unique<Impl>(q, cfg, mtp_path, emb_q8_dev, embed_norm_dev, unembed_bf16_host, shared_lm_head, slots, max_ctx, int4_weights, stream_l2)),
       ready_(true),
       block_size_(cfg.mtp.block_size) {}
 
@@ -774,23 +864,23 @@ std::vector<int32_t> DFlare::draft(int slot, int32_t anchor_tok, int anchor_pos,
     k_embed_q8_norm(d.q, d.d_tok, d.emb_q8_dev, d.embed_norm_dev, d.d_res, 1, H, d.cfg.rms_eps);
     k_dflare_init_block(d.q, d.mask_embed, d.d_res, B, H);
 
-    // 2. Run 3 draft transformer layers
+    // 2. Run 3 draft transformer layers (supports both int8 and --drafter-int4 1 via run_lin)
     k_rmsnorm_bf16(d.q, d.d_res, d.layers[0].input_norm, d.d_x, B, H, mc.rms_eps);
     const int c_len = d.ctx_len[slot];
     for (int l = 0; l < mc.layers; ++l) {
       auto &dl = d.layers[l];
-      kernels::dense_gemm(d.q, B, d.d_x, dl.qkv, d.d_qkv_f);
+      d.run_lin(B, d.d_x, dl.qkv, d.d_qkv_f);
       k_dflare_qk_norm_rope(d.q, d.d_qkv_f, d.d_q_blk, d.d_k_blk, d.d_v_blk,
                             dl.q_norm, dl.k_norm, B, mc.heads, mc.kv_heads, mc.head_dim,
                             anchor_pos, mc.rope_theta, mc.rms_eps, true);
       const int eff_ctx = dl.is_local ? c_len : std::min(c_len, dl.kv_cap);
       k_dflare_block_attn(d.q, d.d_q_blk, d.d_k_blk, d.d_v_blk, dl.k_cache[slot], dl.v_cache[slot], d.d_attn_o,
                           B, eff_ctx, dl.kv_cap, dl.is_local, mc.sliding_window, mc.heads, mc.kv_heads, mc.head_dim);
-      kernels::dense_gemm(d.q, B, d.d_attn_o, dl.o_proj, d.d_proj_f);
+      d.run_lin(B, d.d_attn_o, dl.o_proj, d.d_proj_f);
       k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, dl.post_norm, d.d_x, B, H, mc.rms_eps);
-      kernels::dense_gemm(d.q, B, d.d_x, dl.gate_up, d.d_proj_f);
+      d.run_lin(B, d.d_x, dl.gate_up, d.d_proj_f);
       k_silu_mul_f32_to_bf16(d.q, d.d_proj_f, d.d_mlp_act, B, I);
-      kernels::dense_gemm(d.q, B, d.d_mlp_act, dl.down, d.d_proj_f);
+      d.run_lin(B, d.d_mlp_act, dl.down, d.d_proj_f);
       const bf16 *next_nw = (l + 1 < mc.layers) ? d.layers[l + 1].input_norm : d.final_norm;
       k_add_rmsnorm_f32_bf16(d.q, d.d_proj_f, d.d_res, next_nw, d.d_x, B, H, mc.rms_eps);
     }
@@ -874,7 +964,7 @@ std::vector<int32_t> DFlare::draft(int slot, int32_t anchor_tok, int anchor_pos,
       });
 
       // Vocab bias = latent @ fold_w^T
-      kernels::dense_gemm(d.q, 1, d.d_latent, d.fold_w, d.d_bias_logits);
+      d.run_lin(1, d.d_latent, d.fold_w, d.d_bias_logits);
 
       // 2-stage multi-WG argmax of (base_logits[st] + bias + fold_b) over [0..UV)
       const float *bl = d.d_base_logits + static_cast<size_t>(st) * V;

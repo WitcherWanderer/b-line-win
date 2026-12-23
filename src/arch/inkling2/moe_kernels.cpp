@@ -119,6 +119,8 @@ SYCL_ESIMD_FUNCTION inline bf16 situ_act(float gate, float up, float gamma, floa
   return bf16(((gc * sig) * uc) * gamma);
 }
 
+}  // namespace
+
 void build_expert_bins(sycl::queue &q, const int32_t *topk_ids, int total_rk, int bin_m, MoeScratch &sc) {
   int32_t *bin_rk = sc.bin_rk;
   int32_t *t_e = sc.task_e;
@@ -183,6 +185,10 @@ void build_expert_bins(sycl::queue &q, const int32_t *topk_ids, int total_rk, in
   });
 }
 
+void build_expert_bins(sycl::queue &q, const int32_t *topk_ids, int total_rk, MoeScratch &sc) {
+  build_expert_bins(q, topk_ids, total_rk, 16, sc);
+}
+
 sycl::event k_moe_reduce_sum(sycl::queue &q, const bf16 *w2_part, bf16 *out, int rows, int hidden, int topk) {
   constexpr int kWG = 256;
   const size_t total = static_cast<size_t>(rows) * hidden;
@@ -200,6 +206,9 @@ sycl::event k_moe_reduce_sum(sycl::queue &q, const bf16 *w2_part, bf16 *out, int
     });
   });
 }
+
+
+namespace {
 
 // ---- DECODE (rows <= 4): K_SPLIT=4 + ZERO-TRANSPOSE VNNI-2 + POST-DPAS SCALE! ----
 // 1 WG of 4 ESIMD threads per (rk, nt) -> 4,608 active threads at rows=1 (100% 32-Xe-core occupancy!).

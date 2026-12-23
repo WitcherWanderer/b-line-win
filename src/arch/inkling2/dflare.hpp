@@ -21,7 +21,7 @@ class DFlare {
   DFlare(sycl::queue &q, const Config &cfg, const std::string &mtp_path,
          const uint8_t *emb_q8_dev, const bf16 *embed_norm_dev,
          const std::vector<uint16_t> &unembed_bf16_host,
-         const kernels::DenseWeights &lm_head_shared,
+         const kernels::DenseWeights &shared_lm_head,
          int slots, int max_ctx, bool int4_weights, bool stream_l2);
   ~DFlare();
 
