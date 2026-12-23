@@ -72,20 +72,20 @@ Solo `C=1` runs Wide-Tree; `C=2..8` automatically engages shared multi-slot draf
 
 ## 2. Download Verified Packs (Hugging Face)
 
-- **Primary `2×/4× B70` Weight Pack (`51.3 GiB` incl. `mtp/`, `KL = 0.00467`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8)
-- **`2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-2xB60-Mixed)
+- **Primary `2×/4× B70` Weight Pack (`51.3 GiB` incl. `mtp/`, `KL = 0.00467`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`MXFP4-Q8/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/MXFP4-Q8)
+- **`2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`2xB60-Mixed/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/2xB60-Mixed)
 - **Cross-Platform `DBlaze-2 V2` Drafter (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`/`q4_k_m`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2)
-- **30-Layer Pixtral Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8)
+- **30-Layer Pixtral Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`Vision-Q8/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/Vision-Q8)
 
 ```bash
-hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-MXFP4-Q8 --local-dir ~/models/nemo-mxfp4-q8
+hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line --include "MXFP4-Q8/*" --local-dir ~/models/nemo
 (cd ~/models/nemo-mxfp4-q8 && sha256sum -c SHA256SUMS && cd mtp && sha256sum -c SHA256SUMS)
 
 hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2 --local-dir ~/models/nemochonk-dblaze2-v2
 (cd ~/models/nemochonk-dblaze2-v2 && sha256sum -c SHA256SUMS)
 
 # Optional Vision Tower (GPU Card-0 or zero-VRAM CPU offload)
-hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-Vision-Q8 --local-dir ~/models/nemo-vision-q8
+hf download nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line --include "Vision-Q8/*" --local-dir ~/models/nemo
 (cd ~/models/nemo-vision-q8 && sha256sum -c SHA256SUMS)
 ```
 
