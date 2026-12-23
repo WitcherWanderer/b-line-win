@@ -2,6 +2,7 @@
 // Every output is fed whole, one byte at a time and in random chunks: the three must agree, and equal the expectation.
 // The first two outputs are what the W4-g32 pack wrote on a B70 for those requests.
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -103,6 +104,20 @@ int main() {
   expect(*f, tools, with_tools, "a call cut off by the token limit keeps what closed",
          " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:par",
          {"", "", R"(get_weather({"city": "Paris"}))"});
+  if (const char *dir = std::getenv("XEN_MUSE_TEMPLATE_DIR")) {  // a folder with the checkpoint's chat_template.jinja
+    std::string note, out, err;
+    auto j = text::open_chat_format("muse", dir, "jinja", &note);
+    check(j != nullptr, "muse template: " + note);
+    json::Value msgs;
+    json::parse(R"([{"role":"user","content":"Look"},
+      {"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"view","arguments":"{}"}}]},
+      {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"before"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"after"}]}])", msgs);
+    text::ChatOptions opt;
+    opt.images = true;
+    check(j && j->render(msgs, nullptr, opt, out, err) && out.find("before<|patch|>after\n</tool_output>") != std::string::npos,
+          "an image in a tool result keeps its placeholder: " + err);
+  }
   std::printf("chat-muse: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
