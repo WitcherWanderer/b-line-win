@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -15,14 +16,20 @@
 
 namespace xenithium {
 class Fabric;
+namespace engram_graft {
+class GraftLayer;
+}
 }
 
 namespace xenithium::arch::muse {
 
 class MuseVisionStore;
 
+// XEN_MUSE_STEP_ROWS: rows a verify of five or more sequences may carry in all: 16 (default) or 32.
+int step_rows_env();
+
 struct EngineOptions {
-  int slots = 1;             // concurrent sequences (1..8; >1 requires TP1 or TP2 weight split XEN_MUSE_TP2_ROW=0)
+  int slots = 1;             // concurrent sequences (1..8, 1..16 with XEN_MUSE_STEP_ROWS=32; >1 requires TP1 or TP2 weight split XEN_MUSE_TP2_ROW=0)
   int64_t context = 8192;    // KV rows per slot: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
   int prefill_chunk = 1024;  // prompt rows per prefill call
   int threads = 16;          // loader threads
@@ -38,6 +45,15 @@ struct EngineOptions {
   double drafter_cut = 0.0;  // chain confidence cut (DFlashOptions::conf_cut; 0 = every draft)
   int drafter_dense_bytes = 1;  // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 RTN at load
   bool copy_lookup = false;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
+  bool force_col_split = false; // TP2: force column/weight split (e.g. vision, kv-spill-dir)
+  // Optional v1.5 clean-room Layer-1 Engram graft metadata (off when engram_graft_sha256 is empty)
+  std::string engram_graft_path;
+  std::string engram_tables_dir;
+  std::string engram_graft_sha256;
+  float engram_graft_alpha = 1.0f;
+  float engram_graft_tau = 0.0f;
+  std::string qsa_model;        // opt-in distilled 13-global KVQSA indexer safetensors (empty = stock dense)
+  int qsa_topk = 512;           // selected 4-token blocks per global layer (64..2048)
 };
 
 struct EngineStats {
@@ -70,10 +86,20 @@ class EngineModel final : public core::StepModel {
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   int32_t prefill_pick() override;
+  // Split prompt calls (XEN_MUSE_PARTS=1, TP4 wave path; the qwen38 4-card scheme): a call runs in parts of whole layers,
+  // the engine's decode steps of other slots between them. Off (the default): prefill_layers() = 0.
+  int prefill_layers() const override;
+  bool prefill_long_parts() const override;
+  void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
+  bool prefill_advance(int layers) override;
+  void prefill_abort() override;
   void prefill_logits(std::vector<float> &row) override;
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  bool device_sample() const override;
+  bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
+  bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override;
   int cand_tiles() const override;
   void fetch_after_verify(int T) override;
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override;
@@ -84,6 +110,9 @@ class EngineModel final : public core::StepModel {
   int64_t kv_ahead(int depth) const override;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override;
+  // XEN_MUSE_STEP_ROWS > 16: the adaptive depth compares depths by spec_cost and skips the times of steps that recorded a graph.
+  bool step_recorded() const override;
+  double spec_cost(int sequences, int rows) const override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   std::vector<int> draft_parents(int slot) const override;
@@ -125,6 +154,9 @@ class EngineModel final : public core::StepModel {
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);
 
+  // Optional clean-room Layer-1 Engram graft runtime (non-owning; nullptr = disabled, zero overhead).
+  void set_engram_graft(engram_graft::GraftLayer *graft);
+
   // Capture (`tools/muse-engine --capture-dir`): after prefill() / step() / verify() the last run's per-row
   // 5-tap features [rows][5*hidden] (the exact bf16 buffer the drafter reads) and the target's head input
   // (the post-final-norm xn the frozen lm_head consumes) [rows][hidden] can be read back to the host. The
@@ -135,6 +167,7 @@ class EngineModel final : public core::StepModel {
 
  private:
   struct Impl;
+  void prefill_post(int slot, int n, int64_t p0, const std::chrono::steady_clock::time_point *tc0, std::chrono::steady_clock::time_point tc1);
   std::unique_ptr<Impl> impl_;
 };
 

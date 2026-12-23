@@ -1,3 +1,4 @@
+// Changed in 2026 for the native Windows build (b-line-win); see win/README.md and CHANGES.md.
 // Xenithium · ds41: the bounded Engram hot-row cache and its miss reader (c761). See engram_cache.hpp. Host only.
 // The miss reader follows Qwen's model::RowReader (src/model/row_reader.cpp): a pread per row on a thread pool the caller joins, 4 retries with
 // 4 / 8 / 16 / 32 ms pauses, a refusal when MemAvailable cannot hold the memory (make_resident's rule).
@@ -18,6 +19,11 @@
 
 #include "xenithium/model/row_reader.hpp"
 
+#ifndef _WIN32  // the Windows versions are in win/posix_win.cpp (its free() cannot release aligned blocks)
+static inline void *xen_aligned_alloc(std::size_t align, std::size_t n) { return std::aligned_alloc(align, n); }
+static inline void xen_aligned_free(void *p) { std::free(p); }
+#endif
+
 namespace xenithium::ds41::engram {
 
 namespace {
@@ -34,7 +40,7 @@ double env_num(const char *k, double dflt, double lo, double hi) {
 }
 
 uint8_t *aligned_buf(size_t bytes) {
-  void *p = std::aligned_alloc(kPage, (bytes + kPage - 1) / kPage * kPage);
+  void *p = xen_aligned_alloc(kPage, (bytes + kPage - 1) / kPage * kPage);
   if (!p) throw std::bad_alloc();
   return static_cast<uint8_t *>(p);
 }
@@ -43,7 +49,7 @@ uint8_t *aligned_buf(size_t bytes) {
 uint8_t *caller_bounce() {
   struct B {
     uint8_t *p = nullptr;
-    ~B() { std::free(p); }
+    ~B() { xen_aligned_free(p); }
   };
   thread_local B b;
   if (!b.p) b.p = aligned_buf(3 * kPage);
@@ -151,7 +157,7 @@ DiskRows::~DiskRows() {
   }
   qcv_.notify_all();
   for (auto &t : workers_) t.join();
-  for (uint8_t *b : bounce_) std::free(b);
+  for (uint8_t *b : bounce_) xen_aligned_free(b);
   for (File &f : files_) ::close(f.fd);
 }
 

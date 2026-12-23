@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen35/head.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -37,7 +38,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
       embed_.push_back(reinterpret_cast<const bf16 *>(get(P + "embed_tokens.weight").ptr));
     }
     norm_.push_back(reinterpret_cast<const bf16 *>(get(P + "norm.weight").ptr));
-    lm_.push_back(lm_mat(get("lm_head.weight")));
+    kernels::w4_set_device_integrated(fab.compute(static_cast<size_t>(c)).get_device(), arch::card_integrated(fab.ze_device(static_cast<size_t>(c))));
+    lm_.push_back(lm_mat(get("lm_head.weight")));  // lm_head kept L2-cached (non-streamed)
+    if (lm_.back().is_w4()) kernels::w4_set_cached(lm_.back().w4.w);
     if (lm_.back().n != vpc_ || lm_.back().k != hidden_) throw std::runtime_error("qwen35 head: unexpected lm_head slice shape");
     if (int8_copy) {  // the int8 rows beside the int4 head (the two-stage head's rescore)
       if (!lm_.back().is_w4()) throw std::runtime_error("qwen35 head: an int8 copy beside an int8 head");
@@ -53,6 +56,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     k.xn = static_cast<bf16 *>(dev(static_cast<size_t>(rows_) * hidden_ * 2));
     k.logits = static_cast<float *>(dev(static_cast<size_t>(rows_) * vpc_ * 4));
     k.tokens = static_cast<int32_t *>(dev(kernels::kPickMaxRows * 4));
+    k.max_vals = static_cast<float *>(dev(kernels::kPickMaxRows * 4));
     k.scratch = dev(kernels::pick_scratch_bytes(vpc_));
     if (int8_copy) {
       k.sel_scratch = dev(kernels::head_select_scratch_bytes(vpc_));
@@ -86,8 +90,10 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
 
 Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  for (const auto &lm : lm_)
+    if (lm.is_w4()) kernels::w4_clear_cached(lm.w4.w);
   for (Card &k : cards_)
-    for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
+    for (void *p : {(void *)k.res, (void *)k.xn, (void *)k.logits, (void *)k.tokens, (void *)k.max_vals, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step,
                     (void *)k.wire.error, k.sel_scratch, (void *)k.tiles})
       if (p) fab_.release(p);
   if (ids_host_) fab_.release(ids_host_);
@@ -153,7 +159,7 @@ void Head::lm_pick(int rows) {
   for (size_t c = 0; c < C; ++c) lm_run(c, rows, cards_[c].xn, cards_[c].logits);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
-                                       C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);
+                                       C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks, cards_[c].max_vals);
 }
 
 void Head::lm_pick_to(int rows, const std::vector<const bf16 *> &x, const std::vector<float *> &logits, const std::vector<int32_t *> &tokens,
@@ -176,6 +182,17 @@ std::vector<int32_t> Head::tokens(int card, int rows) {
   std::vector<int32_t> t(static_cast<size_t>(rows));
   fab_.compute(static_cast<size_t>(card)).memcpy(t.data(), cards_[static_cast<size_t>(card)].tokens, t.size() * 4).wait();
   return t;
+}
+
+void Head::tokens_and_maxes(int card, int rows, std::vector<int32_t> &toks, std::vector<float> &maxes) {
+  wait();
+  toks.resize(static_cast<size_t>(rows));
+  maxes.resize(static_cast<size_t>(rows));
+  auto &q = fab_.compute(static_cast<size_t>(card));
+  const auto &k = cards_[static_cast<size_t>(card)];
+  q.memcpy(toks.data(), k.tokens, toks.size() * 4);
+  q.memcpy(maxes.data(), k.max_vals, maxes.size() * 4);
+  q.wait();
 }
 
 uint32_t Head::wire_error(int c) {

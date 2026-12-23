@@ -39,6 +39,27 @@ void index_scores_f16_xmx(sycl::queue &q, const float *query, const sycl::half *
 void select_tokens_bm(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
                       int pos_imm, int rows, int stride, int bm_stride);
 
+void attend_i4_s8_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected, int pos_imm,
+                      int lh, int rows, int nsplit, float *partials, bf16 *result_bf16);
+
+void attend_i4_bf16_decode_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
+                               const int32_t *pos_d, int pos_imm, int lh, int rows, int nsplit, float *partials,
+                               bf16 *result_bf16, const uint32_t *tree_mask_d = nullptr, int row_off = 0);
+
+void attend_i4_s8_decode_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
+                             const int32_t *pos_d, int pos_imm, int lh, int rows, int nsplit, float *partials,
+                             bf16 *result_bf16, const uint32_t *tree_mask_d = nullptr, int row_off = 0);
+
+void index_scores_fp8_dec_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
+                              uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows,
+                              int stride, const uint32_t *tree_mask_d = nullptr, int row_off = 0);
+
+void index_scores_fp8_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
+                          uint32_t *ranks, uint32_t *block_max, int pos_imm, int rows, int stride, int bm_stride);
+
+void select_tokens_bm_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
+                          int pos_imm, int rows, int stride, int bm_stride);
+
 void attend_xmx_prefill(sycl::queue &q, const float *query, KvView kv, const int32_t *selected, int pos_imm,
                         int lh, int rows, int nsplit, float *partials, bf16 *result_bf16);
 

@@ -27,9 +27,10 @@ For the CPU-only reference forward, see [muse-glimmer.md](muse-glimmer.md). For 
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BUILD_TESTS=ON
-cmake --build build --target xenithium-server xenithium-muse-engine xenithium-test-chat-muse -j8
+cmake --build build --target bline-server xenithium-muse-engine xenithium-test-chat-muse -j8
 ./build/xenithium-test-chat-muse   # 200 passed, 0 failed
 ```
+*(`build/bline-server` symlinks to `build/xenithium-server`, which remains available as a compatible binary for existing scripts.)*
 
 To build the QAT `g256` overlay yourself from Meta's official INT4 checkpoint:
 ```bash
@@ -49,11 +50,11 @@ export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
 export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
 export XEN_DFLASH_TREE_TEMP=1.4
 
-./build/xenithium-server \
+./build/bline-server \
   --model /path/to/muse-text-w4g32 \
-  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter 1 --drafter-model /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
   --drafter-int4 1 --draft-vocab 0 \
-  --drafter-wide 15 --drafter-tree-wide 23 \
+  --drafter-wide 15 --drafter-tree 7 --drafter-tree-wide 23 \
   --tp 1 --kv int4 --slots 4 --context 131072 \
   --prefix-cache-gib 4 --kv-spill-dir ram \
   --port 8000 --served-model-name muse
@@ -64,19 +65,23 @@ export XEN_DFLASH_TREE_TEMP=1.4
 export ONEAPI_DEVICE_SELECTOR=level_zero:0,1   # or 0,1,2,3 for --tp 4
 export XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1
 export XEN_MUSE_QAT_DIR=/path/to/muse-text-qat/qat
-export XEN_MUSE_WIRE_I8=1
+export XEN_MUSE_WIRE_I8=1 XEN_MUSE_TP2_ROW=0
 
-./build/xenithium-server \
+./build/bline-server \
   --model /path/to/muse-text-w4g32 \
-  --drafter /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
+  --drafter 1 --drafter-model /path/to/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8 \
   --drafter-int4 1 --draft-vocab 0 \
-  --drafter-wide 15 --drafter-tree-wide 15 \
+  --drafter-wide 15 --drafter-tree 7 --drafter-tree-wide 15 \
   --tp 2 --kv int4 --slots 8 --context 131072 \
   --prefix-cache-gib 8 --kv-spill-dir ram \
   --port 8000 --served-model-name muse
 ```
 
+- **Drafter Checkpoint Format (1× / 2× / 4×):** Pass a standard BF16 safetensors DFlash-2 drafter (e.g. `DBlaze-P8`, `DBlaze-P7`, or the BF16 assistant) with `--drafter-int4 1` to quantize on load; pre-quantized `fractional_q4` checkpoints such as `Muse-Glimmer-1.5-30B-INT4-assistant` are not supported.
+
 - **TP4 prefill overlap (opt-in):** `--prefill-chunk 2048` plus `XEN_MUSE_PF_LANES=8` moves the int8 all-reduce payload onto the copy engines, software-pipelined over row lanes. `XEN_MUSE_PF_WAVE=4` additionally runs the chunk as 4 row lanes through every layer so one lanes exchange overlaps the others GEMM and attention. Needs TP4, the int8 wire (`XEN_MUSE_WIRE_I8=1`) and `XEN_MUSE_QAT_ONEDNN=1`; otherwise it falls back to the in-kernel mailbox. Measured on 4x Arc Pro B60 behind a PCIe Gen4 switch: pp4096 2,737 -> 3,700 (lanes) -> 4,209 tok/s (wave); decode unchanged. `WAVE=1` is bit-identical to the lane path; with 2 or more lanes the GEMM row slices change oneDNN accumulation order, so logprobs differ by up to ~0.04 while greedy text matched on the parity prompts. Both default off.
+- **TP4 int4 KV attention on integer codes (opt-in):** `XEN_MUSE_I4_ATTN=1` keeps the int4 K / V codes as integers in the attention kernel instead of widening every tile to bf16. `--kv int4` with `--tp 4` only (8 q heads per KV head); other shapes keep today's kernel. Greedy text can differ from the default kernel.
+- **More than 4 parallel streams (opt-in):** `XEN_MUSE_STEP_ROWS=32` lets a speculative step of five or more sequences carry 32 rows in all instead of 16 and allows `--slots` up to 16. One to four sequences keep their 16-row steps. KV is reserved per slot, so 16 slots need twice the KV memory of 8 at the same `--context`.
 - **Add Vision:** Append `--vision 1 --vision-model /path/to/muse_vision_q8g128.safetensors` (GPU Card 0, `+1.99 GiB`; ensure `/usr/lib/x86_64-linux-gnu` precedes oneAPI in `LD_LIBRARY_PATH` and `OCL_ICD_VENDORS=/etc/OpenCL/vendors`), OR `--vision-cpu 1 --vision-model ...` (`+0.000 GiB` GPU VRAM).
 - **Add Copy Lookup (for code editing / doc quoting):** Append `--copy-lookup 1` (`0.00 GiB` VRAM; kept `0` on standard benchmarks).
 - **Non-P2P Chipset PCIe Slot Tip (from `#57`):** On motherboards where Card 1 sits on a chipset slot (`XEN_P2P_MODE=host`), two independent `1× B70` servers outperform host-mode `TP2`, and `--drafter-tree-wide 15` beats `23` in host mode.

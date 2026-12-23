@@ -115,9 +115,21 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
-  mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
-  mo.decode_wire_bf16 = o.decode_wire == "bf16";    // auto = fp32 (a numerics change: opt-in)
-  mo.decode_moe_wire_bf16 = o.decode_moe_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  auto env_default_on = [](const char *name) {
+    const char *e = std::getenv(name);
+    if (!e || !*e) return true;
+    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 && std::strcmp(e, "false") != 0;
+  };
+  mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (or BCS INT8-g32 on TP2)
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";
+  mo.decode_moe_wire_bf16 = o.decode_moe_wire == "bf16";
+  // v1.4.5 Wave-2: INT8-g32 decode wires default ON when --decode-wire / --decode-moe-wire is auto (XEN_QWEN4_WIRE_I8=0 disables).
+  const bool q4_wire_i8 = env_default_on("XEN_QWEN4_WIRE_I8");
+  mo.decode_wire_i8 = o.tp > 1 && o.decode_wire == "auto" && q4_wire_i8;
+  mo.decode_moe_wire_i8 = o.tp > 1 && o.decode_moe_wire == "auto" && q4_wire_i8;
+  // v1.4.5 Wave-2: Level-Zero BCS 3-stage prefill AllReduce default ON on TP2 when --prefill-wire is auto (XEN_QWEN4_BCS_PREFILL=0 disables).
+  mo.prefill_bcs = o.tp == 2 && o.prefill_wire == "auto" && env_default_on("XEN_QWEN4_BCS_PREFILL");
+  mo.copy_lookup = o.copy_lookup != 0;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -145,7 +157,12 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
-    const auto dc = arch::DFlashConfig::load(o.drafter_model);
+    arch::DFlashConfig dc;
+    try {
+      dc = arch::DFlashConfig::load(o.drafter_model);
+    } catch (const std::exception &e) {
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    }
     const auto tc = Config::parse(cfg);
     // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)
     // is checked by its target_layer_ids at load
@@ -156,14 +173,15 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_dir = o.drafter_model;
     if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
     else mo.mtp_dir.clear();
+    const bool is_qwen4 = tc.family == Family::qwen4_moe;
     mo.dflash_ctx_defer = o.drafter_defer;
-    mo.dflash_conf_cut = o.drafter_cut;
+    mo.dflash_conf_cut = resolve_dflash_cut(is_qwen4, /*has_dflash=*/true, o.drafter_cut, o.drafter_cut_explicit);
     // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.dflash_feat_shift = o.drafter_feat_shift;
-    mo.dflash_feat_tap = o.drafter_feat_tap;
+    mo.dflash_feat_tap = resolve_dflash_feat_tap(is_qwen4, /*has_dflash=*/true, o.drafter_feat_tap, o.drafter_feat_tap_explicit);
     mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
   }
   mo.moe_topk = o.moe_topk;  // opt-in test-time top-k (0 = the checkpoint's); validated above
@@ -382,7 +400,14 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: MoE top-k %d routed experts per token instead of the checkpoint's, weights %s (--moe-topk / --moe-topk-norm; Ebing and Glavas 2026, Eq. 4)\n",
                    o_.moe_topk, o_.moe_topk_norm.empty() ? "none" : o_.moe_topk_norm.c_str());
     if (m.has_dflash() && o_.drafter_feat_shift != 0) std::fprintf(stderr, "server: DFlash feature taps one layer earlier (--drafter-feat-shift 1)\n");
-    if (m.has_dflash()) std::fprintf(stderr, "server: DFlash features = %s\n", o_.drafter_feat_tap ? "the attention input (HC mix) of the next layer (--drafter-feat-tap 1)" : "the mean of the HC streams");
+    if (m.has_dflash()) {
+      const int feat_tap = resolve_dflash_feat_tap(m.config().family == Family::qwen4_moe, true, o_.drafter_feat_tap, o_.drafter_feat_tap_explicit);
+      std::fprintf(stderr, "server: DFlash features = %s\n",
+                   feat_tap == 1 ? (o_.drafter_feat_tap_explicit
+                                      ? "the attention input (HC mix) of the next layer (--drafter-feat-tap 1)"
+                                      : "the attention input (HC mix) of the next layer (Qwen4 default)")
+                                 : "the mean of the HC streams");
+    }
     if (ls.hot_asked >= 0)
       std::fprintf(stderr, "server: --hot %lld cut to %lld: that is what the VRAM left after the KV pool, drafter and states holds minus --reserve %.2f GiB "
                            "(more would make the driver evict and page: every step many times slower)\n",

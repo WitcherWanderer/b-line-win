@@ -16,7 +16,7 @@ J={'fetch':(B/'t/test_fetch.cpp',['-include',q(W/'tests/test_extra.hpp')],U),'im
    'vision_host':(S/'tests/test_vision_host.cpp',[],U+h('src_model_vision','src_model_config','src_kernels_pack')),
    'image_prefix':(S/'tests/test_image_prefix_host.cpp',[],U+h('src_core_batch_engine','src_core_engine','src_core_sampler','src_model_kv_spill')),
    'chat_muse':(S/'tests/test_chat_muse.cpp',[],U+h(*['src_text_'+x for x in 'tokenizer unicode json_constraint json_regex jinja chat_registry'.split()],
-     *['src_text_chat_'+x for x in 'nemochonk request template_qwen38 template_qwen4 template_nanbeige template_flint template_dsv41 parse_args parser_qwen3 parser_glm47 parser_dsv41 parser_muse formats'.split()]))}
+     *['src_text_chat_'+x for x in 'nemochonk request template_qwen38 template_qwen4 template_nanbeige template_flint template_dsv41 parse_args parser_qwen3 parser_glm47 parser_dsv41 parser_muse parser_inkling formats'.split()]))}
 def go(k):
     f,x,o=J[k]
     if not f.exists(): return k,'no such test: '+str(f)

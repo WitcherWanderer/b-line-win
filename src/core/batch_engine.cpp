@@ -686,9 +686,19 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   const bool timers = cfg_.step_timers;
   // XEN_VERIFY_FETCH: the verify queues its picks and candidates (the T the code below asks for) behind the
   // step graph, one host wait instead of three
+  bool gpu_sample_ok = false;
+  if (host && m_.device_sample()) {
+    gpu_sample_ok = true;
+    for (int k = 0; k < N && gpu_sample_ok; ++k) {
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (!r.host) continue;
+      if (!r.sampler || r.constraint || r.params.logprobs >= 0 || !r.sampler->gpu_sample_ok())
+        gpu_sample_ok = false;
+    }
+  }
   if (cfg_.verify_fetch) {
     int T = 0;
-    if (host) {
+    if (host && !gpu_sample_ok) {
       std::vector<const Req *> hr;
       for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
       T = cands_for(hr);
@@ -701,17 +711,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
   const auto t_pk = timers ? clock::now() : t_step;
-  // Direct GPU sampling fast path for spec_step (non-tree chains, no constraints/logprobs/penalties).
+  // Direct GPU sampling fast path for spec_step (no constraints/logprobs/penalties).
   bool gpu_sampled = false;
-  if (host && m_.device_sample()) {
-    bool all_ok = true;
-    for (int k = 0; k < N && all_ok; ++k) {
-      const Req &r = *active_[dec[static_cast<size_t>(k)]];
-      if (!r.host) continue;
-      if (!r.sampler || r.constraint || r.params.logprobs >= 0 || !r.sampler->gpu_sample_ok())
-        all_ok = false;
-    }
-    if (all_ok) {
+  if (gpu_sample_ok) {
+    if (true) {
       std::vector<StepModel::GpuSampleReq> greqs(static_cast<size_t>(rows));
       for (auto &g : greqs) g.temperature = 0.0f;
       for (int k = 0; k < N; ++k) {

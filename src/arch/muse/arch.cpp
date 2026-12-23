@@ -30,9 +30,7 @@ bool qat_only(const model::Checkpoint &ck) {
   const char *f = std::getenv("XEN_MUSE_QAT_FULL");
   return f && std::string(f) == "1" && !ck.find("model.language_model.layers.0.self_attn.q_proj.weight_packed");
 }
-
-[[noreturn]] void invariant(const std::string &what) { throw std::runtime_error("muse arch: " + what); }
-
+
 constexpr const char *kPrefix = "model.language_model.";
 constexpr const char *kLayerNorms[4] = {"input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"};
 
@@ -153,7 +151,8 @@ class Muse final : public model::Arch {
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
-    const bool row_split = (p.cards == 2) && (!tp2_row_env || std::string(tp2_row_env) != "0");
+    const bool need_col = (p.force_col_split || p.kv_bytes == 1 || p.kv_v4 || p.seqs > 1);
+    const bool row_split = (p.cards == 2) && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
     std::vector<S> out;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::string key) {
       if (!ck.find(name)) throw std::runtime_error("muse dense plan: missing " + name);
@@ -219,7 +218,8 @@ model::Budget Muse::budget(const model::Checkpoint &ck, const model::DeployParam
     throw std::runtime_error("muse budget: head counts do not split over " + std::to_string(p.cards) + " cards");
   if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("muse budget: kv_bytes must be 1 or 2");
   const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
-  const bool row_split = (p.cards == 2) && (!tp2_row_env || std::string(tp2_row_env) != "0");
+  const bool need_col = (p.force_col_split || p.kv_bytes == 1 || p.kv_v4 || p.seqs > 1);
+  const bool row_split = (p.cards == 2) && (tp2_row_env && *tp2_row_env ? std::string(tp2_row_env) != "0" : !need_col);
   const double C = row_split ? 1.0 : static_cast<double>(p.cards);
   const double hkv_card = row_split ? static_cast<double>(c_.kv_heads) : static_cast<double>(std::max(1, c_.kv_heads / p.cards));
   const double per_w = 4.0 / 8.0 + 2.0 / 32.0 + 0.5 / 32.0;  // codes + fp16 scale + 4-bit zero point per g32 group

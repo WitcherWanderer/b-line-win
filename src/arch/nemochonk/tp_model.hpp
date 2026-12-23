@@ -17,6 +17,10 @@ namespace xenithium::arch::nemochonk {
 class PixtralVisionStore;
 }
 
+namespace xenithium::engram_graft {
+class GraftLayer;
+}
+
 namespace xenithium::nemochonk {
 
 struct TpConfig {
@@ -38,6 +42,7 @@ struct TpConfig {
   int dflash_depth = 0;          // 0 = checkpoint block_size - 1, or 1..15
   int dflash_dense_bytes = 1;    // 1 = int8, 2 = bf16, 4 = int4
   double dflash_cut = 0.02;      // confidence cut (0 = disabled)
+  bool dflash_cut_explicit = false; // true when caller explicitly set --drafter-cut / XEN_DRAFTER_CUT
   int dflash_defer = 64;         // deferred context rows
   int dflash_tree = 0;           // > 0: DFlash-2 tree budget (0 = chain)
   int dflash_tree_wide = 0;      // single-stream wide tree node budget (1..15)
@@ -47,7 +52,10 @@ struct TpConfig {
 class TpStepModel : public core::StepModel {
 public:
   virtual void set_vision_store(const arch::nemochonk::PixtralVisionStore *store) = 0;
+  virtual void set_engram_graft(engram_graft::GraftLayer *graft) = 0;
   virtual sycl::queue *card0_queue() = 0;
+  virtual std::vector<sycl::queue *> card_queues() = 0;
+  virtual void set_engram_graft_spill_key(const std::string &adapter_sha256, float alpha, float tau) = 0;
   virtual bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) = 0;
   virtual uint64_t spill_cap_bytes() const = 0;
   virtual size_t spill_record_bytes(int64_t tokens) const = 0;
