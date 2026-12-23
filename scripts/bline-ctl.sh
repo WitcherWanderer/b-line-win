@@ -18,7 +18,9 @@
 #   scripts/bline-ctl.sh launch ARGS...   the interactive launcher against this B-Line home (passes --root and
 #                                         --bline-home, then ARGS: --check, --render WxH, ...; --dry-run prints
 #                                         the command it would run and exits, even without a build)
-#   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
+#   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID |
+#                                         models install ID [--tier auto|SUBFOLDER] [--with ADDONS] [--dry-run] |
+#                                         models set-engram-dir DIR | models get-engram-dir;
 #                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh agent ARGS...    opt-in agent workspace allow-list: agent status | enable DIR... |
 #                                         allow DIR... | revoke DIR... | disable (OFF by default)

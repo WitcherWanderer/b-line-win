@@ -284,6 +284,11 @@ struct Options {
   // idle card's memory out and replies come back as garbage); -1 = the default (30 in WSL2 mode, off elsewhere),
   // 0 = off (--wsl-keepalive-s / XEN_WSL_KEEPALIVE_S).
   int wsl_keepalive_s = -1;
+
+  // ---- Dory 2.0 elastic loop controls (0/-1/empty = Just Works defaults: K=4, last_loop KV, loop_draft=0) ----
+  int dory_loops = 0;
+  std::string dory_kv_mode;
+  int dory_loop_draft = -1;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

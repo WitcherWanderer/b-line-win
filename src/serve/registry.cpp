@@ -7,6 +7,7 @@
 #include "xenithium/arch/muse/serve.hpp"
 #include "xenithium/arch/inkling2/serve.hpp"
 #include "xenithium/arch/nemotron_h/serve.hpp"
+#include "xenithium/arch/dory2/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #ifdef XENITHIUM_NEMOCHONK
 #include "xenithium/arch/nemochonk/serve.hpp"
@@ -26,6 +27,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::muse::serve_entry(),
       arch::inkling2::serve_entry(),
       arch::nemotron_h::serve_entry(),
+      arch::dory2::serve_entry(),
       arch::ds41::serve_entry(),    // c360: deepseek41, a skeleton: --plan and the option checks work, open() lists what is missing
   };
   return entries;
@@ -49,7 +51,7 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
     for (const auto a : e.archs)
       if (a == arch_id) {
         if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
-        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk" && arch_id != "inkling2" && arch_id != "nemotron_h") throw OptionError("--kv int4 is currently supported on Muse, NemoChonk, Inkling2, and NemotronH only");
+        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk" && arch_id != "inkling2" && arch_id != "nemotron_h" && arch_id != "dory2") throw OptionError("--kv int4 is currently supported on Muse, NemoChonk, Inkling2, NemotronH, and Dory2 only");
         check_lora(e, opt, arch_id);
         return e.open(opt, cfg, arch_id);
       }
@@ -61,7 +63,7 @@ std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std:
     for (const auto a : e.archs)
       if (a == arch_id) {
         if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
-        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk" && arch_id != "inkling2" && arch_id != "nemotron_h") throw OptionError("--kv int4 is currently supported on Muse, NemoChonk, Inkling2, and NemotronH only");
+        if (opt.kv == "int4" && arch_id != "muse" && arch_id != "nemochonk" && arch_id != "inkling2" && arch_id != "nemotron_h" && arch_id != "dory2") throw OptionError("--kv int4 is currently supported on Muse, NemoChonk, Inkling2, NemotronH, and Dory2 only");
         if (!e.plan) throw OptionError("--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
         check_lora(e, opt, arch_id);
         return e.plan(opt, cfg, arch_id);
