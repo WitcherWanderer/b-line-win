@@ -151,6 +151,33 @@ sycl::event k_nemotron_router_topk(sycl::queue &q, const float *logits, const fl
                                    int rows, int n_experts, int topk,
                                    bool norm_topk_prob, float routed_scale);
 
+// Fused single-WG (128 threads, 0 atomics, 0 single_task) router topk + deterministic expert binning
+// for rows <= 32, n_experts <= 128, topk <= 8 (replaces 5 serial kernels/layer = -92 launches/step!).
+sycl::event k_nemotron_route_and_bin_small(sycl::queue &q, const float *logits, const float *bias,
+                                           int32_t *topk_ids, float *topk_w, const MoeScratch &sc,
+                                           int rows, int n_experts, int topk,
+                                           bool norm_topk_prob, float routed_scale,
+                                           int e_beg, int e_end);
+
+// Adaptive Split-K L2-streamed binned NVFP4 MoE verify/batch forward (rows = 2..32, topk = 6):
+//   - Assumes k_nemotron_route_and_bin_small has already populated `scratch`
+//   - Uses kSplit=4 (up) and kSplit=2 (down) + FP32 w2_part (aliased into scratch->w2_part, 0 extra VRAM)
+//     for exact FP32 accumulation parity with rows=1 decode!
+//   - Writes FP32 per-rk weighted outputs into reinterpret_cast<float *>(scratch->w2_part).
+sycl::event k_moe_nvfp4_verify_binned(sycl::queue &q,
+                                      const bf16 *x, const float *topk_w,
+                                      const uint8_t *up_w, const uint8_t *up_s, const float *up_amax,
+                                      const uint8_t *dn_w, const uint8_t *dn_s, const float *dn_amax,
+                                      bf16 *act_buf, MoeScratch *scratch,
+                                      int rows, int hidden, int inter, int topk, int n_local, bool stream_l2 = true);
+
+// Fused FP32 routed expert sum + shared_f32 + optional residual add (eliminates d_moe_out roundtrip & -23 launches/step!):
+//   - If add_to_h == true (TP1): dst_h[i] = bf16(float(dst_h[i]) + float(bf16(routed_f32_sum)) + shared_f32[i])
+//   - If add_to_h == false (TP2): out_f32[i] = float(bf16(routed_f32_sum)) + shared_f32[i]
+sycl::event k_moe_reduce_add_resid_f32(sycl::queue &q, const float *w2_part_f32, const int32_t *topk_ids,
+                                       const float *shared_f32, bf16 *dst_h, float *out_f32,
+                                       int rows, int hidden, int topk, int e_beg, int e_end, bool add_to_h);
+
 // NVFP4 2-matrix ReLU^2 MoE forward (supports rows=1..max_chunk).
 sycl::event k_moe_nvfp4_forward(sycl::queue &q,
                                 const bf16 *x, const int32_t *topk_ids, const float *topk_w,

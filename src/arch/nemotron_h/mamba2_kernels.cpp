@@ -35,8 +35,47 @@ sycl::event k_embed_q8_0(sycl::queue &q, const uint8_t *emb_q8, const int32_t *i
   });
 }
 
+class RmsNorm2688EsimdK;
+class AddRmsNorm2688EsimdK;
+
 sycl::event k_rmsnorm_bf16(sycl::queue &q, const bf16 *x, const bf16 *w, bf16 *out,
                            int rows, int hidden, float eps) {
+  // Fast 1-pass register-cached ESIMD path for Cascade 3 hidden=2688 (8 threads x 336 elems = 2688 exact!)
+  if (hidden == 2688 && rows >= 1 && rows <= 32) {
+    constexpr int kWG = 8;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<RmsNorm2688EsimdK>(
+          sycl::nd_range<1>(static_cast<size_t>(rows) * kWG, kWG),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<kWG * sizeof(float)>();
+            const int r = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int off = tid * 336;
+            const bf16 *xr = x + static_cast<size_t>(r) * 2688 + off;
+            const bf16 *wr = w + off;
+            bf16 *yr = out + static_cast<size_t>(r) * 2688 + off;
+
+            esimd::simd<float, 128> f0 = esimd::convert<float>(esimd::block_load<bf16, 128>(xr + 0));
+            esimd::simd<float, 128> f1 = esimd::convert<float>(esimd::block_load<bf16, 128>(xr + 128));
+            esimd::simd<float, 64> f2 = esimd::convert<float>(esimd::block_load<bf16, 64>(xr + 256));
+            esimd::simd<float, 16> f3 = esimd::convert<float>(esimd::block_load<bf16, 16>(xr + 320));
+
+            const float s2 = esimd::reduce<float>(f0 * f0 + f1 * f1, std::plus<>()) +
+                             esimd::reduce<float>(f2 * f2, std::plus<>()) +
+                             esimd::reduce<float>(f3 * f3, std::plus<>());
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                         esimd::simd<float, 1>(s2));
+            esimd::barrier();
+            const float tot = esimd::reduce<float>(esimd::slm_block_load<float, 8>(0), std::plus<>());
+            const float inv = esimd::rsqrt(tot * (1.0f / 2688.0f) + eps);
+
+            esimd::block_store<bf16, 128>(yr + 0, esimd::convert<bf16>(f0 * inv * esimd::convert<float>(esimd::block_load<bf16, 128>(wr + 0))));
+            esimd::block_store<bf16, 128>(yr + 128, esimd::convert<bf16>(f1 * inv * esimd::convert<float>(esimd::block_load<bf16, 128>(wr + 128))));
+            esimd::block_store<bf16, 64>(yr + 256, esimd::convert<bf16>(f2 * inv * esimd::convert<float>(esimd::block_load<bf16, 64>(wr + 256))));
+            esimd::block_store<bf16, 16>(yr + 320, esimd::convert<bf16>(f3 * inv * esimd::convert<float>(esimd::block_load<bf16, 16>(wr + 320))));
+          });
+    });
+  }
   constexpr int kWG = 256;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> sm(sycl::range<1>(kWG), h);
@@ -45,6 +84,7 @@ sycl::event k_rmsnorm_bf16(sycl::queue &q, const bf16 *x, const bf16 *w, bf16 *o
       const int tid = static_cast<int>(it.get_local_id(0));
       const bf16 *xr = x + static_cast<size_t>(r) * hidden;
       bf16 *yr = out + static_cast<size_t>(r) * hidden;
+
       float s2 = 0.0f;
       for (int i = tid; i < hidden; i += kWG) {
         const float v = static_cast<float>(xr[i]);
@@ -62,6 +102,59 @@ sycl::event k_rmsnorm_bf16(sycl::queue &q, const bf16 *x, const bf16 *w, bf16 *o
       }
     });
   });
+}
+
+sycl::event k_add_rmsnorm_bf16(sycl::queue &q, bf16 *h_inout, const float *delta_f32,
+                               const bf16 *w, bf16 *norm_out,
+                               int rows, int hidden, float eps) {
+  if (hidden == 2688 && rows >= 1 && rows <= 32) {
+    constexpr int kWG = 8;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<AddRmsNorm2688EsimdK>(
+          sycl::nd_range<1>(static_cast<size_t>(rows) * kWG, kWG),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<kWG * sizeof(float)>();
+            const int r = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int off = tid * 336;
+            bf16 *hr = h_inout + static_cast<size_t>(r) * 2688 + off;
+            const float *dr = delta_f32 + static_cast<size_t>(r) * 2688 + off;
+            const bf16 *wr = w + off;
+            bf16 *yr = norm_out + static_cast<size_t>(r) * 2688 + off;
+
+            esimd::simd<bf16, 128> h0 = esimd::convert<bf16>(esimd::convert<float>(esimd::block_load<bf16, 128>(hr + 0)) + esimd::block_load<float, 128>(dr + 0));
+            esimd::simd<bf16, 128> h1 = esimd::convert<bf16>(esimd::convert<float>(esimd::block_load<bf16, 128>(hr + 128)) + esimd::block_load<float, 128>(dr + 128));
+            esimd::simd<bf16, 64> h2 = esimd::convert<bf16>(esimd::convert<float>(esimd::block_load<bf16, 64>(hr + 256)) + esimd::block_load<float, 64>(dr + 256));
+            esimd::simd<bf16, 16> h3 = esimd::convert<bf16>(esimd::convert<float>(esimd::block_load<bf16, 16>(hr + 320)) + esimd::block_load<float, 16>(dr + 320));
+
+            esimd::block_store<bf16, 128>(hr + 0, h0);
+            esimd::block_store<bf16, 128>(hr + 128, h1);
+            esimd::block_store<bf16, 64>(hr + 256, h2);
+            esimd::block_store<bf16, 16>(hr + 320, h3);
+
+            esimd::simd<float, 128> f0 = esimd::convert<float>(h0);
+            esimd::simd<float, 128> f1 = esimd::convert<float>(h1);
+            esimd::simd<float, 64> f2 = esimd::convert<float>(h2);
+            esimd::simd<float, 16> f3 = esimd::convert<float>(h3);
+
+            const float s2 = esimd::reduce<float>(f0 * f0 + f1 * f1, std::plus<>()) +
+                             esimd::reduce<float>(f2 * f2, std::plus<>()) +
+                             esimd::reduce<float>(f3 * f3, std::plus<>());
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                         esimd::simd<float, 1>(s2));
+            esimd::barrier();
+            const float tot = esimd::reduce<float>(esimd::slm_block_load<float, 8>(0), std::plus<>());
+            const float inv = esimd::rsqrt(tot * (1.0f / 2688.0f) + eps);
+
+            esimd::block_store<bf16, 128>(yr + 0, esimd::convert<bf16>(f0 * inv * esimd::convert<float>(esimd::block_load<bf16, 128>(wr + 0))));
+            esimd::block_store<bf16, 128>(yr + 128, esimd::convert<bf16>(f1 * inv * esimd::convert<float>(esimd::block_load<bf16, 128>(wr + 128))));
+            esimd::block_store<bf16, 64>(yr + 256, esimd::convert<bf16>(f2 * inv * esimd::convert<float>(esimd::block_load<bf16, 64>(wr + 256))));
+            esimd::block_store<bf16, 16>(yr + 320, esimd::convert<bf16>(f3 * inv * esimd::convert<float>(esimd::block_load<bf16, 16>(wr + 320))));
+          });
+    });
+  }
+  k_add_residual_f32(q, h_inout, delta_f32, static_cast<int64_t>(rows) * hidden);
+  return k_rmsnorm_bf16(q, h_inout, w, norm_out, rows, hidden, eps);
 }
 
 sycl::event k_add_residual_f32(sycl::queue &q, bf16 *dst, const float *add_f32, int64_t n) {
@@ -103,7 +196,87 @@ sycl::event k_relu2_f32_to_bf16(sycl::queue &q, const float *in, bf16 *out, int6
   });
 }
 
+class Bf16GemmF32Esimd1K;
+class Bf16GemmF32Esimd4K;
+
 sycl::event k_bf16_gemm_f32(sycl::queue &q, const bf16 *x, const bf16 *w, float *y, int M, int N, int K) {
+  // Ultra-fast ESIMD router GEMM: 128 WGs x 16 threads = 2,048 threads (100% B70 saturation!),
+  // 128-byte coalesced BF16 block loads, zero register spills (4 named accumulators per WG).
+  if (M == 1 && (K % 64) == 0 && N > 0) {
+    constexpr int kWG = 16;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Bf16GemmF32Esimd1K>(
+          sycl::nd_range<1>(static_cast<size_t>(N) * kWG, kWG),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<kWG * sizeof(float)>();
+            const int c = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const bf16 *wr = w + static_cast<size_t>(c) * K;
+            esimd::simd<float, 64> acc(0.0f);
+            for (int k = tid * 64; k < K; k += kWG * 64) {
+              esimd::simd<float, 64> wv = esimd::convert<float>(esimd::block_load<bf16, 64>(wr + k));
+              esimd::simd<float, 64> xv = esimd::convert<float>(esimd::block_load<bf16, 64>(x + k));
+              acc += xv * wv;
+            }
+            const float part = esimd::reduce<float>(acc, std::plus<>());
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                         esimd::simd<float, 1>(part));
+            esimd::barrier();
+            if (tid == 0) {
+              y[c] = esimd::reduce<float>(esimd::slm_block_load<float, 16>(0), std::plus<>());
+            }
+          });
+    });
+  }
+  if (M >= 2 && M <= 32 && (K % 64) == 0 && N > 0) {
+    constexpr int kWG = 16;
+    const int n_rg = (M + 3) / 4;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Bf16GemmF32Esimd4K>(
+          sycl::nd_range<2>({static_cast<size_t>(n_rg), static_cast<size_t>(N) * kWG}, {1, kWG}),
+          [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<kWG * 4 * sizeof(float)>();
+            const int rg = static_cast<int>(it.get_group(0));
+            const int c = static_cast<int>(it.get_group(1));
+            const int tid = static_cast<int>(it.get_local_id(1));
+            const int r0 = rg * 4;
+            const int r1 = (r0 + 1 < M) ? (r0 + 1) : r0;
+            const int r2 = (r0 + 2 < M) ? (r0 + 2) : r0;
+            const int r3 = (r0 + 3 < M) ? (r0 + 3) : r0;
+            const bf16 *wr = w + static_cast<size_t>(c) * K;
+            const bf16 *x0 = x + static_cast<size_t>(r0) * K;
+            const bf16 *x1 = x + static_cast<size_t>(r1) * K;
+            const bf16 *x2 = x + static_cast<size_t>(r2) * K;
+            const bf16 *x3 = x + static_cast<size_t>(r3) * K;
+            esimd::simd<float, 64> a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+            for (int k = tid * 64; k < K; k += kWG * 64) {
+              esimd::simd<float, 64> wv = esimd::convert<float>(esimd::block_load<bf16, 64>(wr + k));
+              a0 += esimd::convert<float>(esimd::block_load<bf16, 64>(x0 + k)) * wv;
+              a1 += esimd::convert<float>(esimd::block_load<bf16, 64>(x1 + k)) * wv;
+              a2 += esimd::convert<float>(esimd::block_load<bf16, 64>(x2 + k)) * wv;
+              a3 += esimd::convert<float>(esimd::block_load<bf16, 64>(x3 + k)) * wv;
+            }
+            esimd::simd<float, 4> p;
+            p[0] = esimd::reduce<float>(a0, std::plus<>());
+            p[1] = esimd::reduce<float>(a1, std::plus<>());
+            p[2] = esimd::reduce<float>(a2, std::plus<>());
+            p[3] = esimd::reduce<float>(a3, std::plus<>());
+            esimd::slm_block_store<float, 4>(static_cast<uint32_t>(tid * 16), p);
+            esimd::barrier();
+            if (tid == 0) {
+              esimd::simd<float, 4> tot = esimd::slm_block_load<float, 4>(0);
+#pragma unroll
+              for (int t = 1; t < kWG; ++t) {
+                tot += esimd::slm_block_load<float, 4>(static_cast<uint32_t>(t * 16));
+              }
+              y[static_cast<size_t>(r0) * N + c] = tot[0];
+              if (r0 + 1 < M) y[static_cast<size_t>(r0 + 1) * N + c] = tot[1];
+              if (r0 + 2 < M) y[static_cast<size_t>(r0 + 2) * N + c] = tot[2];
+              if (r0 + 3 < M) y[static_cast<size_t>(r0 + 3) * N + c] = tot[3];
+            }
+          });
+    });
+  }
   constexpr int kSgPerWg = 8;
   constexpr int kWG = kSgPerWg * 16;
   const size_t total_sg = static_cast<size_t>(M) * N;
@@ -366,6 +539,26 @@ sycl::event k_mamba2_gated_rmsnorm(sycl::queue &q, const float *y_f32, const flo
       const bf16 *wr = norm_w + base;
       bf16 *orow = out_bf16 + static_cast<size_t>(r) * d_inner + base;
 
+      if (group_size == 2 * kWG) {
+        // Fast path: 2 elements/thread cached in registers -> 50% fewer exp() & global reads!
+        const int i0 = tid;
+        const int i1 = tid + kWG;
+        const float z0 = static_cast<float>(bf16(zr[i0]));
+        const float z1 = static_cast<float>(bf16(zr[i1]));
+        const float yg0 = yr[i0] * (z0 / (1.0f + sycl::exp(-z0)));
+        const float yg1 = yr[i1] * (z1 / (1.0f + sycl::exp(-z1)));
+        sm[tid] = yg0 * yg0 + yg1 * yg1;
+        sycl::group_barrier(it.get_group());
+        for (int s = kWG / 2; s > 0; s >>= 1) {
+          if (tid < s) sm[tid] += sm[tid + s];
+          sycl::group_barrier(it.get_group());
+        }
+        const float inv = sycl::rsqrt(sm[0] / static_cast<float>(group_size) + eps);
+        orow[i0] = bf16((yg0 * inv) * static_cast<float>(wr[i0]));
+        orow[i1] = bf16((yg1 * inv) * static_cast<float>(wr[i1]));
+        return;
+      }
+
       float s2 = 0.0f;
       for (int i = tid; i < group_size; i += kWG) {
         const float z = static_cast<float>(bf16(zr[i]));
@@ -458,8 +651,9 @@ sycl::event k_mamba2_ssm_esimd_spec(sycl::queue &q, const float *in_proj_f32,
   const size_t total = static_cast<size_t>(n_heads) * head_dim;
   constexpr size_t kWG = 16;
 
-  // Save xbc_act into per-layer verify log via pure kernel (100% SYCL-graph capturable)
-  {
+  // Save xbc_act into per-layer verify log only if caller passed a distinct buffer.
+  // Pass xbc_ver_log == nullptr when xbc_act_f32 is already that layer's persistent mamba_xbc_ver buffer.
+  if (xbc_ver_log != nullptr) {
     const size_t n_cp = static_cast<size_t>(rows) * conv_dim;
     constexpr size_t kCpWG = 256;
     const size_t g_cp = ((n_cp + kCpWG - 1) / kCpWG) * kCpWG;
@@ -585,6 +779,112 @@ sycl::event k_mamba2_commit_spec(sycl::queue &q,
             const float *xbc = xbc_ver_log + static_cast<size_t>(t) * conv_dim;
             const float dtx = dt * xbc[idx];
             const float *B_ptr = xbc + d_inner + static_cast<size_t>(g) * 128;
+            s0 = s0 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 0);
+            s1 = s1 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 32);
+            s2 = s2 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 64);
+            s3 = s3 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 96);
+          }
+
+          esimd::block_store<float, 32>(st_ptr + 0, s0);
+          esimd::block_store<float, 32>(st_ptr + 32, s1);
+          esimd::block_store<float, 32>(st_ptr + 64, s2);
+          esimd::block_store<float, 32>(st_ptr + 96, s3);
+        });
+  });
+}
+
+struct MambaCommitAllArgs {
+  const float *const *d_dt_ver;
+  const float *const *d_xbc_ver;
+  const float *const *d_A_neg;
+  float *const *d_ssm_st;
+  size_t ssm_slot_elems;
+  size_t xbc_ver_slot;
+  size_t dt_ver_slot;
+  int n_mamba;
+  int slot;
+  int keep;
+  int n_heads;
+  int head_dim;
+  int d_inner;
+  int conv_dim;
+  int heads_per_group;
+};
+
+class MambaCommitAllConvK;
+class MambaCommitAllSsmK;
+
+sycl::event k_mamba2_commit_all_layers(sycl::queue &q,
+                                       const bf16 *const *d_conv_ver, const float *const *d_dt_ver,
+                                       const float *const *d_xbc_ver, const float *const *d_A_neg,
+                                       bf16 *const *d_conv_st, float *const *d_ssm_st,
+                                       int n_mamba, int slot, int keep,
+                                       size_t conv_slot_elems, size_t ssm_slot_elems,
+                                       size_t conv_ver_slot, size_t dt_ver_slot, size_t xbc_ver_slot,
+                                       int n_heads, int head_dim, int d_state, int n_groups) {
+  if (d_state != 128) throw std::invalid_argument("k_mamba2_commit_all_layers requires d_state == 128");
+  const int d_inner = n_heads * head_dim;
+  const int conv_dim = d_inner + 2 * n_groups * d_state;
+  const int heads_per_group = n_heads / n_groups;
+
+  // 1. Batched conv_state advance across all n_mamba layers in 1 2D launch (zero integer divide/mod!)
+  constexpr size_t kCWG = 256;
+  const size_t cg = ((static_cast<size_t>(conv_dim) + kCWG - 1) / kCWG) * kCWG;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<MambaCommitAllConvK>(
+        sycl::nd_range<2>({static_cast<size_t>(n_mamba), cg}, {1, kCWG}),
+        [=](sycl::nd_item<2> it) {
+      const int m = static_cast<int>(it.get_group(0));
+      const int c = static_cast<int>(it.get_global_id(1));
+      if (c >= conv_dim) return;
+      bf16 *conv_state = d_conv_st[m] + static_cast<size_t>(slot) * conv_slot_elems;
+      const bf16 *conv_ver_log = d_conv_ver[m] + static_cast<size_t>(slot) * conv_ver_slot;
+      bf16 s0 = conv_state[0 * conv_dim + c];
+      bf16 s1 = conv_state[1 * conv_dim + c];
+      bf16 s2 = conv_state[2 * conv_dim + c];
+      for (int t = 0; t < keep; ++t) {
+        s0 = s1;
+        s1 = s2;
+        s2 = conv_ver_log[static_cast<size_t>(t) * conv_dim + c];
+      }
+      conv_state[0 * conv_dim + c] = s0;
+      conv_state[1 * conv_dim + c] = s1;
+      conv_state[2 * conv_dim + c] = s2;
+    });
+  });
+
+  // 2. Batched FP32 ssm_state advance across all n_mamba layers in 1 ESIMD launch (94,208 threads!)
+  MambaCommitAllArgs a{d_dt_ver, d_xbc_ver, d_A_neg, d_ssm_st,
+                       ssm_slot_elems, xbc_ver_slot, dt_ver_slot,
+                       n_mamba, slot, keep, n_heads, head_dim, d_inner, conv_dim, heads_per_group};
+  constexpr size_t kWG = 16;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<MambaCommitAllSsmK>(
+        sycl::nd_range<2>({static_cast<size_t>(n_mamba), static_cast<size_t>(d_inner)}, {1, kWG}),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          const int m = static_cast<int>(it.get_group(0));
+          const int idx = static_cast<int>(it.get_global_id(1));
+          const int hd = idx / a.head_dim;
+          const int g = hd / a.heads_per_group;
+
+          const float a_val = a.d_A_neg[m][hd];
+          const float *dt_ver_log = a.d_dt_ver[m] + static_cast<size_t>(a.slot) * a.dt_ver_slot;
+          const float *xbc_ver_log = a.d_xbc_ver[m] + static_cast<size_t>(a.slot) * a.xbc_ver_slot;
+          float *st_ptr = a.d_ssm_st[m] + static_cast<size_t>(a.slot) * a.ssm_slot_elems + static_cast<size_t>(idx) * 128;
+
+          esimd::simd<float, 32> s0 = esimd::block_load<float, 32>(st_ptr + 0);
+          esimd::simd<float, 32> s1 = esimd::block_load<float, 32>(st_ptr + 32);
+          esimd::simd<float, 32> s2 = esimd::block_load<float, 32>(st_ptr + 64);
+          esimd::simd<float, 32> s3 = esimd::block_load<float, 32>(st_ptr + 96);
+
+          for (int t = 0; t < a.keep; ++t) {
+            const float dt = dt_ver_log[static_cast<size_t>(t) * a.n_heads + hd];
+            const float log_dA = dt * a_val;
+            float dA = (log_dA < -80.0f) ? 0.0f : esimd::exp(log_dA);
+            if (dA > 1.0f) dA = 1.0f;
+            const float *xbc = xbc_ver_log + static_cast<size_t>(t) * a.conv_dim;
+            const float dtx = dt * xbc[idx];
+            const float *B_ptr = xbc + a.d_inner + static_cast<size_t>(g) * 128;
             s0 = s0 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 0);
             s1 = s1 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 32);
             s2 = s2 * dA + dtx * esimd::block_load<float, 32>(B_ptr + 64);

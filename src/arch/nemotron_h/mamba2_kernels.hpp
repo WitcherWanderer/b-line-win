@@ -17,6 +17,12 @@ sycl::event k_embed_q8_0(sycl::queue &q, const uint8_t *emb_q8, const int32_t *i
 sycl::event k_rmsnorm_bf16(sycl::queue &q, const bf16 *x, const bf16 *w, bf16 *out,
                            int rows, int hidden, float eps);
 
+// Fused h_inout += delta_f32 (with BF16 rounding) followed by RMSNorm(h_inout, w) -> norm_out.
+// Bit-identical to k_add_residual_f32 + k_rmsnorm_bf16; cuts 29 launches + d_h roundtrips per step!
+sycl::event k_add_rmsnorm_bf16(sycl::queue &q, bf16 *h_inout, const float *delta_f32,
+                               const bf16 *w, bf16 *norm_out,
+                               int rows, int hidden, float eps);
+
 // Residual adds: dst_bf16[i] = bf16(float(dst_bf16[i]) + add_f32[i])
 sycl::event k_add_residual_f32(sycl::queue &q, bf16 *dst, const float *add_f32, int64_t n);
 sycl::event k_add_residual_bf16(sycl::queue &q, bf16 *dst, const bf16 *add_bf16, int64_t n);
@@ -84,7 +90,8 @@ sycl::event k_mamba2_conv1d_silu_spec(sycl::queue &q, const float *in_proj_f32,
                                       float *xbc_act_f32,
                                       int rows, int d_inner, int conv_dim, int in_proj_dim);
 
-// Speculative verify ESIMD SSM (READ-ONLY ssm_state, logs dt [rows, n_heads] & xbc_act [rows, conv_dim]).
+// Speculative verify ESIMD SSM (READ-ONLY ssm_state, logs dt [rows, n_heads] & optional xbc_act [rows, conv_dim]).
+// If xbc_ver_log == nullptr (when xbc_act_f32 already aliases persistent mamba_xbc_ver), skips the redundant xbc_act copy kernel.
 sycl::event k_mamba2_ssm_esimd_spec(sycl::queue &q, const float *in_proj_f32,
                                     const float *xbc_act_f32,
                                     const float *A_neg, const float *D_vec, const float *dt_bias,
@@ -100,5 +107,16 @@ sycl::event k_mamba2_commit_spec(sycl::queue &q,
                                  const float *xbc_ver_log, const float *A_neg,
                                  bf16 *conv_state, float *ssm_state,
                                  int keep, int n_heads, int head_dim, int d_state, int n_groups);
+
+// Single-launch batched commit across ALL n_mamba layers (2 kernels total vs 46 un-graphed launches!).
+// All pointer arrays (d_*) MUST reside in device USM with length n_mamba.
+sycl::event k_mamba2_commit_all_layers(sycl::queue &q,
+                                       const bf16 *const *d_conv_ver, const float *const *d_dt_ver,
+                                       const float *const *d_xbc_ver, const float *const *d_A_neg,
+                                       bf16 *const *d_conv_st, float *const *d_ssm_st,
+                                       int n_mamba, int slot, int keep,
+                                       size_t conv_slot_elems, size_t ssm_slot_elems,
+                                       size_t conv_ver_slot, size_t dt_ver_slot, size_t xbc_ver_slot,
+                                       int n_heads, int head_dim, int d_state, int n_groups);
 
 }  // namespace xenithium::arch::nemotron_h

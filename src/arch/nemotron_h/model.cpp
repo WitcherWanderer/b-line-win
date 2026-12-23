@@ -223,11 +223,16 @@ struct Model::Impl {
   bool wire_i8_on = true;
   bool bcs_pf_on = true;
   bool fa_xmx_on = true;
+  bool fast_verify = true;
+  bool moe_stream_binned = false;
   bool prof_on = false;
   bool dump_taps = false;
   bool dumped_taps = false;
   int prof_printed_pf = 0;
   int prof_printed_dec = 0;
+  int prof_printed_ver = 0;
+  int prof_printed_acc = 0;
+  int n_mamba_layers = 0;
 
   int max_b = 512;
   int max_rows_cap = 16;
@@ -311,6 +316,13 @@ struct Model::Impl {
     std::vector<bf16 *> mamba_conv_ver;      // [23], [slots, kMaxSpecRows, c_dim_c]
     std::vector<float *> mamba_dt_ver;       // [23], [slots, kMaxSpecRows, mh_c]
     std::vector<float *> mamba_xbc_ver;      // [23], [slots, kMaxSpecRows, c_dim_c]
+    // Device pointer tables for single-launch 23-layer commit
+    bf16 **d_mamba_conv_st_ptrs = nullptr;
+    float **d_mamba_ssm_st_ptrs = nullptr;
+    bf16 **d_mamba_conv_ver_ptrs = nullptr;
+    float **d_mamba_dt_ver_ptrs = nullptr;
+    float **d_mamba_xbc_ver_ptrs = nullptr;
+    float **d_mamba_A_neg_ptrs = nullptr;
 
     // 6-layer KV cache
     std::vector<KvLayerBuf> kv_layers;
@@ -503,7 +515,10 @@ struct Model::Impl {
     wire_i8_on = env_flag("XEN_CASCADE3_WIRE_I8", opt.wire_i8);
     bcs_pf_on = env_flag("XEN_CASCADE3_BCS_PREFILL", opt.bcs_prefill);
     fa_xmx_on = env_flag("XEN_CASCADE3_FA_XMX", opt.fa_xmx);
+    fast_verify = env_flag("XEN_C3_FAST_VERIFY", true);
+    moe_stream_binned = env_flag("XEN_C3_MOE_STREAM", false);
     prof_on = env_flag("XEN_CASCADE3_PROF", false);
+    if (prof_on) graphs_on = false;
     dump_taps = env_flag("XEN_CASCADE3_DUMP_TAPS", false);
     if (const char *dtm = std::getenv("XEN_CASCADE3_DT_MIN")) cfg.time_step_min = std::strtof(dtm, nullptr);
 
@@ -927,6 +942,27 @@ struct Model::Impl {
           K.mamba_dt_ver[static_cast<size_t>(m)] = dev_alloc<float>(c, static_cast<size_t>(opt.slots) * kMaxSpecRows * mh_c);
           K.mamba_xbc_ver[static_cast<size_t>(m)] = dev_alloc<float>(c, static_cast<size_t>(opt.slots) * kMaxSpecRows * c_dim_c);
         }
+      }
+      n_mamba_layers = n_mamba;
+      if (has_drafter && n_mamba > 0) {
+        std::vector<float *> h_A(static_cast<size_t>(n_mamba), nullptr);
+        for (int l = 0; l < cfg.layers; ++l) {
+          const auto &lw = K.layers[static_cast<size_t>(l)];
+          if (lw.kind == LayerKind::mamba && lw.sub_idx >= 0 && lw.sub_idx < n_mamba) {
+            h_A[static_cast<size_t>(lw.sub_idx)] = lw.A_neg;
+          }
+        }
+        auto up_ptrs = [&]<typename T>(const std::vector<T *> &v) -> T ** {
+          T **dp = dev_alloc<T *>(c, v.size());
+          q.memcpy(dp, v.data(), v.size() * sizeof(T *)).wait();
+          return dp;
+        };
+        K.d_mamba_conv_st_ptrs = up_ptrs(K.mamba_conv_states);
+        K.d_mamba_ssm_st_ptrs = up_ptrs(K.mamba_ssm_states);
+        K.d_mamba_conv_ver_ptrs = up_ptrs(K.mamba_conv_ver);
+        K.d_mamba_dt_ver_ptrs = up_ptrs(K.mamba_dt_ver);
+        K.d_mamba_xbc_ver_ptrs = up_ptrs(K.mamba_xbc_ver);
+        K.d_mamba_A_neg_ptrs = up_ptrs(h_A);
       }
     }
     const size_t mamba_bytes_c0 = cards[0]->bytes_allocated - weights_bytes_c0;
@@ -1545,84 +1581,201 @@ struct Model::Impl {
     const int H = cfg.hidden;
     const int64_t rH = static_cast<int64_t>(n_slots) * H;
     int parity = 0;  // 52 layers = even number of AllReduces -> starts 0, ends 0!
+    const bool do_prof = prof_on && (prof_printed_dec < 6);
+    double t_emb = 0, t_norm = 0, t_m_proj = 0, t_m_conv = 0, t_m_ssm = 0, t_m_gn = 0;
+    double t_a_proj = 0, t_a_kvfa = 0, t_rtr = 0, t_moe_r = 0, t_moe_s = 0, t_ar = 0, t_lm = 0;
+    auto mark = [&](double &acc, auto &&fn) {
+      if (!do_prof) { fn(); return; }
+      wait_all();
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      wait_all();
+      acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
 
-    for (int c = 0; c < nc; ++c) {
-      Card &K = *cards[static_cast<size_t>(c)];
-      k_embed_q8_0(*K.q, K.emb_q8, K.d_tok_ids, K.d_h, n_slots, H);
-    }
-
-    for (int i = 0; i < cfg.layers; ++i) {
-      const LayerKind kind = cfg.layer_kinds[static_cast<size_t>(i)];
+    mark(t_emb, [&] {
       for (int c = 0; c < nc; ++c) {
         Card &K = *cards[static_cast<size_t>(c)];
-        k_rmsnorm_bf16(*K.q, K.d_h, K.layers[static_cast<size_t>(i)].norm_w, K.d_norm, n_slots, H, cfg.rms_eps);
+        k_embed_q8_0(*K.q, K.emb_q8, K.d_tok_ids, K.d_h, n_slots, H);
       }
+    });
+
+    bool norm_ready = false;
+    for (int i = 0; i < cfg.layers; ++i) {
+      const LayerKind kind = cfg.layer_kinds[static_cast<size_t>(i)];
+      if (!norm_ready) {
+        mark(t_norm, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            k_rmsnorm_bf16(*K.q, K.d_h, K.layers[static_cast<size_t>(i)].norm_w, K.d_norm, n_slots, H, cfg.rms_eps);
+          }
+        });
+      }
+      norm_ready = false;
 
       if (kind == LayerKind::mamba) {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          const int m = lw.sub_idx;
-          kernels::dense_gemm(*K.q, n_slots, K.d_norm, lw.w_in_proj, K.d_in_proj);
-          k_mamba2_conv1d_silu_batch(*K.q, K.d_in_proj, lw.conv_w, lw.conv_b,
-                                     K.mamba_conv_states[static_cast<size_t>(m)], K.d_slot_ids,
-                                     K.d_xbc_act, n_slots, d_in_c, c_dim_c, in_dim_c);
-          k_mamba2_ssm_esimd_batch(*K.q, K.d_in_proj, K.d_xbc_act, lw.A_neg, lw.D_vec, lw.dt_bias,
-                                   K.mamba_ssm_states[static_cast<size_t>(m)], K.d_slot_ids, K.d_mamba_y,
-                                   n_slots, mh_c, cfg.mamba_head_dim, cfg.ssm_state_size,
-                                   ng_c, in_dim_c, cfg.time_step_min);
-          k_mamba2_gated_rmsnorm(*K.q, K.d_mamba_y, K.d_in_proj, lw.mamba_norm_w, K.d_proj_in,
-                                 n_slots, d_in_c, ng_c, in_dim_c, cfg.rms_eps);
-          kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, lw.w_out_proj, K.d_out_f32);
-        }
-        allreduce_add_decode(n_slots, parity);
-      } else if (kind == LayerKind::attention) {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          const int a = lw.sub_idx;
-          kernels::dense_gemm(*K.q, n_slots, K.d_norm, lw.w_qkv, K.d_in_proj);
-          k_kv_write_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
-                           K.d_slot_ids, K.d_slot_pos, n_slots, opt.context,
-                           qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
-          k_nope_gqa_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
-                                  K.attn_sc, K.d_proj_in, K.d_slot_ids, K.d_slot_pos,
-                                  n_slots, seq_hint, opt.context, qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
-          kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, lw.w_o_proj, K.d_out_f32);
-        }
-        allreduce_add_decode(n_slots, parity);
-      } else {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          k_bf16_gemm_f32(*K.q, K.d_norm, lw.router_w, K.d_router_f, n_slots, cfg.n_experts, H);
-          k_nemotron_router_topk(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
-                                 n_slots, cfg.n_experts, cfg.topk, cfg.norm_topk_prob, cfg.routed_scaling_factor);
-          if (lw.moe_fmt == MoeFmt::nvfp4) {
-            k_moe_nvfp4_forward(*K.q, K.d_norm, K.d_topk_ids, K.d_topk_w,
-                                lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
-                                K.d_moe_act, K.d_moe_out, &K.moe_sc, n_slots, H, cfg.moe_inter, cfg.topk,
-                                stream_l2, K.e_beg, K.e_end);
-          } else {
-            k_moe_iq_forward(*K.q, lw.moe_fmt, K.d_norm, K.d_topk_ids, K.d_topk_w,
-                             lw.up_iq, lw.dn_iq,
-                             (lw.moe_fmt == MoeFmt::iq3s ? K.iq3s_grid_d : (lw.moe_fmt == MoeFmt::iq2s ? K.iq2s_grid_d : (lw.moe_fmt == MoeFmt::iq2xs ? K.iq2xs_grid_d : K.iq2xxs_grid_d))),
-                             K.iq2xs_signs_d, K.d_moe_act, K.d_moe_out, &K.moe_sc,
-                             n_slots, H, cfg.moe_inter, cfg.topk, stream_l2, K.e_beg, K.e_end);
-          }
-          kernels::dense_gemm(*K.q, n_slots, K.d_norm, lw.w_sh_up, K.d_in_proj);
-          k_relu2_f32_to_bf16(*K.q, K.d_in_proj, K.d_proj_in, static_cast<int64_t>(n_slots) * sh_inter_c);
-          kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, lw.w_sh_dn, K.d_out_f32);
-        }
-        if (nc == 1) {
-          k_add_moe_residual(*cards[0]->q, cards[0]->d_h, cards[0]->d_moe_out, cards[0]->d_out_f32, rH);
-        } else {
-          for (int c = 0; c < 2; ++c) {
+        mark(t_m_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
             Card &K = *cards[static_cast<size_t>(c)];
-            k_sum_routed_shared_f32(*K.q, K.d_moe_out, K.d_out_f32, K.d_out_f32, rH);
+            kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.layers[static_cast<size_t>(i)].w_in_proj, K.d_in_proj);
           }
-          allreduce_add_decode(n_slots, parity);
+        });
+        mark(t_m_conv, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_mamba2_conv1d_silu_batch(*K.q, K.d_in_proj, lw.conv_w, lw.conv_b,
+                                       K.mamba_conv_states[static_cast<size_t>(lw.sub_idx)], K.d_slot_ids,
+                                       K.d_xbc_act, n_slots, d_in_c, c_dim_c, in_dim_c);
+          }
+        });
+        mark(t_m_ssm, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_mamba2_ssm_esimd_batch(*K.q, K.d_in_proj, K.d_xbc_act, lw.A_neg, lw.D_vec, lw.dt_bias,
+                                     K.mamba_ssm_states[static_cast<size_t>(lw.sub_idx)], K.d_slot_ids, K.d_mamba_y,
+                                     n_slots, mh_c, cfg.mamba_head_dim, cfg.ssm_state_size,
+                                     ng_c, in_dim_c, cfg.time_step_min);
+          }
+        });
+        mark(t_m_gn, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_mamba2_gated_rmsnorm(*K.q, K.d_mamba_y, K.d_in_proj, lw.mamba_norm_w, K.d_proj_in,
+                                   n_slots, d_in_c, ng_c, in_dim_c, cfg.rms_eps);
+          }
+        });
+        mark(t_m_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, K.layers[static_cast<size_t>(i)].w_out_proj, K.d_out_f32);
+          }
+        });
+        if (fast_verify && nc == 1 && !(i == 0 && graft_on) && H == 2688 && n_slots <= 32) {
+          const bf16 *next_nw = (i + 1 < cfg.layers) ? cards[0]->layers[static_cast<size_t>(i + 1)].norm_w : cards[0]->final_norm;
+          mark(t_ar, [&] {
+            k_add_rmsnorm_bf16(*cards[0]->q, cards[0]->d_h, cards[0]->d_out_f32, next_nw, cards[0]->d_norm, n_slots, H, cfg.rms_eps);
+          });
+          norm_ready = true;
+        } else {
+          mark(t_ar, [&] { allreduce_add_decode(n_slots, parity); });
         }
+      } else if (kind == LayerKind::attention) {
+        mark(t_a_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.layers[static_cast<size_t>(i)].w_qkv, K.d_in_proj);
+          }
+        });
+        mark(t_a_kvfa, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const int a = K.layers[static_cast<size_t>(i)].sub_idx;
+            k_kv_write_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
+                             K.d_slot_ids, K.d_slot_pos, n_slots, opt.context,
+                             qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
+            k_nope_gqa_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
+                             K.attn_sc, K.d_proj_in, K.d_slot_ids, K.d_slot_pos,
+                             n_slots, seq_hint, opt.context, qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
+          }
+        });
+        mark(t_a_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, K.layers[static_cast<size_t>(i)].w_o_proj, K.d_out_f32);
+          }
+        });
+        if (fast_verify && nc == 1 && !(i == 0 && graft_on) && H == 2688 && n_slots <= 32) {
+          const bf16 *next_nw = (i + 1 < cfg.layers) ? cards[0]->layers[static_cast<size_t>(i + 1)].norm_w : cards[0]->final_norm;
+          mark(t_ar, [&] {
+            k_add_rmsnorm_bf16(*cards[0]->q, cards[0]->d_h, cards[0]->d_out_f32, next_nw, cards[0]->d_norm, n_slots, H, cfg.rms_eps);
+          });
+          norm_ready = true;
+        } else {
+          mark(t_ar, [&] { allreduce_add_decode(n_slots, parity); });
+        }
+      } else {
+        bool all_nvfp4 = fast_verify && (n_slots >= 2) && (n_slots <= 32) &&
+                         (cfg.topk == 6) && ((H % 16) == 0) && ((cfg.moe_inter % 16) == 0);
+        for (int ci = 0; ci < nc && all_nvfp4; ++ci)
+          all_nvfp4 = (cards[static_cast<size_t>(ci)]->layers[static_cast<size_t>(i)].moe_fmt == MoeFmt::nvfp4);
+        const bool use_fast_nvfp4 = all_nvfp4;
+        mark(t_rtr, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_bf16_gemm_f32(*K.q, K.d_norm, lw.router_w, K.d_router_f, n_slots, cfg.n_experts, H);
+            if (use_fast_nvfp4) {
+              k_nemotron_route_and_bin_small(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
+                                             K.moe_sc, n_slots, cfg.n_experts, cfg.topk,
+                                             cfg.norm_topk_prob, cfg.routed_scaling_factor, K.e_beg, K.e_end);
+            } else {
+              k_nemotron_router_topk(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
+                                     n_slots, cfg.n_experts, cfg.topk, cfg.norm_topk_prob, cfg.routed_scaling_factor);
+            }
+          }
+        });
+        mark(t_moe_r, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            if (use_fast_nvfp4) {
+              k_moe_nvfp4_verify_binned(*K.q, K.d_norm, K.d_topk_w,
+                                        lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
+                                        K.d_moe_act, &K.moe_sc, n_slots, H, cfg.moe_inter, cfg.topk, K.e_end - K.e_beg, moe_stream_binned);
+            } else if (lw.moe_fmt == MoeFmt::nvfp4) {
+              k_moe_nvfp4_forward(*K.q, K.d_norm, K.d_topk_ids, K.d_topk_w,
+                                  lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
+                                  K.d_moe_act, K.d_moe_out, &K.moe_sc, n_slots, H, cfg.moe_inter, cfg.topk,
+                                  stream_l2, K.e_beg, K.e_end);
+            } else {
+              k_moe_iq_forward(*K.q, lw.moe_fmt, K.d_norm, K.d_topk_ids, K.d_topk_w,
+                               lw.up_iq, lw.dn_iq,
+                               (lw.moe_fmt == MoeFmt::iq3s ? K.iq3s_grid_d : (lw.moe_fmt == MoeFmt::iq2s ? K.iq2s_grid_d : (lw.moe_fmt == MoeFmt::iq2xs ? K.iq2xs_grid_d : K.iq2xxs_grid_d))),
+                               K.iq2xs_signs_d, K.d_moe_act, K.d_moe_out, &K.moe_sc,
+                               n_slots, H, cfg.moe_inter, cfg.topk, stream_l2, K.e_beg, K.e_end);
+            }
+          }
+        });
+        mark(t_moe_s, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            kernels::dense_gemm(*K.q, n_slots, K.d_norm, lw.w_sh_up, K.d_in_proj);
+            k_relu2_f32_to_bf16(*K.q, K.d_in_proj, K.d_proj_in, static_cast<int64_t>(n_slots) * sh_inter_c);
+            kernels::dense_gemm(*K.q, n_slots, K.d_proj_in, lw.w_sh_dn, K.d_out_f32);
+          }
+        });
+        mark(t_ar, [&] {
+          if (use_fast_nvfp4) {
+            if (nc == 1) {
+              Card &K = *cards[0];
+              k_moe_reduce_add_resid_f32(*K.q, reinterpret_cast<const float *>(K.moe_sc.w2_part),
+                                         K.d_topk_ids, K.d_out_f32, K.d_h, nullptr,
+                                         n_slots, H, cfg.topk, K.e_beg, K.e_end, /*add_to_h=*/true);
+            } else {
+              for (int c = 0; c < 2; ++c) {
+                Card &K = *cards[static_cast<size_t>(c)];
+                k_moe_reduce_add_resid_f32(*K.q, reinterpret_cast<const float *>(K.moe_sc.w2_part),
+                                           K.d_topk_ids, K.d_out_f32, nullptr, K.d_out_f32,
+                                           n_slots, H, cfg.topk, K.e_beg, K.e_end, /*add_to_h=*/false);
+              }
+              allreduce_add_decode(n_slots, parity);
+            }
+          } else {
+            if (nc == 1) {
+              k_add_moe_residual(*cards[0]->q, cards[0]->d_h, cards[0]->d_moe_out, cards[0]->d_out_f32, rH);
+            } else {
+              for (int c = 0; c < 2; ++c) {
+                Card &K = *cards[static_cast<size_t>(c)];
+                k_sum_routed_shared_f32(*K.q, K.d_moe_out, K.d_out_f32, K.d_out_f32, rH);
+              }
+              allreduce_add_decode(n_slots, parity);
+            }
+          }
+        });
       }
 
       if (i == 0 && graft_on) {
@@ -1633,10 +1786,22 @@ struct Model::Impl {
       }
     }
 
-    for (int c = 0; c < nc; ++c) {
-      Card &K = *cards[static_cast<size_t>(c)];
-      k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, n_slots, H, cfg.rms_eps);
-      if (run_lm_head) kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.lm_head, K.d_logits);
+    mark(t_lm, [&] {
+      for (int c = 0; c < nc; ++c) {
+        Card &K = *cards[static_cast<size_t>(c)];
+        if (!norm_ready) k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, n_slots, H, cfg.rms_eps);
+        if (run_lm_head) kernels::dense_gemm(*K.q, n_slots, K.d_norm, K.lm_head, K.d_logits);
+      }
+    });
+
+    if (do_prof) {
+      ++prof_printed_dec;
+      const double tot = t_emb + t_norm + t_m_proj + t_m_conv + t_m_ssm + t_m_gn + t_a_proj + t_a_kvfa + t_rtr + t_moe_r + t_moe_s + t_ar + t_lm;
+      std::fprintf(stderr,
+                   "[PROF dec rows=%d fast=%d] tot=%.2fms | norm=%.2f m_proj=%.2f m_conv=%.2f m_ssm=%.2f m_gn=%.2f "
+                   "a_proj=%.2f a_kvfa=%.2f rtr=%.2f moe_r=%.2f moe_s=%.2f resid=%.2f lm=%.2f emb=%.2f\n",
+                   n_slots, fast_verify ? 1 : 0, tot, t_norm, t_m_proj, t_m_conv, t_m_ssm, t_m_gn,
+                   t_a_proj, t_a_kvfa, t_rtr, t_moe_r, t_moe_s, t_ar, t_lm, t_emb);
     }
   }
 
@@ -1651,97 +1816,233 @@ struct Model::Impl {
     const size_t conv_ver_slot = static_cast<size_t>(kMaxSpecRows) * c_dim_c;
     const size_t dt_ver_slot = static_cast<size_t>(kMaxSpecRows) * mh_c;
 
-    int parity = 0;
-    for (int c = 0; c < nc; ++c) {
-      Card &K = *cards[static_cast<size_t>(c)];
-      k_embed_q8_0(*K.q, K.emb_q8, K.d_tok_ids, K.d_h, total_rows, H);
-    }
+    const bool do_prof = prof_on && (prof_printed_ver < 10);
+    double t_emb = 0, t_norm = 0, t_m_proj = 0, t_m_conv = 0, t_m_ssm = 0, t_m_gn = 0;
+    double t_a_proj = 0, t_a_kvfa = 0, t_rtr = 0, t_moe_r = 0, t_moe_s = 0, t_ar = 0, t_lm = 0, t_df = 0;
+    auto mark = [&](double &acc, auto &&fn) {
+      if (!do_prof) { fn(); return; }
+      wait_all();
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      wait_all();
+      acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
 
-    for (int i = 0; i < cfg.layers; ++i) {
-      const LayerKind kind = cfg.layer_kinds[static_cast<size_t>(i)];
+    int parity = 0;
+    mark(t_emb, [&] {
       for (int c = 0; c < nc; ++c) {
         Card &K = *cards[static_cast<size_t>(c)];
-        k_rmsnorm_bf16(*K.q, K.d_h, K.layers[static_cast<size_t>(i)].norm_w, K.d_norm, total_rows, H, cfg.rms_eps);
+        k_embed_q8_0(*K.q, K.emb_q8, K.d_tok_ids, K.d_h, total_rows, H);
       }
+    });
+
+    bool norm_ready = false;
+    for (int i = 0; i < cfg.layers; ++i) {
+      const LayerKind kind = cfg.layer_kinds[static_cast<size_t>(i)];
+      if (!norm_ready) {
+        mark(t_norm, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            k_rmsnorm_bf16(*K.q, K.d_h, K.layers[static_cast<size_t>(i)].norm_w, K.d_norm, total_rows, H, cfg.rms_eps);
+          }
+        });
+      }
+      norm_ready = false;
 
       if (kind == LayerKind::mamba) {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          const int m = lw.sub_idx;
-          kernels::dense_gemm(*K.q, total_rows, K.d_norm, lw.w_in_proj, K.d_in_proj);
-          for (size_t s = 0; s < seg_slots.size(); ++s) {
-            const int sl = seg_slots[s];
-            const int sr = seg_rows[s];
-            const int r0 = seg_row0[s];
-            k_mamba2_conv1d_silu_spec(*K.q, K.d_in_proj + static_cast<size_t>(r0) * in_dim_c,
-                                      lw.conv_w, lw.conv_b,
-                                      K.mamba_conv_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_slot_elems,
-                                      K.mamba_conv_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
-                                      K.d_xbc_act + static_cast<size_t>(r0) * c_dim_c,
-                                      sr, d_in_c, c_dim_c, in_dim_c);
-            k_mamba2_ssm_esimd_spec(*K.q, K.d_in_proj + static_cast<size_t>(r0) * in_dim_c,
-                                    K.d_xbc_act + static_cast<size_t>(r0) * c_dim_c,
-                                    lw.A_neg, lw.D_vec, lw.dt_bias,
-                                    K.mamba_ssm_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * ssm_slot_elems,
-                                    K.mamba_dt_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * dt_ver_slot,
-                                    K.mamba_xbc_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
-                                    K.d_mamba_y + static_cast<size_t>(r0) * d_in_c,
-                                    sr, mh_c, cfg.mamba_head_dim, cfg.ssm_state_size,
-                                    ng_c, in_dim_c, cfg.time_step_min);
-          }
-          k_mamba2_gated_rmsnorm(*K.q, K.d_mamba_y, K.d_in_proj, lw.mamba_norm_w, K.d_proj_in,
-                                 total_rows, d_in_c, ng_c, in_dim_c, cfg.rms_eps);
-          kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, lw.w_out_proj, K.d_out_f32);
-        }
-        allreduce_add_decode(total_rows, parity);
-      } else if (kind == LayerKind::attention) {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          const int a = lw.sub_idx;
-          kernels::dense_gemm(*K.q, total_rows, K.d_norm, lw.w_qkv, K.d_in_proj);
-          k_kv_write_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
-                           K.d_slot_ids, K.d_slot_pos, total_rows, opt.context,
-                           qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
-          k_nope_gqa_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)], K.attn_sc,
-                           K.d_proj_in, K.d_slot_ids, K.d_slot_pos, total_rows, seq_hint, opt.context,
-                           qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
-          kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, lw.w_o_proj, K.d_out_f32);
-        }
-        allreduce_add_decode(total_rows, parity);
-      } else {
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          const auto &lw = K.layers[static_cast<size_t>(i)];
-          k_bf16_gemm_f32(*K.q, K.d_norm, lw.router_w, K.d_router_f, total_rows, cfg.n_experts, H);
-          k_nemotron_router_topk(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
-                                 total_rows, cfg.n_experts, cfg.topk, cfg.norm_topk_prob, cfg.routed_scaling_factor);
-          if (lw.moe_fmt == MoeFmt::nvfp4) {
-            k_moe_nvfp4_forward(*K.q, K.d_norm, K.d_topk_ids, K.d_topk_w,
-                                lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
-                                K.d_moe_act, K.d_moe_out, &K.moe_sc, total_rows, H, cfg.moe_inter, cfg.topk,
-                                stream_l2, K.e_beg, K.e_end);
-          } else {
-            k_moe_iq_forward(*K.q, lw.moe_fmt, K.d_norm, K.d_topk_ids, K.d_topk_w,
-                             lw.up_iq, lw.dn_iq,
-                             (lw.moe_fmt == MoeFmt::iq3s ? K.iq3s_grid_d : (lw.moe_fmt == MoeFmt::iq2s ? K.iq2s_grid_d : (lw.moe_fmt == MoeFmt::iq2xs ? K.iq2xs_grid_d : K.iq2xxs_grid_d))),
-                             K.iq2xs_signs_d, K.d_moe_act, K.d_moe_out, &K.moe_sc,
-                             total_rows, H, cfg.moe_inter, cfg.topk, stream_l2, K.e_beg, K.e_end);
-          }
-          kernels::dense_gemm(*K.q, total_rows, K.d_norm, lw.w_sh_up, K.d_in_proj);
-          k_relu2_f32_to_bf16(*K.q, K.d_in_proj, K.d_proj_in, static_cast<int64_t>(total_rows) * sh_inter_c);
-          kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, lw.w_sh_dn, K.d_out_f32);
-        }
-        if (nc == 1) {
-          k_add_moe_residual(*cards[0]->q, cards[0]->d_h, cards[0]->d_moe_out, cards[0]->d_out_f32, rH);
-        } else {
-          for (int c = 0; c < 2; ++c) {
+        mark(t_m_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
             Card &K = *cards[static_cast<size_t>(c)];
-            k_sum_routed_shared_f32(*K.q, K.d_moe_out, K.d_out_f32, K.d_out_f32, rH);
+            kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.layers[static_cast<size_t>(i)].w_in_proj, K.d_in_proj);
           }
-          allreduce_add_decode(total_rows, parity);
+        });
+        mark(t_m_conv, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            const int m = lw.sub_idx;
+            for (size_t s = 0; s < seg_slots.size(); ++s) {
+              const int sl = seg_slots[s];
+              const int sr = seg_rows[s];
+              const int r0 = seg_row0[s];
+              const bool use_direct_xbc = fast_verify && !K.mamba_xbc_ver.empty() &&
+                                          sl >= 0 && sl < opt.slots && sr <= kMaxSpecRows;
+              float *xbc_dst = use_direct_xbc
+                                   ? (K.mamba_xbc_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot)
+                                   : (K.d_xbc_act + static_cast<size_t>(r0) * c_dim_c);
+              k_mamba2_conv1d_silu_spec(*K.q, K.d_in_proj + static_cast<size_t>(r0) * in_dim_c,
+                                        lw.conv_w, lw.conv_b,
+                                        K.mamba_conv_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_slot_elems,
+                                        K.mamba_conv_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
+                                        xbc_dst,
+                                        sr, d_in_c, c_dim_c, in_dim_c);
+            }
+          }
+        });
+        mark(t_m_ssm, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            const int m = lw.sub_idx;
+            for (size_t s = 0; s < seg_slots.size(); ++s) {
+              const int sl = seg_slots[s];
+              const int sr = seg_rows[s];
+              const int r0 = seg_row0[s];
+              const bool use_direct_xbc = fast_verify && !K.mamba_xbc_ver.empty() &&
+                                          sl >= 0 && sl < opt.slots && sr <= kMaxSpecRows;
+              float *xbc_ver = (!K.mamba_xbc_ver.empty() && sl >= 0 && sl < opt.slots && sr <= kMaxSpecRows)
+                                   ? (K.mamba_xbc_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot)
+                                   : nullptr;
+              const float *xbc_src = use_direct_xbc ? xbc_ver : (K.d_xbc_act + static_cast<size_t>(r0) * c_dim_c);
+              k_mamba2_ssm_esimd_spec(*K.q, K.d_in_proj + static_cast<size_t>(r0) * in_dim_c,
+                                      xbc_src,
+                                      lw.A_neg, lw.D_vec, lw.dt_bias,
+                                      K.mamba_ssm_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * ssm_slot_elems,
+                                      K.mamba_dt_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * dt_ver_slot,
+                                      use_direct_xbc ? nullptr : xbc_ver,
+                                      K.d_mamba_y + static_cast<size_t>(r0) * d_in_c,
+                                      sr, mh_c, cfg.mamba_head_dim, cfg.ssm_state_size,
+                                      ng_c, in_dim_c, cfg.time_step_min);
+            }
+          }
+        });
+        mark(t_m_gn, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_mamba2_gated_rmsnorm(*K.q, K.d_mamba_y, K.d_in_proj, lw.mamba_norm_w, K.d_proj_in,
+                                   total_rows, d_in_c, ng_c, in_dim_c, cfg.rms_eps);
+          }
+        });
+        mark(t_m_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, K.layers[static_cast<size_t>(i)].w_out_proj, K.d_out_f32);
+          }
+        });
+        if (fast_verify && nc == 1 && !(i == 0 && graft_on) && H == 2688 && total_rows <= 32) {
+          const bf16 *next_nw = (i + 1 < cfg.layers) ? cards[0]->layers[static_cast<size_t>(i + 1)].norm_w : cards[0]->final_norm;
+          mark(t_ar, [&] {
+            k_add_rmsnorm_bf16(*cards[0]->q, cards[0]->d_h, cards[0]->d_out_f32, next_nw, cards[0]->d_norm, total_rows, H, cfg.rms_eps);
+          });
+          norm_ready = true;
+        } else {
+          mark(t_ar, [&] { allreduce_add_decode(total_rows, parity); });
         }
+      } else if (kind == LayerKind::attention) {
+        mark(t_a_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.layers[static_cast<size_t>(i)].w_qkv, K.d_in_proj);
+          }
+        });
+        mark(t_a_kvfa, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const int a = K.layers[static_cast<size_t>(i)].sub_idx;
+            k_kv_write_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)],
+                             K.d_slot_ids, K.d_slot_pos, total_rows, opt.context,
+                             qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
+            k_nope_gqa_batch(*K.q, K.d_in_proj, K.kv_layers[static_cast<size_t>(a)], K.attn_sc,
+                             K.d_proj_in, K.d_slot_ids, K.d_slot_pos, total_rows, seq_hint, opt.context,
+                             qh_c, kvh_c, cfg.head_dim, opt.kv_mode);
+          }
+        });
+        mark(t_a_proj, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, K.layers[static_cast<size_t>(i)].w_o_proj, K.d_out_f32);
+          }
+        });
+        if (fast_verify && nc == 1 && !(i == 0 && graft_on) && H == 2688 && total_rows <= 32) {
+          const bf16 *next_nw = (i + 1 < cfg.layers) ? cards[0]->layers[static_cast<size_t>(i + 1)].norm_w : cards[0]->final_norm;
+          mark(t_ar, [&] {
+            k_add_rmsnorm_bf16(*cards[0]->q, cards[0]->d_h, cards[0]->d_out_f32, next_nw, cards[0]->d_norm, total_rows, H, cfg.rms_eps);
+          });
+          norm_ready = true;
+        } else {
+          mark(t_ar, [&] { allreduce_add_decode(total_rows, parity); });
+        }
+      } else {
+        bool all_nvfp4 = fast_verify && (total_rows >= 2) && (total_rows <= 32) &&
+                         (cfg.topk == 6) && ((H % 16) == 0) && ((cfg.moe_inter % 16) == 0);
+        for (int ci = 0; ci < nc && all_nvfp4; ++ci)
+          all_nvfp4 = (cards[static_cast<size_t>(ci)]->layers[static_cast<size_t>(i)].moe_fmt == MoeFmt::nvfp4);
+        const bool use_fast_nvfp4 = all_nvfp4;
+        mark(t_rtr, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            k_bf16_gemm_f32(*K.q, K.d_norm, lw.router_w, K.d_router_f, total_rows, cfg.n_experts, H);
+            if (use_fast_nvfp4) {
+              k_nemotron_route_and_bin_small(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
+                                             K.moe_sc, total_rows, cfg.n_experts, cfg.topk,
+                                             cfg.norm_topk_prob, cfg.routed_scaling_factor, K.e_beg, K.e_end);
+            } else {
+              k_nemotron_router_topk(*K.q, K.d_router_f, lw.router_bias, K.d_topk_ids, K.d_topk_w,
+                                     total_rows, cfg.n_experts, cfg.topk, cfg.norm_topk_prob, cfg.routed_scaling_factor);
+            }
+          }
+        });
+        mark(t_moe_r, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            if (use_fast_nvfp4) {
+              k_moe_nvfp4_verify_binned(*K.q, K.d_norm, K.d_topk_w,
+                                        lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
+                                        K.d_moe_act, &K.moe_sc, total_rows, H, cfg.moe_inter, cfg.topk, K.e_end - K.e_beg, moe_stream_binned);
+            } else if (lw.moe_fmt == MoeFmt::nvfp4) {
+              k_moe_nvfp4_forward(*K.q, K.d_norm, K.d_topk_ids, K.d_topk_w,
+                                  lw.up_w, lw.up_s, lw.up_amax, lw.dn_w, lw.dn_s, lw.dn_amax,
+                                  K.d_moe_act, K.d_moe_out, &K.moe_sc, total_rows, H, cfg.moe_inter, cfg.topk,
+                                  stream_l2, K.e_beg, K.e_end);
+            } else {
+              k_moe_iq_forward(*K.q, lw.moe_fmt, K.d_norm, K.d_topk_ids, K.d_topk_w,
+                               lw.up_iq, lw.dn_iq,
+                               (lw.moe_fmt == MoeFmt::iq3s ? K.iq3s_grid_d : (lw.moe_fmt == MoeFmt::iq2s ? K.iq2s_grid_d : (lw.moe_fmt == MoeFmt::iq2xs ? K.iq2xs_grid_d : K.iq2xxs_grid_d))),
+                               K.iq2xs_signs_d, K.d_moe_act, K.d_moe_out, &K.moe_sc,
+                               total_rows, H, cfg.moe_inter, cfg.topk, stream_l2, K.e_beg, K.e_end);
+            }
+          }
+        });
+        mark(t_moe_s, [&] {
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            const auto &lw = K.layers[static_cast<size_t>(i)];
+            kernels::dense_gemm(*K.q, total_rows, K.d_norm, lw.w_sh_up, K.d_in_proj);
+            k_relu2_f32_to_bf16(*K.q, K.d_in_proj, K.d_proj_in, static_cast<int64_t>(total_rows) * sh_inter_c);
+            kernels::dense_gemm(*K.q, total_rows, K.d_proj_in, lw.w_sh_dn, K.d_out_f32);
+          }
+        });
+        mark(t_ar, [&] {
+          if (use_fast_nvfp4) {
+            if (nc == 1) {
+              Card &K = *cards[0];
+              k_moe_reduce_add_resid_f32(*K.q, reinterpret_cast<const float *>(K.moe_sc.w2_part),
+                                         K.d_topk_ids, K.d_out_f32, K.d_h, nullptr,
+                                         total_rows, H, cfg.topk, K.e_beg, K.e_end, /*add_to_h=*/true);
+            } else {
+              for (int c = 0; c < 2; ++c) {
+                Card &K = *cards[static_cast<size_t>(c)];
+                k_moe_reduce_add_resid_f32(*K.q, reinterpret_cast<const float *>(K.moe_sc.w2_part),
+                                           K.d_topk_ids, K.d_out_f32, nullptr, K.d_out_f32,
+                                           total_rows, H, cfg.topk, K.e_beg, K.e_end, /*add_to_h=*/false);
+              }
+              allreduce_add_decode(total_rows, parity);
+            }
+          } else {
+            if (nc == 1) {
+              k_add_moe_residual(*cards[0]->q, cards[0]->d_h, cards[0]->d_moe_out, cards[0]->d_out_f32, rH);
+            } else {
+              for (int c = 0; c < 2; ++c) {
+                Card &K = *cards[static_cast<size_t>(c)];
+                k_sum_routed_shared_f32(*K.q, K.d_moe_out, K.d_out_f32, K.d_out_f32, rH);
+              }
+              allreduce_add_decode(total_rows, parity);
+            }
+          }
+        });
       }
 
       if (i == 0 && graft_on) {
@@ -1752,18 +2053,32 @@ struct Model::Impl {
       }
 
       if (dflash && df_feat_at[static_cast<size_t>(i)] >= 0) {
-        const int fj = df_feat_at[static_cast<size_t>(i)];
-        for (int c = 0; c < nc; ++c) {
-          Card &K = *cards[static_cast<size_t>(c)];
-          dflash->capture(c, *K.q, fj, K.d_h, total_rows, dflash->step_features(c));
-        }
+        mark(t_df, [&] {
+          const int fj = df_feat_at[static_cast<size_t>(i)];
+          for (int c = 0; c < nc; ++c) {
+            Card &K = *cards[static_cast<size_t>(c)];
+            dflash->capture(c, *K.q, fj, K.d_h, total_rows, dflash->step_features(c));
+          }
+        });
       }
     }
 
-    for (int c = 0; c < nc; ++c) {
-      Card &K = *cards[static_cast<size_t>(c)];
-      k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, total_rows, H, cfg.rms_eps);
-      if (run_lm_head) kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.lm_head, K.d_logits);
+    mark(t_lm, [&] {
+      for (int c = 0; c < nc; ++c) {
+        Card &K = *cards[static_cast<size_t>(c)];
+        if (!norm_ready) k_rmsnorm_bf16(*K.q, K.d_h, K.final_norm, K.d_norm, total_rows, H, cfg.rms_eps);
+        if (run_lm_head) kernels::dense_gemm(*K.q, total_rows, K.d_norm, K.lm_head, K.d_logits);
+      }
+    });
+
+    if (do_prof) {
+      ++prof_printed_ver;
+      const double tot = t_emb + t_norm + t_m_proj + t_m_conv + t_m_ssm + t_m_gn + t_a_proj + t_a_kvfa + t_rtr + t_moe_r + t_moe_s + t_ar + t_lm + t_df;
+      std::fprintf(stderr,
+                   "[PROF verify rows=%d fast=%d] tot=%.2fms | norm=%.2f m_proj=%.2f m_conv=%.2f m_ssm=%.2f m_gn=%.2f "
+                   "a_proj=%.2f a_kvfa=%.2f rtr=%.2f moe_r=%.2f moe_s=%.2f resid=%.2f lm=%.2f df_cap=%.2f emb=%.2f\n",
+                   total_rows, fast_verify ? 1 : 0, tot, t_norm, t_m_proj, t_m_conv, t_m_ssm, t_m_gn,
+                   t_a_proj, t_a_kvfa, t_rtr, t_moe_r, t_moe_s, t_ar, t_lm, t_df, t_emb);
     }
   }
 
@@ -2150,25 +2465,42 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
   const size_t conv_ver_slot = static_cast<size_t>(Impl::kMaxSpecRows) * m_->c_dim_c;
   const size_t dt_ver_slot = static_cast<size_t>(Impl::kMaxSpecRows) * m_->mh_c;
 
+  const bool do_prof = m_->prof_on && (m_->prof_printed_acc < 10);
+  double t_commit = 0.0, t_dflash = 0.0;
+  int prof_keep = 0;
+  if (do_prof) m_->wait_all();
+  const auto tc0 = std::chrono::steady_clock::now();
+
   // 1. Bit-exact Mamba-2 commit on all 23 Mamba layers across all cards
   for (size_t i = 0; i < n_acc; ++i) {
     const int sl = m_->last_seg_slots[i];
     const int keep = std::clamp(a[i].n, 0, m_->last_seg_rows[i]);
     if (keep <= 0) continue;
+    prof_keep = keep;
     for (int c = 0; c < m_->nc; ++c) {
       auto &K = *m_->cards[static_cast<size_t>(c)];
-      for (int l = 0; l < m_->cfg.layers; ++l) {
-        const auto &lw = K.layers[static_cast<size_t>(l)];
-        if (lw.kind != LayerKind::mamba) continue;
-        const int m = lw.sub_idx;
-        k_mamba2_commit_spec(*K.q,
-                             K.mamba_conv_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
-                             K.mamba_dt_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * dt_ver_slot,
-                             K.mamba_xbc_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
-                             lw.A_neg,
-                             K.mamba_conv_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_slot_elems,
-                             K.mamba_ssm_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * ssm_slot_elems,
-                             keep, m_->mh_c, m_->cfg.mamba_head_dim, m_->cfg.ssm_state_size, m_->ng_c);
+      if (m_->fast_verify && K.d_mamba_ssm_st_ptrs != nullptr && m_->n_mamba_layers > 0) {
+        k_mamba2_commit_all_layers(*K.q,
+                                   K.d_mamba_conv_ver_ptrs, K.d_mamba_dt_ver_ptrs,
+                                   K.d_mamba_xbc_ver_ptrs, K.d_mamba_A_neg_ptrs,
+                                   K.d_mamba_conv_st_ptrs, K.d_mamba_ssm_st_ptrs,
+                                   m_->n_mamba_layers, sl, keep,
+                                   conv_slot_elems, ssm_slot_elems, conv_ver_slot, dt_ver_slot, conv_ver_slot,
+                                   m_->mh_c, m_->cfg.mamba_head_dim, m_->cfg.ssm_state_size, m_->ng_c);
+      } else {
+        for (int l = 0; l < m_->cfg.layers; ++l) {
+          const auto &lw = K.layers[static_cast<size_t>(l)];
+          if (lw.kind != LayerKind::mamba) continue;
+          const int m = lw.sub_idx;
+          k_mamba2_commit_spec(*K.q,
+                               K.mamba_conv_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
+                               K.mamba_dt_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * dt_ver_slot,
+                               K.mamba_xbc_ver[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_ver_slot,
+                               lw.A_neg,
+                               K.mamba_conv_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * conv_slot_elems,
+                               K.mamba_ssm_states[static_cast<size_t>(m)] + static_cast<size_t>(sl) * ssm_slot_elems,
+                               keep, m_->mh_c, m_->cfg.mamba_head_dim, m_->cfg.ssm_state_size, m_->ng_c);
+        }
       }
     }
     if (m_->graft) {
@@ -2177,7 +2509,11 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
     }
     m_->slot_pos[static_cast<size_t>(sl)] = m_->last_seg_pos0[i] + keep;
   }
-  m_->wait_all();
+  // On single-card (nc == 1), DFlash runs on the exact same in-order cards[0]->q
+  // and never reads Mamba states, so skipping wait_all() overlaps commit with DFlash launch.
+  if (do_prof || !m_->dflash || !m_->fast_verify || m_->nc > 1) m_->wait_all();
+  if (do_prof) t_commit = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+  const auto td0 = std::chrono::steady_clock::now();
 
   // 2. Feed verified context rows to DFlash and draft next chain per segment
   if (m_->dflash) {
@@ -2207,6 +2543,13 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
       if (!res.empty()) out[i] = std::move(res[0]);
       if (static_cast<int>(out[i].size()) > req_d) out[i].resize(static_cast<size_t>(std::max(0, req_d)));
     }
+  }
+  if (do_prof) {
+    m_->wait_all();
+    t_dflash = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    ++m_->prof_printed_acc;
+    std::fprintf(stderr, "[PROF accept keep=%d fast=%d] tot=%.2fms | mamba_commit=%.2f dflash_pass=%.2f\n",
+                 prof_keep, m_->fast_verify ? 1 : 0, t_commit + t_dflash, t_commit, t_dflash);
   }
   m_->last_seg_slots.clear();
   m_->last_seg_rows.clear();
