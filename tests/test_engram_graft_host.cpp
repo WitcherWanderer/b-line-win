@@ -1037,6 +1037,34 @@ void test_real_phase1_muse_adapter_and_donor_tok() {
   }
 }
 
+// Guard against silent no-op Engram grafts: every arch serve.cpp that constructs an
+// engram_graft::GraftLayer MUST call bind_recipient_tokenizer(&tok) inside Backend::start().
+void test_all_graft_backends_bind_recipient_tokenizer() {
+  const fs::path arch_root = fs::path(XENITHIUM_SOURCE_DIR) / "src" / "arch";
+  int checked_arches = 0;
+  bool saw_dory2 = false;
+  for (const auto &ent : fs::directory_iterator(arch_root)) {
+    if (!ent.is_directory()) continue;
+    const fs::path serve_cpp = ent.path() / "serve.cpp";
+    if (!fs::exists(serve_cpp)) continue;
+    std::ifstream ifs(serve_cpp);
+    const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (src.find("engram_graft::GraftLayer") == std::string::npos) continue;
+    ++checked_arches;
+    const std::string arch_name = ent.path().filename().string();
+    if (arch_name == "dory2") saw_dory2 = true;
+    const size_t start_pos = src.find("void start(");
+    const size_t body_end = (start_pos != std::string::npos) ? src.find("\n  }", start_pos) : std::string::npos;
+    const std::string start_body = (start_pos != std::string::npos && body_end != std::string::npos)
+                                       ? src.substr(start_pos, body_end - start_pos)
+                                       : std::string();
+    const bool has_bind = start_body.find("bind_recipient_tokenizer(&tok)") != std::string::npos;
+    check(has_bind, ("arch " + arch_name + " serve.cpp binds recipient tokenizer in Backend::start()").c_str());
+  }
+  check(saw_dory2 && checked_arches >= 5,
+        "verified bind_recipient_tokenizer across dory2 and all >=5 Engram-graft serve backends");
+}
+
 }  // namespace
 
 int main() {
@@ -1056,6 +1084,7 @@ int main() {
     test_real_phase1_muse_adapter_and_donor_tok();
     test_inkling2_coda18_adapter_and_parity(tmp);
     test_clean_room_ip_gate();
+    test_all_graft_backends_bind_recipient_tokenizer();
   } catch (const std::exception &e) {
     ++g_fail;
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

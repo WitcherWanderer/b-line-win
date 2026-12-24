@@ -358,7 +358,9 @@ class Backend final : public serve::Backend {
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 40.0; }
-  void start(core::BatchEngine &, const text::Tokenizer &, bool) override {}
+  void start(core::BatchEngine &, const text::Tokenizer &tok, bool) override {
+    if (graft_) graft_->bind_recipient_tokenizer(&tok);
+  }
   std::vector<server::Device> devices() const override { return model_.devices(); }
   std::string drafter() const override { return model_.drafter_name(); }
 
