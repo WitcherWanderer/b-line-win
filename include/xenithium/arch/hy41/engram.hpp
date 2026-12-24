@@ -1,0 +1,95 @@
+// B-Line · Hy4.1-flash zero-VRAM HY41ENG1 Engram store (bit-exact FP8-E4M3 & INT8, RAM mmap + async NVMe pread).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace xenithium::arch::hy41 {
+
+enum class EngramBackend { mmap, pread };
+
+// Bit-exact IEEE-like FP8 E4M3FN (PyTorch torch.float8_e4m3fn) byte -> float32 LUT (0.000000 max error).
+float fp8_e4m3fn_to_f32(uint8_t b);
+uint16_t f32_to_bf16_rne(float f);
+float bf16_to_f32(uint16_t h);
+
+// Decode a single 100-byte HY41ENG1 row (96 B fp8_e4m3fn or int8 payload + 4 B little-endian f32 scale)
+// into 96 bf16 values. Matches upstream `_fp8_round_trip` bit-for-bit when mode == 1 (fp8_e4m3).
+void decode_engram_row_bf16(const uint8_t row100[100], uint32_t mode, uint16_t out96_bf16[96]);
+
+class EngramLayerReader {
+ public:
+  EngramLayerReader() = default;
+  ~EngramLayerReader();
+
+  EngramLayerReader(const EngramLayerReader &) = delete;
+  EngramLayerReader &operator=(const EngramLayerReader &) = delete;
+  EngramLayerReader(EngramLayerReader &&other) noexcept;
+  EngramLayerReader &operator=(EngramLayerReader &&other) noexcept;
+
+  void open(const std::string &bin_path, const std::string &lut_path, int layer_idx_expected,
+            const std::vector<int64_t> &head_vocab_sizes, const std::vector<int64_t> &head_offsets,
+            const std::vector<int64_t> &hash_multipliers, int pad_id, EngramBackend backend);
+  void close();
+
+  bool is_open() const { return fd_ >= 0; }
+  int layer_idx() const { return layer_idx_; }
+  uint32_t mode() const { return mode_; }  // 1 = fp8_e4m3 (bit-exact), 2 = int8
+  uint64_t n_rows() const { return n_rows_; }
+  int head_dim() const { return head_dim_; }
+  int num_heads() const { return static_cast<int>(head_vocab_sizes_.size()); }
+  EngramBackend backend() const { return backend_; }
+
+  // Compute exact 16 global flat row indices for one token given [tok_t, tok_tm1, tok_tm2].
+  void hash_token(int32_t tok_t, int32_t tok_tm1, int32_t tok_tm2, int64_t out_flat_idx[16]) const;
+
+  // Read & decode `n_indices` rows (each 96 bf16) into `out_bf16` ([n_indices * 96]).
+  // For backend == pread and n_indices >= 32, dispatches across a small thread pool for NVMe queue depth.
+  void lookup_rows_bf16(const int64_t *flat_indices, int n_indices, uint16_t *out_bf16) const;
+
+ private:
+  int fd_ = -1;
+  void *mm_ = nullptr;
+  size_t mm_len_ = 0;
+  int layer_idx_ = -1;
+  uint32_t mode_ = 1;
+  uint64_t n_rows_ = 0;
+  int head_dim_ = 96;
+  int row_bytes_ = 100;
+  int pad_id_ = 120002;
+  EngramBackend backend_ = EngramBackend::mmap;
+
+  std::vector<int32_t> lut_;
+  std::vector<int64_t> head_vocab_sizes_;
+  std::vector<int64_t> head_offsets_;
+  std::vector<int64_t> hash_multipliers_;
+};
+
+class EngramStore {
+ public:
+  EngramStore() = default;
+  void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap);
+  bool is_open() const { return !layers_.empty(); }
+  EngramBackend backend() const { return backend_; }
+  const std::string &dir() const { return dir_; }
+
+  // slot in 0..3 corresponding to 0-based layers {1, 11, 21, 31}
+  const EngramLayerReader &layer(int slot) const { return layers_.at(static_cast<size_t>(slot)); }
+
+  // Lookup all `rows` tokens for `slot` (0..3):
+  //   tok_t[r], tok_tm1[r], tok_tm2[r] -> out_bf16 [rows * 16 * 96] (1536 bf16 per token).
+  void lookup_batch_bf16(int slot, int rows, const int32_t *tok_t, const int32_t *tok_tm1, const int32_t *tok_tm2,
+                         uint16_t *out_bf16) const;
+
+  // Resolve Engram directory cleanly (explicit --engram-tables or sibling ../Engram-FP8 / ../engram-fp8).
+  static std::string resolve_dir(const std::string &model_dir, const std::string &explicit_dir);
+
+ private:
+  std::string dir_;
+  EngramBackend backend_ = EngramBackend::mmap;
+  std::vector<EngramLayerReader> layers_;
+};
+
+}  // namespace xenithium::arch::hy41

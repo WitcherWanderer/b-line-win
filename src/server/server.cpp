@@ -1944,6 +1944,9 @@ struct Server::Impl final : core::EventSink {
         prompt = std::move(expanded);
       }
       thinking = chat_fmt->thinking(et);
+      if (opt.kwargs && opt.kwargs->is_object()) {
+        if (const json::Value *re = opt.kwargs->get("reasoning_effort"); re && re->is_string() && re->str == "no_think") thinking = false;
+      }
       // The prompt ends inside the reasoning block (the template's "<think>\n"), so the request's first output token is a
       // reasoning token: with --thinking-budget the engine closes that block for it (core:BatchConfig::thinking_budget).
       // (sp.reasoning_open is set after parse_sampling(): that starts from the model defaults and would reset it)

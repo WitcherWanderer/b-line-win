@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
-#include "nemochonk/iq_grids.hpp"
+#include "../nemochonk/iq_grids.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -101,23 +101,28 @@ static_assert(sizeof(Int4MultiDnArgs) <= 64, "compact ESIMD payload");
 struct Int4BatchedGuArgs {
   const bf16 *lat_in;
   const Hy41Int4BatchedJob *jobs;
+  const int32_t *n_jobs_dev;
   bf16 *act_out;  // [n_jobs * 8, moe_inter]
   int n_jobs;
   int moe_hidden;
   int moe_inter;
   float swiglu_limit;
 };
-static_assert(sizeof(Int4BatchedGuArgs) <= 48, "compact ESIMD payload");
+static_assert(sizeof(Int4BatchedGuArgs) <= 56, "compact ESIMD payload");
 
 struct Int4BatchedDnArgs {
   const bf16 *act_in;  // [n_jobs * 8, moe_inter]
   const Hy41Int4BatchedJob *jobs;
+  const int32_t *n_jobs_dev;
   float *part_out;     // [n_jobs * 8, moe_hidden]
   int n_jobs;
   int moe_hidden;
   int moe_inter;
 };
-static_assert(sizeof(Int4BatchedDnArgs) <= 48, "compact ESIMD payload");
+static_assert(sizeof(Int4BatchedDnArgs) <= 56, "compact ESIMD payload");
+
+struct Hy41BatchedReduceBf16K;
+struct Hy41IqReduceBf16K;
 
 struct Hy41Int4MultiGuK;
 struct Hy41Int4MultiDnK;
@@ -259,11 +264,12 @@ void k_hy41_moe_int4_multirow_esimd(sycl::queue &q, int n_tok, int moe_hidden, i
 
 namespace {
 
-sycl::event submit_int4_gu_stage(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
+sycl::event submit_int4_gu_stage(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                 int moe_hidden, int moe_inter,
                                  const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                  float swiglu_limit, bf16 *act_scratch, int eff_cap) {
   constexpr int kWg = 32;
-  const Int4BatchedGuArgs ga{lat_in, jobs_dev, act_scratch, n_jobs, moe_hidden, moe_inter, swiglu_limit};
+  const Int4BatchedGuArgs ga{lat_in, jobs_dev, n_jobs_dev, act_scratch, n_jobs, moe_hidden, moe_inter, swiglu_limit};
   const int n_grp_a = (moe_inter + kWg - 1) / kWg;
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<Hy41Int4BatchedGuK>(
@@ -272,7 +278,8 @@ sycl::event submit_int4_gu_stage(sycl::queue &q, int n_jobs, int moe_hidden, int
         [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
           const int j = static_cast<int>(it.get_global_id(0));
           const int i = static_cast<int>(it.get_global_id(1));
-          if (j >= ga.n_jobs || i >= ga.moe_inter) return;
+          const int nj = ga.n_jobs_dev ? ga.n_jobs_dev[0] : ga.n_jobs;
+          if (j >= nj || j >= ga.n_jobs || i >= ga.moe_inter) return;
 
           const Hy41Int4BatchedJob job = ga.jobs[j];
           const int nt = (job.n_tok < eff_cap) ? job.n_tok : eff_cap;
@@ -307,11 +314,12 @@ sycl::event submit_int4_gu_stage(sycl::queue &q, int n_jobs, int moe_hidden, int
   });
 }
 
-sycl::event submit_int4_dn_stage(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
+sycl::event submit_int4_dn_stage(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                 int moe_hidden, int moe_inter,
                                  const bf16 *act_scratch, const Hy41Int4BatchedJob *jobs_dev,
                                  float *part_scratch, sycl::event ev_gu, int eff_cap) {
   constexpr int kWg = 32;
-  const Int4BatchedDnArgs da{act_scratch, jobs_dev, part_scratch, n_jobs, moe_hidden, moe_inter};
+  const Int4BatchedDnArgs da{act_scratch, jobs_dev, n_jobs_dev, part_scratch, n_jobs, moe_hidden, moe_inter};
   const int n_grp_b = (moe_hidden + kWg - 1) / kWg;
   return q.submit([&](sycl::handler &h) {
     h.depends_on(ev_gu);
@@ -321,7 +329,8 @@ sycl::event submit_int4_dn_stage(sycl::queue &q, int n_jobs, int moe_hidden, int
         [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
           const int j = static_cast<int>(it.get_global_id(0));
           const int o = static_cast<int>(it.get_global_id(1));
-          if (j >= da.n_jobs || o >= da.moe_hidden) return;
+          const int nj = da.n_jobs_dev ? da.n_jobs_dev[0] : da.n_jobs;
+          if (j >= nj || j >= da.n_jobs || o >= da.moe_hidden) return;
 
           const Hy41Int4BatchedJob job = da.jobs[j];
           const int nt = (job.n_tok < eff_cap) ? job.n_tok : eff_cap;
@@ -396,9 +405,54 @@ void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, i
   if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
     throw std::invalid_argument("k_hy41_moe_int4_batched_esimd: dims must be multiples of 128");
   }
-  sycl::event ev_gu = submit_int4_gu_stage(q, n_jobs, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, 8);
-  sycl::event ev_dn = submit_int4_dn_stage(q, n_jobs, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, 8);
+  sycl::event ev_gu = submit_int4_gu_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, 8);
+  sycl::event ev_dn = submit_int4_dn_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, 8);
   submit_int4_reduce_stage(q, total_rows, n_jobs, moe_hidden, jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, 8);
+}
+
+namespace {
+void submit_int4_reduce_bf16_stage(sycl::queue &q, int total_rows, int max_jobs, const int32_t *n_jobs_dev,
+                                   int moe_hidden, const Hy41Int4BatchedJob *jobs_dev,
+                                   const float *part_scratch, bf16 *lat_out_bf16,
+                                   sycl::event ev_dn, int eff_cap) {
+  q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_dn);
+    h.parallel_for<Hy41BatchedReduceBf16K>(
+        sycl::range<2>(static_cast<size_t>(total_rows), static_cast<size_t>(moe_hidden)),
+        [=](sycl::id<2> id) {
+          const int r = static_cast<int>(id[0]);
+          const int o = static_cast<int>(id[1]);
+          const int nj_raw = n_jobs_dev ? n_jobs_dev[0] : max_jobs;
+          const int nj = (nj_raw < max_jobs) ? nj_raw : max_jobs;
+          float sum = 0.0f;
+          for (int j = 0; j < nj; ++j) {
+            const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
+            for (int t = 0; t < nt; ++t) {
+              if (jobs_dev[j].tok_pos[t] == r) {
+                sum += part_scratch[(static_cast<size_t>(j) * 8u + static_cast<size_t>(t)) *
+                                        static_cast<size_t>(moe_hidden) +
+                                    static_cast<size_t>(o)];
+              }
+            }
+          }
+          lat_out_bf16[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] = bf16(sum);
+        });
+  });
+}
+}  // namespace
+
+void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
+                                        const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                                        const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
+                                        float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                        bf16 *lat_out_bf16) {
+  if (total_rows <= 0 || max_jobs <= 0) return;
+  if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
+    throw std::invalid_argument("k_hy41_moe_int4_batched_esimd_bf16: dims must be multiples of 128");
+  }
+  sycl::event ev_gu = submit_int4_gu_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, 8);
+  sycl::event ev_dn = submit_int4_dn_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, 8);
+  submit_int4_reduce_bf16_stage(q, total_rows, max_jobs, n_jobs_dev, moe_hidden, jobs_dev, part_scratch, lat_out_bf16, ev_dn, 8);
 }
 
 // ===========================================================================
@@ -654,6 +708,7 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 struct IqXmxGuArgs {
   const bf16 *lat_in;
   const Hy41IqBatchedJob *jobs;
+  const int32_t *n_jobs_dev;
   const uint64_t *grid_bf16;
   const uint8_t *ksigns_128;
   bf16 *act_out;  // [n_jobs * 8, moe_inter]
@@ -662,11 +717,12 @@ struct IqXmxGuArgs {
   int moe_inter;
   float swiglu_limit;
 };
-static_assert(sizeof(IqXmxGuArgs) <= 64, "compact IQ XMX ESIMD payload");
+static_assert(sizeof(IqXmxGuArgs) <= 72, "compact IQ XMX ESIMD payload");
 
 struct IqXmxDnArgs {
   const bf16 *act_in;  // [n_jobs * 8, moe_inter]
   const Hy41IqBatchedJob *jobs;
+  const int32_t *n_jobs_dev;
   const uint64_t *grid_bf16;
   const uint8_t *ksigns_128;
   float *part_out;     // [n_jobs * 8, moe_hidden]
@@ -674,7 +730,7 @@ struct IqXmxDnArgs {
   int moe_hidden;
   int moe_inter;
 };
-static_assert(sizeof(IqXmxDnArgs) <= 64, "compact IQ XMX ESIMD payload");
+static_assert(sizeof(IqXmxDnArgs) <= 72, "compact IQ XMX ESIMD payload");
 
 template <int FmtId, int M> struct Hy41IqXmxGuK;
 template <int FmtId, int M> struct Hy41IqXmxDnK;
@@ -828,7 +884,8 @@ SYCL_ESIMD_FUNCTION inline void iq_xmx_accum_range(const uint16_t *tile_ptr, int
 }
 
 template <int FmtId, int M>
-sycl::event submit_iq_gu_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
+sycl::event submit_iq_gu_stage_m(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                 int moe_hidden, int moe_inter,
                                  const Hy41IqTablesDev &tables, const bf16 *lat_in,
                                  const Hy41IqBatchedJob *jobs_dev, float swiglu_limit, bf16 *act_scratch) {
   constexpr size_t kBlkU16 = (FmtId == 4) ? 55u : (FmtId == 3 ? 41u : 33u);
@@ -837,7 +894,7 @@ sycl::event submit_iq_gu_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int
   const int h_nb = moe_hidden / 256;
   const int gu_tiles = moe_inter / 16;
 
-  const IqXmxGuArgs ga{lat_in, jobs_dev, grid, tables.ksigns_128, act_scratch, n_jobs, moe_hidden, moe_inter, swiglu_limit};
+  const IqXmxGuArgs ga{lat_in, jobs_dev, n_jobs_dev, grid, tables.ksigns_128, act_scratch, n_jobs, moe_hidden, moe_inter, swiglu_limit};
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<Hy41IqXmxGuK<FmtId, M>>(
         sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_jobs) * static_cast<size_t>(gu_tiles), static_cast<size_t>(kSplit)),
@@ -851,6 +908,8 @@ sycl::event submit_iq_gu_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int
           const int j = gidx / gu_tiles;
           const int tile = gidx % gu_tiles;
           const int ks = static_cast<int>(it.get_local_id(1));
+          const int nj = ga.n_jobs_dev ? ga.n_jobs_dev[0] : ga.n_jobs;
+          if (j >= nj || j >= ga.n_jobs) return;
 
           const Hy41IqBatchedJob job = ga.jobs[j];
           const int nt = (job.n_tok < M) ? job.n_tok : M;
@@ -898,7 +957,8 @@ sycl::event submit_iq_gu_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int
 }
 
 template <int FmtId, int M>
-sycl::event submit_iq_dn_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
+sycl::event submit_iq_dn_stage_m(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                 int moe_hidden, int moe_inter,
                                  const Hy41IqTablesDev &tables, const bf16 *act_scratch,
                                  const Hy41IqBatchedJob *jobs_dev, float *part_scratch, sycl::event ev_gu) {
   constexpr size_t kBlkU16 = (FmtId == 4) ? 55u : (FmtId == 3 ? 41u : 33u);
@@ -907,7 +967,7 @@ sycl::event submit_iq_dn_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int
   const int i_nb = moe_inter / 256;
   const int dn_tiles = moe_hidden / 16;
 
-  const IqXmxDnArgs da{act_scratch, jobs_dev, grid, tables.ksigns_128, part_scratch, n_jobs, moe_hidden, moe_inter};
+  const IqXmxDnArgs da{act_scratch, jobs_dev, n_jobs_dev, grid, tables.ksigns_128, part_scratch, n_jobs, moe_hidden, moe_inter};
   return q.submit([&](sycl::handler &h) {
     h.depends_on(ev_gu);
     h.parallel_for<Hy41IqXmxDnK<FmtId, M>>(
@@ -922,6 +982,8 @@ sycl::event submit_iq_dn_stage_m(sycl::queue &q, int n_jobs, int moe_hidden, int
           const int j = gidx / dn_tiles;
           const int tile = gidx % dn_tiles;
           const int ks = static_cast<int>(it.get_local_id(1));
+          const int nj = da.n_jobs_dev ? da.n_jobs_dev[0] : da.n_jobs;
+          if (j >= nj || j >= da.n_jobs) return;
 
           const Hy41IqBatchedJob job = da.jobs[j];
           const int nt = (job.n_tok < M) ? job.n_tok : M;
@@ -986,22 +1048,51 @@ void submit_iq_reduce_stage(sycl::queue &q, int total_rows, int n_jobs, int moe_
   });
 }
 
-template <int FmtId>
-sycl::event dispatch_iq_gu(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
-                           const Hy41IqTablesDev &tables, const bf16 *lat_in,
-                           const Hy41IqBatchedJob *jobs_dev, float swiglu_limit, bf16 *act_scratch, int m_cap) {
-  if (m_cap <= 1) return submit_iq_gu_stage_m<FmtId, 1>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
-  if (m_cap <= 4) return submit_iq_gu_stage_m<FmtId, 4>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
-  return submit_iq_gu_stage_m<FmtId, 8>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
+void submit_iq_reduce_bf16_stage(sycl::queue &q, int total_rows, int max_jobs, const int32_t *n_jobs_dev,
+                                 int moe_hidden, const Hy41IqBatchedJob *jobs_dev,
+                                 const float *part_scratch, bf16 *lat_out_bf16,
+                                 sycl::event ev_dn, int eff_cap) {
+  q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_dn);
+    h.parallel_for<Hy41IqReduceBf16K>(
+        sycl::range<2>(static_cast<size_t>(total_rows), static_cast<size_t>(moe_hidden)),
+        [=](sycl::id<2> id) {
+          const int r = static_cast<int>(id[0]);
+          const int o = static_cast<int>(id[1]);
+          const int nj_raw = n_jobs_dev ? n_jobs_dev[0] : max_jobs;
+          const int nj = (nj_raw < max_jobs) ? nj_raw : max_jobs;
+          float sum = 0.0f;
+          for (int j = 0; j < nj; ++j) {
+            const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
+            for (int t = 0; t < nt; ++t) {
+              if (jobs_dev[j].tok_pos[t] == r) {
+                sum += part_scratch[(static_cast<size_t>(j) * 8u + static_cast<size_t>(t)) *
+                                        static_cast<size_t>(moe_hidden) +
+                                    static_cast<size_t>(o)];
+              }
+            }
+          }
+          lat_out_bf16[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] = bf16(sum);
+        });
+  });
 }
 
 template <int FmtId>
-sycl::event dispatch_iq_dn(sycl::queue &q, int n_jobs, int moe_hidden, int moe_inter,
+sycl::event dispatch_iq_gu(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                           const Hy41IqTablesDev &tables, const bf16 *lat_in,
+                           const Hy41IqBatchedJob *jobs_dev, float swiglu_limit, bf16 *act_scratch, int m_cap) {
+  if (m_cap <= 1) return submit_iq_gu_stage_m<FmtId, 1>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
+  if (m_cap <= 4) return submit_iq_gu_stage_m<FmtId, 4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
+  return submit_iq_gu_stage_m<FmtId, 8>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch);
+}
+
+template <int FmtId>
+sycl::event dispatch_iq_dn(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                            const Hy41IqTablesDev &tables, const bf16 *act_scratch,
                            const Hy41IqBatchedJob *jobs_dev, float *part_scratch, sycl::event ev_gu, int m_cap) {
-  if (m_cap <= 1) return submit_iq_dn_stage_m<FmtId, 1>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
-  if (m_cap <= 4) return submit_iq_dn_stage_m<FmtId, 4>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
-  return submit_iq_dn_stage_m<FmtId, 8>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
+  if (m_cap <= 1) return submit_iq_dn_stage_m<FmtId, 1>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
+  if (m_cap <= 4) return submit_iq_dn_stage_m<FmtId, 4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
+  return submit_iq_dn_stage_m<FmtId, 8>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu);
 }
 
 inline void dequant_int4_row_host(const uint32_t *pk, const uint16_t *sc, int cols, float *dst) {
@@ -1040,16 +1131,16 @@ void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int
   sycl::event ev_gu, ev_dn;
   switch (fmt) {
     case Hy41IqFmt::iq3s:
-      ev_gu = dispatch_iq_gu<4>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
-      ev_dn = dispatch_iq_dn<4>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
+      ev_gu = dispatch_iq_gu<4>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+      ev_dn = dispatch_iq_dn<4>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
       break;
     case Hy41IqFmt::iq2s:
-      ev_gu = dispatch_iq_gu<3>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
-      ev_dn = dispatch_iq_dn<3>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
+      ev_gu = dispatch_iq_gu<3>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+      ev_dn = dispatch_iq_dn<3>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
       break;
     case Hy41IqFmt::iq2xxs:
-      ev_gu = dispatch_iq_gu<1>(q, n_jobs, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
-      ev_dn = dispatch_iq_dn<1>(q, n_jobs, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
+      ev_gu = dispatch_iq_gu<1>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+      ev_dn = dispatch_iq_dn<1>(q, n_jobs, nullptr, moe_hidden, moe_inter, tables, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
       break;
     default:
       throw std::invalid_argument("k_hy41_moe_iq_batched_esimd: unsupported format");
@@ -1168,32 +1259,32 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
   sycl::event ev_gu;
   switch (gu_fmt) {
     case Hy41MatrixFmt::int4:
-      ev_gu = submit_int4_gu_stage(q, n_jobs, moe_hidden, moe_inter, lat_in, int4_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      ev_gu = submit_int4_gu_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, lat_in, int4_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
     case Hy41MatrixFmt::iq3s:
-      ev_gu = dispatch_iq_gu<4>(q, n_jobs, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      ev_gu = dispatch_iq_gu<4>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
     case Hy41MatrixFmt::iq2s:
-      ev_gu = dispatch_iq_gu<3>(q, n_jobs, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      ev_gu = dispatch_iq_gu<3>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
     case Hy41MatrixFmt::iq2xxs:
-      ev_gu = dispatch_iq_gu<1>(q, n_jobs, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      ev_gu = dispatch_iq_gu<1>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
   }
 
   sycl::event ev_dn;
   switch (dn_fmt) {
     case Hy41MatrixFmt::int4:
-      ev_dn = submit_int4_dn_stage(q, n_jobs, moe_hidden, moe_inter, act_scratch, int4_jobs_dev, part_scratch, ev_gu, eff_cap);
+      ev_dn = submit_int4_dn_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, act_scratch, int4_jobs_dev, part_scratch, ev_gu, eff_cap);
       break;
     case Hy41MatrixFmt::iq3s:
-      ev_dn = dispatch_iq_dn<4>(q, n_jobs, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      ev_dn = dispatch_iq_dn<4>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
       break;
     case Hy41MatrixFmt::iq2s:
-      ev_dn = dispatch_iq_dn<3>(q, n_jobs, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      ev_dn = dispatch_iq_dn<3>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
       break;
     case Hy41MatrixFmt::iq2xxs:
-      ev_dn = dispatch_iq_dn<1>(q, n_jobs, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      ev_dn = dispatch_iq_dn<1>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
       break;
   }
 
@@ -1201,6 +1292,68 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
     submit_iq_reduce_stage(q, total_rows, n_jobs, moe_hidden, iq_jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, eff_cap);
   } else {
     submit_int4_reduce_stage(q, total_rows, n_jobs, moe_hidden, int4_jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, eff_cap);
+  }
+}
+
+void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
+                                         const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                                         Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,
+                                         const Hy41IqTablesDev *tables, const bf16 *lat_in,
+                                         const Hy41Int4BatchedJob *int4_jobs_dev, const Hy41IqBatchedJob *iq_jobs_dev,
+                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                         bf16 *lat_out_bf16, int max_nt_hint) {
+  if (total_rows <= 0 || max_jobs <= 0) return;
+  if ((moe_hidden % 256) != 0 || (moe_inter % 256) != 0) {
+    throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd_bf16: dims must be multiples of 256");
+  }
+  const bool need_iq = hy41_fmt_is_iq(gu_fmt) || hy41_fmt_is_iq(dn_fmt);
+  const bool need_int4 = (gu_fmt == Hy41MatrixFmt::int4) || (dn_fmt == Hy41MatrixFmt::int4);
+  if (need_iq && (!tables || !iq_jobs_dev)) {
+    throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd_bf16: IQ tables/jobs required");
+  }
+  if (need_int4 && !int4_jobs_dev) {
+    throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd_bf16: INT4 jobs required");
+  }
+  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
+  const int eff_cap = need_iq ? m_cap : 8;
+
+  sycl::event ev_gu;
+  switch (gu_fmt) {
+    case Hy41MatrixFmt::int4:
+      ev_gu = submit_int4_gu_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, int4_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq3s:
+      ev_gu = dispatch_iq_gu<4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq2s:
+      ev_gu = dispatch_iq_gu<3>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq2xxs:
+      ev_gu = dispatch_iq_gu<1>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
+      break;
+  }
+
+  sycl::event ev_dn;
+  switch (dn_fmt) {
+    case Hy41MatrixFmt::int4:
+      ev_dn = submit_int4_dn_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, int4_jobs_dev, part_scratch, ev_gu, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq3s:
+      ev_dn = dispatch_iq_dn<4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq2s:
+      ev_dn = dispatch_iq_dn<3>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      break;
+    case Hy41MatrixFmt::iq2xxs:
+      ev_dn = dispatch_iq_dn<1>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu, eff_cap);
+      break;
+  }
+
+  if (need_iq) {
+    submit_iq_reduce_bf16_stage(q, total_rows, max_jobs, n_jobs_dev, moe_hidden, iq_jobs_dev, part_scratch, lat_out_bf16, ev_dn, eff_cap);
+  } else {
+    submit_int4_reduce_bf16_stage(q, total_rows, max_jobs, n_jobs_dev, moe_hidden, int4_jobs_dev, part_scratch, lat_out_bf16, ev_dn, eff_cap);
   }
 }
 

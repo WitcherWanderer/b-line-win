@@ -1,0 +1,268 @@
+// Host unit tests for B-Line Hy4.1-flash (config, EP=1/2/3/4 sharding, HY41ENG1 FP8 bit-exact reader,
+// INT4-g128 offset-8 unpack, FP8 block-128 dequant, iHC 4-stream FP32, GLM RoPE, chat template).
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/hy41/arch.hpp"
+#include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/arch/hy41/engram.hpp"
+#include "xenithium/arch/hy41/host_ops.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/config.hpp"
+
+using namespace xenithium::arch::hy41;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                           \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));       \
+      ++g_fail;                                                                    \
+    }                                                                              \
+  } while (0)
+
+void test_config_and_sharding() {
+  namespace fs = std::filesystem;
+  const fs::path tmp = "/tmp/xenithium_test_hy41_cfg";
+  fs::create_directories(tmp);
+  const std::string cfg_json = R"({
+    "model_type": "hy_v4_flash",
+    "architectures": ["HYV4FlashForConditionalGeneration"],
+    "image_token_id": 120120,
+    "dfly_num_hidden_layers": 5,
+    "dfly_block_size": 8,
+    "text_config": {
+      "hidden_size": 3072,
+      "num_hidden_layers": 42,
+      "vocab_size": 120832,
+      "intermediate_size": 13824,
+      "first_k_dense_replace": 1,
+      "n_routed_experts": 512,
+      "n_shared_experts": 1,
+      "num_experts_per_tok": 16,
+      "routed_expert_hidden_size": 1536,
+      "moe_intermediate_size": 1536,
+      "routed_scaling_factor": 3.998,
+      "swiglu_limit": 10.0,
+      "num_attention_heads": 32,
+      "swa_num_attention_heads": 64,
+      "q_lora_rank": 1024,
+      "kv_lora_rank": 512,
+      "qk_nope_head_dim": 192,
+      "qk_rope_head_dim": 64,
+      "v_head_dim": 256,
+      "sliding_window": 512,
+      "hc_mult": 4,
+      "hc_magnitude": 2.0,
+      "hc_eps": 1e-6,
+      "rms_norm_eps": 1e-5,
+      "engram_layer_ids": [2, 12, 22, 32],
+      "eos_token_id": 120025,
+      "max_position_embeddings": 1048576
+    }
+  })";
+  {
+    std::ofstream f(tmp / "config.json");
+    f << cfg_json;
+  }
+
+  auto mc = xenithium::model::ModelConfig::load(tmp.string());
+  CHECK(Config::matches(mc), "Config::matches hy_v4_flash");
+  auto c = Config::parse(mc);
+  CHECK(c.hidden == 3072 && c.layers == 42 && c.vocab == 120832, "Core dims");
+  CHECK(c.n_dsa_layers() == 12 && c.n_swa_layers() == 30, "12 DSA + 30 SWA layout");
+  CHECK(c.is_dsa_layer(0) && c.is_dsa_layer(1) && c.is_swa_layer(2) && c.is_dsa_layer(5) && c.is_dsa_layer(41), "3:1 pattern");
+  CHECK(!c.is_moe_layer(0) && c.is_moe_layer(1) && c.is_moe_layer(41), "L0 dense + L1..41 MoE");
+  CHECK(c.engram_slot(1) == 0 && c.engram_slot(11) == 1 && c.engram_slot(21) == 2 && c.engram_slot(31) == 3, "0-based Engram slots");
+  CHECK(c.engram_slot(0) == -1 && c.engram_slot(2) == -1, "Non-Engram slots");
+
+  // Verify exact EP=1, 2, 3, 4 partitioning invariants!
+  for (int tp : {1, 2, 3, 4}) {
+    int sum_e = 0, sum_dsa = 0, sum_swa = 0;
+    for (int r = 0; r < tp; ++r) {
+      auto er = c.expert_range(r, tp);
+      auto dr = c.dsa_head_range(r, tp);
+      auto sr = c.swa_head_range(r, tp);
+      CHECK(er.begin == sum_e, "Contiguous expert range");
+      CHECK(dr.begin == sum_dsa, "Contiguous DSA head range");
+      CHECK(sr.begin == sum_swa, "Contiguous SWA head range");
+      sum_e += er.count;
+      sum_dsa += dr.count;
+      sum_swa += sr.count;
+    }
+    CHECK(sum_e == 512 && sum_dsa == 32 && sum_swa == 64, "Full coverage across TP ranks");
+  }
+
+  // Explicitly check EP=3 {171, 171, 170}, DSA {11, 11, 10}, SWA {22, 21, 21}
+  CHECK(c.expert_range(0, 3).count == 171 && c.expert_range(1, 3).count == 171 && c.expert_range(2, 3).count == 170, "EP=3 experts {171,171,170}");
+  CHECK(c.dsa_head_range(0, 3).count == 11 && c.dsa_head_range(1, 3).count == 11 && c.dsa_head_range(2, 3).count == 10, "TP3 DSA {11,11,10}");
+  CHECK(c.swa_head_range(0, 3).count == 22 && c.swa_head_range(1, 3).count == 21 && c.swa_head_range(2, 3).count == 21, "TP3 SWA {22,21,21}");
+
+  // Verify Arch registry entry
+  auto ae = entry();
+  CHECK(ae.id == "hy41" && ae.matches(mc), "ArchEntry matches");
+  auto arch = ae.create(mc);
+  CHECK(arch->id() == "hy41", "Arch id");
+  xenithium::model::Checkpoint empty_ck;
+  xenithium::model::DeployParams dp;
+  dp.cards = 4;
+  dp.kv_bytes = 1;
+  auto b = arch->budget(empty_ck, dp);
+  // 1M tokens * 12 DSA layers * 324 B/tok (int4-g32 BF16 scales) = 3.797 GiB!
+  const double kv_1m_gib = static_cast<double>(b.kv_bytes_per_token) * 1048576.0 / (1024.0 * 1024.0 * 1024.0);
+  CHECK(kv_1m_gib > 3.7 && kv_1m_gib < 4.0, "1M INT4-g32 KV budget ~3.80 GiB");
+  const double exp_gib = static_cast<double>(b.expert_bytes) / (1024.0 * 1024.0 * 1024.0);
+  CHECK(exp_gib > 71.0 && exp_gib < 71.7, "INT4 routed expert budget ~71.35 GiB");
+
+  fs::remove_all(tmp);
+}
+
+void test_engram_fp8_and_store() {
+  // Verify FP8-E4M3FN LUT boundary values
+  CHECK(fp8_e4m3fn_to_f32(0x00) == 0.0f, "FP8 +0");
+  CHECK(fp8_e4m3fn_to_f32(0x38) == 1.0f, "FP8 +1.0");
+  CHECK(fp8_e4m3fn_to_f32(0xB8) == -1.0f, "FP8 -1.0");
+  CHECK(fp8_e4m3fn_to_f32(0x7E) == 448.0f, "FP8 max +448.0");
+  CHECK(fp8_e4m3fn_to_f32(0xFE) == -448.0f, "FP8 min -448.0");
+  CHECK(std::isnan(fp8_e4m3fn_to_f32(0x7F)), "FP8 NaN");
+
+  // Synthetic HY41ENG1 round-trip test for BOTH mmap & pread!
+  namespace fs = std::filesystem;
+  const fs::path tmp = "/tmp/xenithium_test_hy41_eng";
+  fs::create_directories(tmp);
+  const std::string bin_p = (tmp / "engram_L1.bin").string();
+  const std::string lut_p = (tmp / "lookup_table_L1.bin").string();
+
+  std::vector<int32_t> lut(256);
+  for (int i = 0; i < 256; ++i) lut[static_cast<size_t>(i)] = i * 3 + 7;
+  {
+    std::ofstream lf(lut_p, std::ios::binary);
+    lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+  }
+
+  // Write 32 rows (2 rows per head * 16 heads)
+  uint8_t hdr[64] = {};
+  std::memcpy(hdr, "HY41ENG1", 8);
+  auto put_u32 = [&](int off, uint32_t v) { std::memcpy(hdr + off, &v, 4); };
+  auto put_u64 = [&](int off, uint64_t v) { std::memcpy(hdr + off, &v, 8); };
+  put_u32(8, 1);    // version
+  put_u32(12, 1);   // mode = fp8_e4m3
+  put_u32(16, 1);   // layer_idx = 1
+  put_u64(20, 32);  // n_rows = 32
+  put_u32(28, 96);  // head_dim
+  put_u32(32, 100); // row_bytes
+
+  std::vector<uint8_t> rows(32 * 100, 0);
+  const float scale_val = 0.25f;
+  for (int r = 0; r < 32; ++r) {
+    for (int j = 0; j < 96; ++j) {
+      rows[static_cast<size_t>(r * 100 + j)] = (j % 2 == 0) ? 0x38 : 0xB8;  // +1.0, -1.0
+    }
+    std::memcpy(rows.data() + r * 100 + 96, &scale_val, 4);
+  }
+  {
+    std::ofstream bf(bin_p, std::ios::binary);
+    bf.write(reinterpret_cast<const char *>(hdr), 64);
+    bf.write(reinterpret_cast<const char *>(rows.data()), static_cast<std::streamsize>(rows.size()));
+  }
+
+  std::vector<int64_t> hvs(16, 2), offs(16), mults = {101, 211, 307};
+  for (int h = 0; h < 16; ++h) offs[static_cast<size_t>(h)] = h * 2;
+
+  for (EngramBackend be : {EngramBackend::mmap, EngramBackend::pread}) {
+    EngramLayerReader lr;
+    lr.open(bin_p, lut_p, 1, hvs, offs, mults, 0, be);
+    int64_t flat[16];
+    lr.hash_token(10, 20, 30, flat);
+    std::vector<uint16_t> out(16 * 96);
+    lr.lookup_rows_bf16(flat, 16, out.data());
+    for (int h = 0; h < 16; ++h) {
+      CHECK(flat[h] >= offs[static_cast<size_t>(h)] && flat[h] < offs[static_cast<size_t>(h)] + 2, "Hash index in head range");
+      CHECK(std::fabs(bf16_to_f32(out[static_cast<size_t>(h * 96 + 0)]) - 0.25f) == 0.0f, "FP8 decoded +0.25 exact");
+      CHECK(std::fabs(bf16_to_f32(out[static_cast<size_t>(h * 96 + 1)]) + 0.25f) == 0.0f, "FP8 decoded -0.25 exact");
+    }
+  }
+  fs::remove_all(tmp);
+
+  // If live repacked Engram store exists on this machine, open & verify real lookup on BOTH mmap & pread!
+  const std::string live_dir = "/mnt/kvssd/hy41-flash/packs/engram-fp8";
+  if (fs::exists(fs::path(live_dir) / "engram_meta.json")) {
+    EngramStore st_mm, st_pr;
+    st_mm.open(live_dir, EngramBackend::mmap);
+    st_pr.open(live_dir, EngramBackend::pread);
+    const int32_t t0[2] = {791, 6864}, tm1[2] = {120002, 791}, tm2[2] = {120002, 120002};
+    std::vector<uint16_t> o_mm(2 * 16 * 96), o_pr(2 * 16 * 96);
+    st_mm.lookup_batch_bf16(0, 2, t0, tm1, tm2, o_mm.data());
+    st_pr.lookup_batch_bf16(0, 2, t0, tm1, tm2, o_pr.data());
+    CHECK(o_mm == o_pr, "Live 61.47 GiB engram-fp8 mmap vs pread BIT-EXACT match");
+  }
+}
+
+void test_quant_and_ihc_ops() {
+  // 1) INT4-g128 symmetric offset-8 unpack
+  std::vector<uint32_t> packed(16, 0);
+  for (int w = 0; w < 16; ++w) {
+    uint32_t v = 0;
+    for (int b = 0; b < 8; ++b) {
+      const uint32_t nib = static_cast<uint32_t>((w * 8 + b) % 16);  // 0..15 -> -8..+7
+      v |= (nib << (4 * b));
+    }
+    packed[static_cast<size_t>(w)] = v;
+  }
+  const uint16_t sc = f32_to_bf16_rne(0.5f);
+  std::vector<float> out(128);
+  unpack_int4_g128_row(packed.data(), &sc, 128, out.data());
+  for (int i = 0; i < 128; ++i) {
+    const float exp_v = static_cast<float>((i % 16) - 8) * 0.5f;
+    CHECK(std::fabs(out[static_cast<size_t>(i)] - exp_v) < 1e-6f, "INT4-g128 offset-8 exact");
+  }
+
+  // 2) SwiGLU limit=10.0 clamp
+  const float s_hi = swiglu_limit_scalar(25.0f, 30.0f, 10.0f);
+  const float s_ref = (10.0f / (1.0f + std::exp(-10.0f))) * 10.0f;
+  CHECK(std::fabs(s_hi - s_ref) < 1e-5f, "SwiGLU positive clamp=10.0");
+  const float s_neg = swiglu_limit_scalar(-20.0f, -30.0f, 10.0f);
+  const float s_neg_ref = (-20.0f / (1.0f + std::exp(20.0f))) * (-10.0f);
+  CHECK(std::fabs(s_neg - s_neg_ref) < 1e-5f, "SwiGLU gate unclamped min, up clamped -10.0");
+
+  // 3) iHC 4-stream FP32 zero-weight identity check
+  const int H = 8;
+  std::vector<float> streams(4 * H, 1.0f), fn(8 * 4 * H, 0.0f), base(8, 0.0f), sc2 = {1.0f, 1.0f};
+  float post[4];
+  std::vector<float> hout(H);
+  ihc_pre_post_host(streams.data(), fn.data(), base.data(), sc2.data(), H, 2.0f, 1e-6f, 1e-5f, post, hout.data());
+  for (int s = 0; s < 4; ++s) CHECK(std::fabs(post[s] - (1.0f + 1e-6f)) < 1e-6f, "iHC post sigmoid(0)*2 + eps");
+  for (int j = 0; j < H; ++j) CHECK(std::fabs(hout[static_cast<size_t>(j)] - (2.0f + 4e-6f)) < 1e-5f, "iHC pre mix");
+
+  // 4) GLM interleaved RoPE preserves norm
+  std::vector<float> rvec(64);
+  for (int i = 0; i < 64; ++i) rvec[static_cast<size_t>(i)] = static_cast<float>(i - 32) * 0.1f;
+  double n0 = 0.0;
+  for (float x : rvec) n0 += x * x;
+  apply_rope_glm_host(rvec.data(), 64, 12345, 10000000.0f);
+  double n1 = 0.0;
+  for (float x : rvec) n1 += x * x;
+  CHECK(std::fabs(n0 - n1) < 1e-3, "GLM RoPE norm preservation");
+}
+
+}  // namespace
+
+int main() {
+  test_config_and_sharding();
+  test_engram_fp8_and_store();
+  test_quant_and_ihc_ops();
+  if (g_fail == 0) {
+    std::printf("hy41-host: ALL CHECKS PASSED!\n");
+    return 0;
+  }
+  std::fprintf(stderr, "hy41-host: %d FAILURES\n", g_fail);
+  return 1;
+}

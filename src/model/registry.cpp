@@ -12,6 +12,7 @@
 #include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/arch/nemotron_h/arch.hpp"
 #include "xenithium/arch/dory2/arch.hpp"
+#include "xenithium/arch/hy41/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/model/arch.hpp"
@@ -71,6 +72,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::inkling2::entry(),
       arch::nemotron_h::entry(),
       arch::dory2::entry(),
+      arch::hy41::entry(),
   };
   return entries;
 }

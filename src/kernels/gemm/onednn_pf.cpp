@@ -743,4 +743,42 @@ sycl::event onednn_bf16_gemm(sycl::queue &q, int m, int n, int k, const bf16 *a,
   return dnnl::sycl_interop::execute(mm, d.st, args);
 }
 
-}  // namespace xenithium:kernels
+sycl::event onednn_bf16_gemm_ext(sycl::queue &q, int m, int n, int k, const bf16 *a, const bf16 *b_nk,
+                                 const bf16 *bias_or_null, bf16 *out_bf16, float *out_f32, int ldc) {
+  if (m < 1 || n < 1 || k < 1 || ldc < n || (!out_bf16 && !out_f32))
+    throw std::invalid_argument("onednn_bf16_gemm_ext: invalid dims");
+  std::lock_guard<std::mutex> lk(g_mu);
+  Dev &d = dev_of(q);
+  const bool dst_f32 = (out_f32 != nullptr && out_bf16 == nullptr);
+  const bool has_bias = (bias_or_null != nullptr);
+  const std::string kk = key("bf16_nk_ext", {m, n, k, ldc, dst_f32 ? 1 : 0, has_bias ? 1 : 0});
+  auto it = d.prims.find(kk);
+  if (it == d.prims.end()) {
+    dnnl::primitive_attr attr;
+    attr.set_deterministic(true);
+    const dnnl::memory::desc smd({m, k}, dt::bf16, tag::ab);
+    const dnnl::memory::desc wmd({k, n}, dt::bf16, tag::ba);
+    const dnnl::memory::desc dmd({m, n}, dst_f32 ? dt::f32 : dt::bf16, dnnl::memory::dims{ldc, 1});
+    if (has_bias) {
+      const dnnl::memory::desc bmd({1, n}, dt::bf16, tag::ab);
+      dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, bmd, dmd, attr);
+      it = d.prims.emplace(kk, dnnl::matmul(pd)).first;
+    } else {
+      dnnl::matmul::primitive_desc pd(d.eng, smd, wmd, dmd, attr);
+      it = d.prims.emplace(kk, dnnl::matmul(pd)).first;
+    }
+  }
+  auto mk = [&](const dnnl::memory::desc &md, const void *ptr) {
+    return dnnl::sycl_interop::make_memory(md, d.eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(ptr));
+  };
+  std::unordered_map<int, dnnl::memory> args{
+      {DNNL_ARG_SRC, mk(dnnl::memory::desc({m, k}, dt::bf16, tag::ab), a)},
+      {DNNL_ARG_WEIGHTS, mk(dnnl::memory::desc({k, n}, dt::bf16, tag::ba), b_nk)},
+      {DNNL_ARG_DST, mk(dnnl::memory::desc({m, n}, dst_f32 ? dt::f32 : dt::bf16, dnnl::memory::dims{ldc, 1}),
+                        dst_f32 ? static_cast<void *>(out_f32) : static_cast<void *>(out_bf16))}};
+  if (has_bias)
+    args.emplace(DNNL_ARG_BIAS, mk(dnnl::memory::desc({1, n}, dt::bf16, tag::ab), bias_or_null));
+  return dnnl::sycl_interop::execute(it->second, d.st, args);
+}
+
+}  // namespace xenithium::kernels

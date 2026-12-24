@@ -83,4 +83,10 @@ sycl::event onednn_qat_g256_gemm_b16(sycl::queue &q, int m, int n, int k, const 
 sycl::event onednn_bf16_gemm(sycl::queue &q, int m, int n, int k, const sycl::ext::oneapi::bfloat16 *a,
                              const sycl::ext::oneapi::bfloat16 *b_nk, float *out, int ldc);
 
+// Extended BF16 x BF16 GEMM on oneDNN XMX with optional BF16 bias and BF16 or F32 output.
+sycl::event onednn_bf16_gemm_ext(sycl::queue &q, int m, int n, int k, const sycl::ext::oneapi::bfloat16 *a,
+                                 const sycl::ext::oneapi::bfloat16 *b_nk,
+                                 const sycl::ext::oneapi::bfloat16 *bias_or_null,
+                                 sycl::ext::oneapi::bfloat16 *out_bf16, float *out_f32, int ldc);
+
 }  // namespace xenithium:kernels

@@ -270,6 +270,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -332,7 +333,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--kv", "int8|bf16|int8-v4|int8-v4h|fp16|int4", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
       {"--reserve", "GIB", f64(o.reserve_gib)},
-      {"--tp", "1|2|4", i32(o.tp)},
+      {"--tp", "1|2|3|4", i32(o.tp)},
       {"--card", "N", i32(o.card)},
       {"--emu-card", "off|b65|b60|b50", str(o.emu_card)},
       {"--launch-profile", "auto|b70|b65|b60|b50", str(o.launch_profile)},
@@ -593,8 +594,15 @@ int validate(const serve::Options &o) {
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..31 nodes");
   if (!o.engram_graft.empty() && o.engram_tables.empty())
     return bad("--engram-graft FILE requires --engram-tables DIR (path to Layer-1 engram-L1.json / engram.json)");
-  if (o.engram_graft.empty() && !o.engram_tables.empty())
-    return bad("--engram-tables DIR requires --engram-graft FILE (clean-room bline-engram-graft-v1 .safetensors)");
+  if (o.engram_graft.empty() && !o.engram_tables.empty()) {
+    // Allow standalone --engram-tables DIR for native Engram architectures (e.g. Hy4.1-flash Engram-FP8).
+    std::error_code ec;
+    const std::filesystem::path ep(o.engram_tables);
+    const bool native_engram = std::filesystem::is_regular_file(ep / "engram_meta.json", ec) ||
+                               std::filesystem::is_regular_file(ep / "engram_L1.bin", ec);
+    if (!native_engram)
+      return bad("--engram-tables DIR requires --engram-graft FILE (clean-room bline-engram-graft-v1 .safetensors)");
+  }
   if (!std::isfinite(o.engram_graft_alpha) || o.engram_graft_alpha < 0.0)
     return bad("--engram-graft-alpha takes a finite value >= 0.0 (0.0 = bit-exact bypass, 1.0 = default)");
   if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
@@ -632,8 +640,8 @@ int validate(const serve::Options &o) {
         return bad(("--draft-depths: " + std::to_string(i + 1) + " sequences x " + std::to_string(dd[i] + 1) + " rows exceed --step-rows " + std::to_string(step)).c_str());
     }
   }
-  if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
-    return bad("--tp takes 1, 2 or 4 (4: qwen38), --card a device index (TP1 only; TP2 runs on cards 0 and 1, TP4 on 0-3)");
+  if ((o.tp < 1 || o.tp > 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
+    return bad("--tp takes 1, 2, 3 or 4 (3: hy41; 4: qwen38/hy41), --card a device index (TP1 only; TP2 runs on cards 0-1, TP3 on 0-2, TP4 on 0-3)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70")
     return bad(("--emu-card " + o.emu_card + ": takes off, b65, b60 or b50 (a card smaller than the B70 to run as)").c_str());
   if (!rt::launch_profile_valid(o.launch_profile))

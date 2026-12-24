@@ -1,0 +1,335 @@
+#include "xenithium/arch/hy41/serve.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/arch/hy41/engram.hpp"
+#include "xenithium/arch/hy41/model.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
+#include "xenithium/util/cards.hpp"
+#include "xenithium/vision/hy41_vision.hpp"
+
+namespace xenithium::arch::hy41 {
+
+namespace {
+
+constexpr int32_t kHy41ImagePadToken = 120120;  // <｜hy_image▁pad:opensource｜>
+
+bool exists_regular(const std::filesystem::path &p) {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(p, ec);
+}
+
+bool is_hy41_vision_dir(const std::filesystem::path &p) {
+  return exists_regular(p / "vision_siglip2_q8.safetensors") ||
+         exists_regular(p / "model.safetensors");
+}
+
+std::string resolve_hy41_vision_dir(const std::string &model_dir, const std::string &vision_opt) {
+  namespace fs = std::filesystem;
+  if (!vision_opt.empty()) {
+    const fs::path p(vision_opt);
+    if (is_hy41_vision_dir(p)) return p.string();
+    if (exists_regular(p) && is_hy41_vision_dir(p.parent_path())) return p.parent_path().string();
+    throw serve::OptionError("hy41 --vision-model does not contain Vision-SigLIP2-Q8 pack: " + vision_opt);
+  }
+  const fs::path md(model_dir);
+  const std::vector<fs::path> cands = {
+      md / "Vision-SigLIP2-Q8",
+      md.parent_path() / "Vision-SigLIP2-Q8",
+      md / "vision",
+      md.parent_path() / "vision",
+  };
+  for (const auto &c : cands) {
+    if (is_hy41_vision_dir(c)) return fs::canonical(c).string();
+  }
+  throw serve::OptionError(
+      "hy41 --vision requires Vision-SigLIP2-Q8 pack; pass --vision-model <dir> or place Vision-SigLIP2-Q8/ beside model");
+}
+
+// Thread-safe virtual-token embedding store for Hy4.1 SigLIP2 AnyRes Vision!
+// Leases hold a weak_ptr<StoreState> so teardown with in-flight requests can NEVER dereference a dangling pointer.
+class Hy41VisionStore final : public VisionHook {
+ public:
+  Hy41VisionStore(std::unique_ptr<vision::Hy41VisionEncoder> enc, int32_t vocab_base, int64_t max_pixels, int max_images)
+      : enc_(std::move(enc)),
+        vocab_base_(vocab_base),
+        max_pixels_(max_pixels > 0 ? max_pixels : int64_t(2048) * 2048),
+        max_images_(std::max(1, max_images)),
+        state_(std::make_shared<StoreState>(vocab_base)) {}
+
+  int64_t max_pixels() const { return max_pixels_; }
+
+  bool add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err) {
+    std::vector<uint16_t> emb_bf16;
+    vision::Hy41GridPlan plan;
+    double ms = 0.0;
+    {
+      std::lock_guard<std::mutex> lk(enc_mu_);
+      if (!enc_->encode(img, emb_bf16, plan, ms, err, max_pixels_)) {
+        status = 400;
+        return false;
+      }
+    }
+    const int n_tok = plan.out_tokens();
+    if (n_tok <= 0 || emb_bf16.size() != static_cast<size_t>(n_tok) * 3072u) {
+      status = 500;
+      err = "hy41 vision encoder returned unexpected embedding shape";
+      return false;
+    }
+
+    int64_t base_id = 0;
+    uint64_t handle = 0;
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      if (static_cast<int>(state_->entries.size()) >= max_images_) {
+        status = 503;
+        err = "hy41 vision store full (retry)";
+        return false;
+      }
+      // Allocate collision-free virtual token ID span [base_id .. base_id + n_tok)
+      auto overlaps = [&](int64_t b, int c) {
+        for (const auto &[h, e] : state_->entries) {
+          (void)h;
+          if (b < e.base + e.count && b + c > e.base) return true;
+        }
+        return false;
+      };
+      if (state_->next_id + n_tok > 1000000000ll) state_->next_id = static_cast<int64_t>(vocab_base_) + 1024;
+      int guard = 0;
+      while (overlaps(state_->next_id, n_tok) && guard < max_images_ + 4) {
+        state_->next_id += n_tok + 64;
+        if (state_->next_id + n_tok > 1000000000ll) state_->next_id = static_cast<int64_t>(vocab_base_) + 1024;
+        ++guard;
+      }
+      if (overlaps(state_->next_id, n_tok)) {
+        status = 503;
+        err = "hy41 vision store ID space temporarily full";
+        return false;
+      }
+      base_id = state_->next_id;
+      state_->next_id += n_tok;
+      handle = ++state_->next_handle;
+      state_->entries.emplace(handle, Entry{base_id, n_tok, std::move(emb_bf16)});
+    }
+
+    std::weak_ptr<StoreState> weak_state = state_;
+    out.lease = std::shared_ptr<void>(nullptr, [weak_state, handle](void *) {
+      if (auto st = weak_state.lock()) {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->entries.erase(handle);
+      }
+    });
+    out.base = base_id;
+    out.count = n_tok;
+    out.explicit_ids.clear();
+    return true;
+  }
+
+  bool lookup_embedding(int32_t token_id, uint16_t *out_bf16_3072) const override {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    for (const auto &[h, e] : state_->entries) {
+      (void)h;
+      if (token_id >= e.base && token_id < e.base + e.count) {
+        const size_t idx = static_cast<size_t>(token_id - e.base);
+        std::memcpy(out_bf16_3072, e.emb.data() + idx * 3072u, 3072u * sizeof(uint16_t));
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  struct Entry {
+    int64_t base = 0;
+    int count = 0;
+    std::vector<uint16_t> emb;
+  };
+  struct StoreState {
+    explicit StoreState(int32_t vb) : next_id(static_cast<int64_t>(vb) + 1024) {}
+    std::mutex mu;
+    int64_t next_id = 0;
+    uint64_t next_handle = 0;
+    std::unordered_map<uint64_t, Entry> entries;
+  };
+  std::unique_ptr<vision::Hy41VisionEncoder> enc_;
+  int32_t vocab_base_ = 120832;
+  int64_t max_pixels_ = 4194304;
+  int max_images_ = 8;
+  mutable std::mutex enc_mu_;
+  std::shared_ptr<StoreState> state_;
+};
+
+class Hy41MediaHook final : public server::MediaHook {
+ public:
+  explicit Hy41MediaHook(Hy41VisionStore &store) : store_(store) {}
+  bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t) override {
+    return store_.add_image(img, out, status, err);
+  }
+  int32_t image_token() const override { return kHy41ImagePadToken; }
+  int32_t image_start() const override { return -1; }
+  int32_t image_end() const override { return -1; }
+  int64_t max_pixels() const override { return store_.max_pixels(); }
+
+ private:
+  Hy41VisionStore &store_;
+};
+
+void check_options(const serve::Options &o) {
+  const int tp = o.tp > 0 ? o.tp : 4;
+  if (tp < 1 || tp > 4) {
+    throw serve::OptionError("hy41 supports --tp 1, 2, 3, or 4 (got " + std::to_string(tp) + ")");
+  }
+  if (o.kv != "int8" && o.kv != "int4" && !o.kv.empty()) {
+    throw serve::OptionError("hy41 supports --kv int8 or --kv int4 (got " + o.kv + ")");
+  }
+  if (o.slots < 1 || o.slots > 16) {
+    throw serve::OptionError("hy41 supports --slots 1..16");
+  }
+  if (o.context < 2 || o.context > 1048576) {
+    throw serve::OptionError("hy41 --context must be 2..1048576");
+  }
+  if (o.vision != 0 || o.vision_cpu != 0) {
+    (void)resolve_hy41_vision_dir(o.model_dir, o.vision_model);
+  }
+}
+
+EngramBackend resolve_engram_backend() {
+  if (const char *e = std::getenv("XEN_HY41_ENGRAM_BACKEND"); e && std::string(e) == "pread") {
+    return EngramBackend::pread;
+  }
+  return EngramBackend::mmap;
+}
+
+class Backend final : public serve::Backend {
+ public:
+  explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
+    if (o.vision != 0 || o.vision_cpu != 0) {
+      const auto vdec = serve::decide_vision_cpu_fallback(
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 0.8);
+      serve::log_vision_cpu_fallback(vdec);
+      const bool cpu_offload = vdec.use_cpu;
+      const std::string vdir = resolve_hy41_vision_dir(o.model_dir, o.vision_model);
+      auto enc = std::make_unique<vision::Hy41VisionEncoder>(
+          cpu_offload ? nullptr : &model_.rank0_queue(), vdir, cpu_offload, 16);
+      const auto vst = enc->stats();
+      const int64_t mpix = (o.vision_max_pixels > 0) ? o.vision_max_pixels : int64_t(2048) * 2048;
+      vision_store_ = std::make_unique<Hy41VisionStore>(
+          std::move(enc), static_cast<int32_t>(model_.vocab()), mpix, std::max(4, o.vision_images));
+      media_hook_ = std::make_unique<Hy41MediaHook>(*vision_store_);
+      model_.set_vision_hook(vision_store_.get());
+      std::fprintf(stderr,
+                   "server: hy41 SigLIP2 vision loaded (%s, mode=%s, %dL, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   vdir.c_str(), cpu_offload ? "CPU (0.00 GiB VRAM)" : "GPU Q8-g128",
+                   vst.layers, static_cast<double>(vst.gpu_bytes) / 1073741824.0,
+                   static_cast<double>(vst.host_bytes) / 1073741824.0, vst.load_seconds);
+    }
+  }
+
+  ~Backend() override {
+    model_.set_vision_hook(nullptr);
+    media_hook_.reset();
+    vision_store_.reset();
+  }
+
+  core::StepModel &step_model() override { return model_; }
+  int64_t vocab() const override { return model_.vocab(); }
+  double prefill_part_ms() const override { return 80.0; }
+  void start(core::BatchEngine &, const text::Tokenizer &, bool) override {}
+  server::MediaHook *media() override { return media_hook_.get(); }
+  std::vector<server::Device> devices() const override { return model_.devices(); }
+  std::string drafter() const override { return model_.drafter_name(); }
+
+ private:
+  static ModelOptions make_opts(const serve::Options &o) {
+    ModelOptions mo;
+    mo.model_dir = o.model_dir;
+    mo.engram_dir = !o.ple_dir.empty() ? o.ple_dir : o.engram_tables;
+    if (mo.engram_dir.empty()) {
+      if (const char *ed = std::getenv("XEN_HY41_ENGRAM_DIR"); ed && *ed) mo.engram_dir = ed;
+    }
+    mo.engram_backend = resolve_engram_backend();
+    const int tp = o.tp > 0 ? o.tp : 4;
+    mo.cards.clear();
+    if (tp == 1) {
+      mo.cards.push_back(static_cast<size_t>(std::max(0, o.card)));
+    } else {
+      for (int i = 0; i < tp; ++i) mo.cards.push_back(static_cast<size_t>(i));
+    }
+    mo.max_ctx = o.context > 0 ? static_cast<int>(o.context) : 32768;
+    mo.slots = o.slots > 0 ? o.slots : 8;
+    mo.batch = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
+    mo.kv_mode = (o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
+    if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
+    if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += 0.85;
+
+    // DFly2.1 speculative drafter: enabled when --drafter-model is passed OR when --drafter 1 (default) and ../DFly2.1 exists
+    // (explicit --drafter 0 always disables it!)
+    mo.drafter_dir = o.drafter_model;
+    mo.drafter_enabled = (!o.drafter_model.empty() && (!o.drafter_explicit || o.drafter != 0)) ||
+                         (o.drafter_explicit && o.drafter != 0);
+    if (!o.drafter_explicit && o.drafter != 0 && o.drafter_model.empty()) {
+      // Auto-enable DFly2.1 when sibling ../DFly2.1/ exists (unless XEN_HY41_DFLY_AUTO=0)
+      const char *ea = std::getenv("XEN_HY41_DFLY_AUTO");
+      if (!ea || std::atoi(ea) != 0) mo.drafter_enabled = true;
+    }
+    mo.drafter_depth_explicit = (o.drafter_depth > 0);
+    mo.drafter_depth = (o.drafter_depth > 0) ? std::clamp(o.drafter_depth, 1, 7) : 5;
+    mo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.02;
+    mo.graphs = o.graphs;
+    return mo;
+  }
+
+  Model model_;
+  std::unique_ptr<Hy41VisionStore> vision_store_;
+  std::unique_ptr<Hy41MediaHook> media_hook_;
+};
+
+std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::string_view) {
+  check_options(o);
+  const Config c = Config::parse(mc);
+  const int tp = o.tp > 0 ? o.tp : 4;
+  const int64_t ctx = o.context > 0 ? o.context : 32768;
+  const int slots = o.slots > 0 ? o.slots : 8;
+  const bool i4 = (o.kv != "int8");
+  const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +
+                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + 16) * 576.0 * 2.0) /
+                        1073741824.0;
+  const double exp_gib = 71.35 / static_cast<double>(tp);
+  std::ostringstream ss;
+  ss << "{\"arch\":\"hy41\",\"tp\":" << tp
+     << ",\"experts_per_card\":" << c.expert_range(0, tp).count
+     << ",\"dsa_heads_per_card\":" << c.dsa_head_range(0, tp).count
+     << ",\"swa_heads_per_card\":" << c.swa_head_range(0, tp).count
+     << ",\"kv_gib_per_card\":" << kv_gib
+     << ",\"experts_gib_per_card\":" << exp_gib
+     << ",\"engram_vram_gib\":0.0}\n";
+  return ss.str();
+}
+
+}  // namespace
+
+serve::BackendEntry serve_entry() {
+  return serve::BackendEntry{
+      "hy41",
+      {"hy41"},
+      [](const serve::Options &opt, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
+        check_options(opt);
+        return std::make_unique<Backend>(opt);
+      },
+      plan_fn,
+      {},
+  };
+}
+
+}  // namespace xenithium::arch::hy41

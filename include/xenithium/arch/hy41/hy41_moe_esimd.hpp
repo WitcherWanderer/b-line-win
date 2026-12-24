@@ -55,6 +55,14 @@ void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, i
                                    float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                    float *lat_out_f32, bool zero_out = true);
 
+// Graph-optimized pure-VRAM overload: ZERO q.memset, direct BF16 output (eliminates k_f32_to_bf16!),
+// and device-side *n_jobs_dev early exit so static SYCL graphs skip empty slots on rows=1..8!
+void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
+                                        const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                                        const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
+                                        float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                        bf16 *lat_out_bf16);
+
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
 // ---------------------------------------------------------------------------
@@ -193,5 +201,17 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
                                     const Hy41IqBatchedJob *iq_jobs_dev,
                                     float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                     float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
+
+// Graph-optimized pure-VRAM Wave 1+2 mixed-matrix overload: ZERO q.memset, direct BF16 output,
+// device-side *n_jobs_dev early exit -> 100% capturable inside L0-42L-single SYCL graph!
+void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
+                                         const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                                         Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,
+                                         const Hy41IqTablesDev *tables,
+                                         const bf16 *lat_in,
+                                         const Hy41Int4BatchedJob *int4_jobs_dev,
+                                         const Hy41IqBatchedJob *iq_jobs_dev,
+                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                         bf16 *lat_out_bf16, int max_nt_hint = 8);
 
 }  // namespace xenithium::arch::hy41

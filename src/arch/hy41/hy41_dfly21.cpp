@@ -874,7 +874,9 @@ struct DflyLayerWeights {
 
 // ---- Public Host-Testable Math Functions ----------------------------------------------------------------------------
 
+#if 0 // defined in engram.cpp
 float fp8_e4m3fn_to_f32(uint8_t bits) { return fp8_e4m3fn_decode_inline(bits); }
+#endif
 
 void dequant_fp8_block128_to_f32(const uint8_t *q, const uint16_t *sc_bf16, int rows, int cols, float *out) {
   if (!q || !sc_bf16 || !out || rows <= 0 || cols <= 0) dfail("bad args to dequant_fp8_block128_to_f32");
