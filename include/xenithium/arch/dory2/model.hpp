@@ -22,6 +22,16 @@ struct PostVisionHook {
   virtual ~PostVisionHook() = default;
   virtual bool slot_has_image(int slot) const = 0;
   virtual void apply_post_norm_f(sycl::queue &q, int slot, void *h_norm_bf16, int rows, int hidden) const = 0;
+  virtual void on_slot_reset(int slot) const { (void)slot; }
+  // Inspect prefill tokens for virtual image handle tokens (>= vocab); when draft_only==false,
+  // clears slot state on pos0==0 and binds image KVs. Returns count of substituted tokens (>0 fills clean_out).
+  virtual int on_prefill_tokens(int slot, int pos0, const int32_t *tokens, int rows, bool draft_only,
+                                std::vector<int32_t> &clean_out) const {
+    (void)slot; (void)pos0; (void)tokens; (void)rows; (void)draft_only; (void)clean_out;
+    return 0;
+  }
+  virtual void on_verify_begin(int slot) const { (void)slot; }
+  virtual void on_verify_accept(int slot, int keep) const { (void)slot; (void)keep; }
 };
 
 struct ModelOptions {

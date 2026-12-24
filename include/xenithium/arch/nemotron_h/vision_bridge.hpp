@@ -35,6 +35,7 @@ struct PostVisionGraftConfig {
   int d_ff = 384;
   int pos_dim = 256;
   int prompt_ctx_tokens = 1;
+  int vit_downsample_r = 1;
   bool causal_self_attn = false;
   float eps = 1e-6f;
   int32_t image_token_id = 998;                       // Cascade-3 placeholder token <SPECIAL_998>
@@ -97,6 +98,7 @@ struct PostVisionSaCache {
 // -> <model_dir>/../cascade3-vision-graft/cascade3_inkling_vision_graft_v1.safetensors
 // -> <model_dir>/../cascade3-vision-bridge/cascade3_inkling_vision_graft_v1.safetensors
 std::string resolve_cascade3_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt);
+std::string resolve_dory2_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt);
 
 // Exact 2D sinusoidal positional encoding [ht * wt, pos_dim] over normalized [0, 1] grid coordinates.
 void make_2d_sincos(int ht, int wt, int pos_dim, std::vector<float> &out);

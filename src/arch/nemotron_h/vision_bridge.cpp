@@ -132,6 +132,7 @@ struct PostVisionThreadPool {
 namespace {
 
 constexpr const char *kDefaultBridgeFile = "cascade3_inkling_vision_graft_v1.safetensors";
+constexpr const char *kDory2BridgeFile = "dory2_ds41_vision_graft_v1.safetensors";
 
 inline float bf16_to_f32(uint16_t b) {
   uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -392,6 +393,38 @@ std::string resolve_cascade3_vision_bridge_file(const std::string &model_dir, co
                            "); pass --vision-bridge <path> or place it under <model_dir>/vision-graft/");
 }
 
+std::string resolve_dory2_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt) {
+  namespace fs = std::filesystem;
+  auto try_path = [](const fs::path &p, std::string &out) -> bool {
+    if (exists_regular(p)) { out = p.string(); return true; }
+    const fs::path f = p / kDory2BridgeFile;
+    if (exists_regular(f)) { out = f.string(); return true; }
+    return false;
+  };
+  std::string found;
+  if (!bridge_opt.empty()) {
+    if (try_path(fs::path(bridge_opt), found)) return found;
+    throw std::runtime_error("dory2 --vision-bridge not found: " + bridge_opt +
+                             " (expected " + std::string(kDory2BridgeFile) + ")");
+  }
+  const fs::path md(model_dir);
+  const std::vector<fs::path> candidates = {
+      md / "vision-graft" / kDory2BridgeFile,
+      md / "vision-bridge" / kDory2BridgeFile,
+      md / "Vision-Graft" / kDory2BridgeFile,
+      md / kDory2BridgeFile,
+      md.parent_path() / "Vision-Graft" / kDory2BridgeFile,
+      md.parent_path() / "dory2-vision-graft" / kDory2BridgeFile,
+      md.parent_path() / "dory2-vision-bridge" / kDory2BridgeFile,
+  };
+  for (const auto &c : candidates) {
+    if (exists_regular(c)) return c.string();
+  }
+  throw std::runtime_error("dory2 --vision requires Dory2PostVisionGraft checkpoint (" +
+                           std::string(kDory2BridgeFile) +
+                           "); pass --vision-bridge <path> or place it under <model_dir>/Vision-Graft/");
+}
+
 void make_2d_sincos(int ht, int wt, int pos_dim, std::vector<float> &out) {
   if (ht <= 0 || wt <= 0 || pos_dim <= 0 || (pos_dim % 4) != 0)
     throw std::invalid_argument("vision_bridge: invalid make_2d_sincos dimensions");
@@ -431,7 +464,11 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
   const auto t0 = std::chrono::steady_clock::now();
 
   fs::path st_path(path);
-  if (fs::is_directory(st_path)) st_path /= kDefaultBridgeFile;
+  if (fs::is_directory(st_path)) {
+    if (exists_regular(st_path / kDefaultBridgeFile)) st_path /= kDefaultBridgeFile;
+    else if (exists_regular(st_path / kDory2BridgeFile)) st_path /= kDory2BridgeFile;
+    else st_path /= kDefaultBridgeFile;
+  }
   if (!exists_regular(st_path))
     throw std::runtime_error("vision_bridge: cannot open safetensors file: " + st_path.string());
 
@@ -449,10 +486,11 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     if (!json::parse(ss.str(), jv) || !jv.is_object())
       throw std::runtime_error("vision_bridge: invalid config.json next to " + st_path.string());
     if (const auto *arch = jv.get("architecture")) {
-      if (!arch->is_string() || arch->str != "Cascade3PostVisionGraft") {
+      if (!arch->is_string() ||
+          (arch->str != "Cascade3PostVisionGraft" && arch->str != "Dory2PostVisionGraft")) {
         throw std::runtime_error("vision_bridge: unsupported architecture '" +
                                  (arch->is_string() ? arch->str : std::string("<non-string>")) +
-                                 "' (expected 'Cascade3PostVisionGraft')");
+                                 "' (expected 'Cascade3PostVisionGraft' or 'Dory2PostVisionGraft')");
       }
     }
     auto get_int = [&](const char *k, int &dst, bool *seen = nullptr) {
@@ -475,6 +513,8 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     get_int("pos_dim", cfg_.pos_dim);
     get_int("prompt_ctx_tokens", cfg_.prompt_ctx_tokens);
     if (cfg_.prompt_ctx_tokens < 1) cfg_.prompt_ctx_tokens = 1;
+    get_int("vit_downsample_r", cfg_.vit_downsample_r);
+    if (cfg_.vit_downsample_r < 1) cfg_.vit_downsample_r = 1;
     if (const auto *f = jv.get("eps"); f && f->is_number()) cfg_.eps = static_cast<float>(f->num);
     if (const auto *f = jv.get("image_token_id"); f && f->is_number())
       cfg_.image_token_id = static_cast<int32_t>(f->num);

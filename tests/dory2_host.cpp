@@ -24,6 +24,7 @@
 #include "xenithium/arch/dory2/arch.hpp"
 #include "xenithium/arch/dory2/config.hpp"
 #include "xenithium/arch/dory2/host_model.hpp"
+#include "xenithium/arch/nemotron_h/vision_bridge.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -648,12 +649,234 @@ static int test_gdp_wy_chunk8_parity() {
   return 0;
 }
 
+static int test_dory2_post_vision_v3() {
+  namespace fs = std::filesystem;
+  using namespace xenithium::arch::nemotron_h;
+
+  struct StRec {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+  };
+  auto make_f32 = [](int n, float scale, int seed) {
+    std::vector<float> v(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = scale * std::sin(0.19f * static_cast<float>(i + seed));
+    return v;
+  };
+  auto make_bf16 = [](int n, float scale, int seed) {
+    std::vector<uint16_t> v(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      v[static_cast<size_t>(i)] = f32_to_bf16_bits(scale * std::sin(0.17f * static_cast<float>(i + seed)));
+    }
+    return v;
+  };
+  auto add_f32 = [](std::vector<StRec> &ts, const std::string &name, std::vector<int64_t> sh, const std::vector<float> &v) {
+    StRec r{name, "F32", std::move(sh), std::vector<uint8_t>(v.size() * 4)};
+    std::memcpy(r.bytes.data(), v.data(), r.bytes.size());
+    ts.push_back(std::move(r));
+  };
+  auto add_bf16 = [](std::vector<StRec> &ts, const std::string &name, std::vector<int64_t> sh, const std::vector<uint16_t> &v) {
+    StRec r{name, "BF16", std::move(sh), std::vector<uint8_t>(v.size() * 2)};
+    std::memcpy(r.bytes.data(), v.data(), r.bytes.size());
+    ts.push_back(std::move(r));
+  };
+  auto write_st = [](const fs::path &p, const std::vector<StRec> &ts) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+      if (i) hdr += ",";
+      hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[";
+      for (size_t j = 0; j < ts[i].shape.size(); ++j) {
+        if (j) hdr += ",";
+        hdr += std::to_string(ts[i].shape[j]);
+      }
+      const uint64_t end = off + ts[i].bytes.size();
+      hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+      off = end;
+    }
+    hdr += "}";
+    const uint64_t hlen = hdr.size();
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&hlen), 8);
+    out.write(hdr.data(), static_cast<std::streamsize>(hlen));
+    for (const auto &t : ts) out.write(reinterpret_cast<const char *>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+  };
+
+  const fs::path tmp_dir = "/tmp/xenithium_test_dory2_postvis_v3";
+  fs::remove_all(tmp_dir);
+  const fs::path vg_dir = tmp_dir / "Vision-Graft";
+  fs::create_directories(vg_dir);
+
+  const int Nlayers = 2, Vlayers = 1, I = 64, Dv = 16, Vh = 4, Vff = 24, D = 32, Dc = 16, Nh = 4, Dff = 20, P = 16;
+  {
+    std::ofstream cf(vg_dir / "config.json");
+    cf << "{\"architecture\":\"Dory2PostVisionGraft\",\"version\":\"3.0\","
+       << "\"n_layers\":" << Nlayers << ",\"vis_layers\":" << Vlayers
+       << ",\"in_dim\":" << I << ",\"d_vis\":" << Dv << ",\"vis_heads\":" << Vh
+       << ",\"vis_ff\":" << Vff << ",\"d_model\":" << D << ",\"d_dec\":" << Dc
+       << ",\"n_heads\":" << Nh << ",\"d_ff\":" << Dff << ",\"pos_dim\":" << P
+       << ",\"vit_downsample_r\":2,\"causal_self_attn\":true}\n";
+  }
+  std::vector<StRec> ts;
+  add_f32(ts, "vis_mean", {I}, make_f32(I, 0.25f, 11));
+  add_bf16(ts, "vis_in_ln.weight", {I}, make_bf16(I, 1.0f, 12));
+  add_bf16(ts, "vis_in_ln.bias", {I}, make_bf16(I, 0.1f, 13));
+  add_bf16(ts, "vis_in_proj.weight", {Dv, I}, make_bf16(Dv * I, 0.15f, 14));
+  add_bf16(ts, "pos_proj.weight", {Dv, P}, make_bf16(Dv * P, 0.08f, 15));
+  for (int ml = 0; ml < Vlayers; ++ml) {
+    const std::string p = "vis_mixer." + std::to_string(ml) + ".";
+    const int s = 30 + ml * 10;
+    add_bf16(ts, p + "norm1.weight", {Dv}, make_bf16(Dv, 1.0f, s + 1));
+    add_bf16(ts, p + "qkv.weight", {3 * Dv, Dv}, make_bf16(3 * Dv * Dv, 0.12f, s + 2));
+    add_bf16(ts, p + "proj.weight", {Dv, Dv}, make_bf16(Dv * Dv, 0.12f, s + 3));
+    add_bf16(ts, p + "norm2.weight", {Dv}, make_bf16(Dv, 1.0f, s + 4));
+    add_bf16(ts, p + "gate_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 5));
+    add_bf16(ts, p + "up_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 6));
+    add_bf16(ts, p + "down_proj.weight", {Dv, Vff}, make_bf16(Dv * Vff, 0.12f, s + 7));
+  }
+  add_bf16(ts, "h_in_norm.weight", {D}, make_bf16(D, 1.0f, 60));
+  add_bf16(ts, "h_in_proj.weight", {Dc, D}, make_bf16(Dc * D, 0.12f, 61));
+  for (int b = 0; b < Nlayers; ++b) {
+    const std::string p = "blocks." + std::to_string(b) + ".";
+    const int s = 80 + b * 20;
+    add_bf16(ts, p + "sa_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 1));
+    add_bf16(ts, p + "sa_qkv.weight", {3 * Dc, Dc}, make_bf16(3 * Dc * Dc, 0.12f, s + 2));
+    add_bf16(ts, p + "sa_proj.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 3));
+    add_bf16(ts, p + "ca_q_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 4));
+    add_bf16(ts, p + "ca_kv_norm.weight", {Dv}, make_bf16(Dv, 1.0f, s + 5));
+    add_bf16(ts, p + "ca_q.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 6));
+    add_bf16(ts, p + "ca_k.weight", {Dc, Dv}, make_bf16(Dc * Dv, 0.12f, s + 7));
+    add_bf16(ts, p + "ca_v.weight", {Dc, Dv}, make_bf16(Dc * Dv, 0.12f, s + 8));
+    add_bf16(ts, p + "ca_o.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 9));
+    add_bf16(ts, p + "ff_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 10));
+    add_bf16(ts, p + "ff_gate.weight", {Dff, Dc}, make_bf16(Dff * Dc, 0.12f, s + 11));
+    add_bf16(ts, p + "ff_up.weight", {Dff, Dc}, make_bf16(Dff * Dc, 0.12f, s + 12));
+    add_bf16(ts, p + "ff_down.weight", {Dc, Dff}, make_bf16(Dc * Dff, 0.12f, s + 13));
+  }
+  add_bf16(ts, "h_out_norm.weight", {Dc}, make_bf16(Dc, 1.0f, 160));
+  add_bf16(ts, "h_out_proj.weight", {D, Dc}, make_bf16(D * Dc, 0.12f, 161));
+  write_st(vg_dir / "dory2_ds41_vision_graft_v1.safetensors", ts);
+
+  const std::string resolved = resolve_dory2_vision_bridge_file(tmp_dir.string(), "");
+  CHECK(resolved == (vg_dir / "dory2_ds41_vision_graft_v1.safetensors").string());
+
+  Cascade3PostVisionGraft g(vg_dir.string(), 4);
+  CHECK(g.config().causal_self_attn);
+  CHECK(g.config().vit_downsample_r == 2);
+  CHECK(g.config().in_dim == I);
+  CHECK(g.config().d_model == D);
+  CHECK(g.config().d_dec == Dc);
+
+  const auto vis_in = make_bf16(6 * I, 0.5f, 201);
+  CachedVisualKV kv;
+  g.encode_visual_kv(vis_in.data(), 2, 3, kv);
+
+  const int T = 5;
+  const auto h_in = make_bf16(T * D, 0.7f, 202);
+  std::vector<uint16_t> out_par(static_cast<size_t>(T) * D);
+  g.forward_from_kv(h_in.data(), T, {&kv}, out_par.data(), nullptr);
+  CHECK(out_par != h_in);
+
+  PostVisionSaCache sa;
+  std::vector<uint16_t> out_step(static_cast<size_t>(T) * D);
+  for (int r = 0; r < T; ++r) {
+    g.forward_from_kv(h_in.data() + static_cast<size_t>(r) * D, 1, {&kv},
+                      out_step.data() + static_cast<size_t>(r) * D, &sa);
+  }
+  CHECK(sa.len == T);
+  CHECK(out_step == out_par);
+
+  // Speculative rollback truncate(2) + re-decode rows 2..4 must match bit-identically
+  sa.truncate(2);
+  CHECK(sa.len == 2);
+  std::vector<uint16_t> out_spec(static_cast<size_t>(T - 2) * D);
+  g.forward_from_kv(h_in.data() + static_cast<size_t>(2) * D, T - 2, {&kv}, out_spec.data(), &sa);
+  CHECK(sa.len == T);
+  for (size_t i = 0; i < out_spec.size(); ++i) CHECK(out_spec[i] == out_par[static_cast<size_t>(2) * D + i]);
+
+  // Text-only bypass must be bit-identical and leave sa_cache untouched
+  std::vector<uint16_t> out_bypass(static_cast<size_t>(D), 0);
+  g.forward_from_kv(h_in.data(), 1, {}, out_bypass.data(), &sa);
+  CHECK(sa.len == T);
+  for (int i = 0; i < D; ++i) CHECK(out_bypass[static_cast<size_t>(i)] == h_in[static_cast<size_t>(i)]);
+
+  fs::remove_all(tmp_dir);
+
+  // Optional real PyTorch Dory2PostVisionGraft V3 golden fixture check
+  if (const char *fdir = std::getenv("XEN_DORY2_POSTVIS_FIXTURE"); fdir && *fdir) {
+    const fs::path fd(fdir);
+    const std::string ckpt = resolve_dory2_vision_bridge_file(fd.string(), "");
+    Cascade3PostVisionGraft pg(ckpt, 8);
+    CHECK(pg.config().causal_self_attn);
+    CHECK(pg.config().d_model == 3072);
+    CHECK(pg.config().in_dim == 4096);
+    CHECK(pg.config().vit_downsample_r == 2);
+
+    auto read_bin_u16 = [](const fs::path &p) {
+      std::ifstream f(p, std::ios::binary);
+      const size_t n = static_cast<size_t>(fs::file_size(p)) / 2;
+      std::vector<uint16_t> v(n);
+      f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * 2));
+      return v;
+    };
+    auto read_bin_f32 = [](const fs::path &p) {
+      std::ifstream f(p, std::ios::binary);
+      const size_t n = static_cast<size_t>(fs::file_size(p)) / 4;
+      std::vector<float> v(n);
+      f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * 4));
+      return v;
+    };
+
+    std::ifstream mf(fd / "meta.txt");
+    CHECK(mf.good());
+    int ht = 0, wt = 0, rows = 0;
+    mf >> ht >> wt >> rows;
+    const auto vis_in_r = read_bin_u16(fd / "vis_in.bf16");
+    const auto h_in_r = read_bin_u16(fd / "h_in.bf16");
+    const auto ref_k0 = read_bin_f32(fd / "ref_k0.f32");
+    const auto ref_v0 = read_bin_f32(fd / "ref_v0.f32");
+    const auto ref_out = read_bin_f32(fd / "ref_out.f32");
+
+    CachedVisualKV rkv;
+    pg.encode_visual_kv(vis_in_r.data(), ht, wt, rkv);
+    const double cos_k = cosine_sim(rkv.layer_k[0], ref_k0);
+    const double cos_v = cosine_sim(rkv.layer_v[0], ref_v0);
+
+    std::vector<uint16_t> got_u16(static_cast<size_t>(rows) * pg.config().d_model);
+    pg.forward_from_kv(h_in_r.data(), rows, {&rkv}, got_u16.data());
+    std::vector<float> got_f32(got_u16.size());
+    for (size_t i = 0; i < got_u16.size(); ++i) got_f32[i] = bf16_bits_to_f32(got_u16[i]);
+    const double cos_out = cosine_sim(got_f32, ref_out);
+    std::printf("[DORY2 PYTORCH V3 PARITY ht=%d wt=%d rows=%d] cos_k0=%.7f cos_v0=%.7f cos_out=%.7f\n",
+                ht, wt, rows, cos_k, cos_v, cos_out);
+    CHECK(cos_k >= 0.9999);
+    CHECK(cos_v >= 0.9999);
+    CHECK(cos_out >= 0.9999);
+
+    PostVisionSaCache rsc;
+    const int Dm = pg.config().d_model;
+    std::vector<uint16_t> rstep_u16(static_cast<size_t>(rows) * Dm);
+    for (int r = 0; r < rows; ++r) {
+      pg.forward_from_kv(h_in_r.data() + static_cast<size_t>(r) * Dm, 1, {&rkv},
+                         rstep_u16.data() + static_cast<size_t>(r) * Dm, &rsc);
+    }
+    CHECK(rsc.len == rows);
+    CHECK(rstep_u16 == got_u16);
+    std::printf("[DORY2 PYTORCH V3 PARITY] step-by-step PostVisionSaCache bit-exact across %d rows!\n", rows);
+  }
+
+  std::printf("[PASS] test_dory2_post_vision_v3\n");
+  return 0;
+}
+
 int main() {
   if (test_config_and_arch() != 0) return 1;
   if (test_math_primitives() != 0) return 1;
   if (test_exact_numerics_and_bounds() != 0) return 1;
   if (test_vnni2_dpas_pack_parity() != 0) return 1;
   if (test_gdp_wy_chunk8_parity() != 0) return 1;
+  if (test_dory2_post_vision_v3() != 0) return 1;
 
   if (test_golden_real_weights() != 0) return 1;
   return 0;

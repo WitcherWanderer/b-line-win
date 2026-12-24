@@ -1053,14 +1053,21 @@ struct Model::Impl {
 
     // Wait for prior chunk to finish reading h_tokens before overwriting shared pinned staging!
     q->wait();
-    std::memcpy(h_tokens, tokens_host, static_cast<size_t>(rows) * sizeof(int32_t));
+    std::vector<int32_t> clean_toks;
+    const int32_t *tok_src = tokens_host;
+    if (post_vision != nullptr) {
+      if (post_vision->on_prefill_tokens(slot, pos0, tokens_host, rows, use_draft_cache, clean_toks) > 0) {
+        tok_src = clean_toks.data();
+      }
+    }
+    std::memcpy(h_tokens, tok_src, static_cast<size_t>(rows) * sizeof(int32_t));
     q->memcpy(d_tokens, h_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
     timed(prof.embed, [&] {
       k_dory2_embed_lookup(*q, embed_w, d_tokens, d_h, rows);
     });
 
     if (graft_on && !record_spec_log) {
-      graft->begin_prefill_chunk(slot, tokens_host, rows);
+      graft->begin_prefill_chunk(slot, tok_src, rows);
     }
 
     // 1. Prelude (0 .. n_input_layers - 1) on d_h
@@ -1303,6 +1310,7 @@ void Model::begin(int slot) {
     }
   }
   if (m_->graft) m_->graft->reset_slot(slot);
+  if (m_->post_vision) m_->post_vision->on_slot_reset(slot);
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
@@ -1536,6 +1544,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
                                 /*use_draft_cache=*/false, /*record_log=*/true, graft_on);
     if (has_vis) {
       k_dory2_rms_cond_norm(*m_->q, m_->d_state, m_->norm_f, nullptr, nullptr, m_->d_norm, rows, m_->cfg.hidden, m_->cfg.rms_eps);
+      m_->post_vision->on_verify_begin(seg.slot);
       m_->post_vision->apply_post_norm_f(*m_->q, seg.slot, m_->d_norm, rows, m_->cfg.hidden);
       k_dory2_linear_f32(*m_->q, m_->lm_head_w, nullptr, m_->d_norm, m_->d_logits, rows);
     }
@@ -1551,6 +1560,7 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
 
   const int slot = m_->last_verify_slot;
   const int keep = std::clamp(a[0].n, 0, m_->last_verify_rows);
+  if (m_->post_vision && m_->post_vision->slot_has_image(slot)) m_->post_vision->on_verify_accept(slot, keep);
   if (keep <= 0) return next_drafts;
 
   // 1. Commit exact [keep - 1] post-token main GDP states in ONE batched kernel launch!
