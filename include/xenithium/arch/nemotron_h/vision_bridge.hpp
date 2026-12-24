@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Clean-room Apache-2.0 Inkling-2-Mini -> B-Line Cascade 3 (nemotron_h) Post-Backbone Vision Graft.
-// Matches Cascade3PostVisionGraft (~37.54 MB BF16, 18.77M params):
+// Matches Cascade3PostVisionGraft V1/V2 (PostReadoutBlock) and V3 (~39.50 MB BF16, 19.74M params):
 //   - 2L Visual Self-Attention spatial mixer (d_vis=512, 8H, SwiGLU 1024) run ONCE per image.
-//   - 3L Post-Backbone Visual Cross-Attention Readout Stack (d_model=2688, d_ca=512, 8H, SwiGLU 384)
-//     sitting strictly between Cascade-3 frozen norm_f(h_51) and frozen lm_head.
+//   - V3: 3L Post-Backbone Multimodal Transformer Decoder (d_dec=512, Causal SA w/ per-slot host KV
+//     cache + 8H Visual Cross-Attention + SwiGLU 896, bottleneck 2688->512->2688) sitting strictly
+//     between Cascade-3 frozen norm_f(h_51) and frozen lm_head.
+//   - V1/V2 legacy: 3L stateless PostReadoutBlock (d_model=2688, d_ca=512, SwiGLU 384).
 //   - 0 visual tokens in Mamba-2/KV cache, 0.000 GiB GPU VRAM overhead, 0.0% text-only overhead.
 #pragma once
 
@@ -28,9 +30,12 @@ struct PostVisionGraftConfig {
   int vis_ff = 1024;
   int d_model = 2688;
   int d_ca = 512;
+  int d_dec = 512;
   int n_heads = 8;
   int d_ff = 384;
   int pos_dim = 256;
+  int prompt_ctx_tokens = 1;
+  bool causal_self_attn = false;
   float eps = 1e-6f;
   int32_t image_token_id = 998;                       // Cascade-3 placeholder token <SPECIAL_998>
   std::vector<int32_t> marker_tokens = {1091, 5881, 1093};  // Cascade-3 tokens for "[Image]"
@@ -53,6 +58,34 @@ struct CachedVisualKV {
   // Each layer_k[b], layer_v[b] has shape [n_heads, nv, head_dim] in FP32 (BF16-exact values).
   std::vector<std::vector<float>> layer_k;
   std::vector<std::vector<float>> layer_v;
+};
+
+// Per-slot Causal Self-Attention KV cache for V3 PostDecoderLayer (host RAM, 0 B GPU VRAM).
+// Layout: layer_k[b], layer_v[b] are row-major [len, n_heads * head_dim] so append & speculative
+// rollback truncate() are O(1) without reallocation.
+struct PostVisionSaCache {
+  int n_layers = 0;
+  int n_heads = 0;
+  int head_dim = 0;
+  int len = 0;
+  std::vector<std::vector<float>> layer_k;
+  std::vector<std::vector<float>> layer_v;
+
+  void clear() {
+    len = 0;
+    for (auto &k : layer_k) k.clear();
+    for (auto &v : layer_v) v.clear();
+  }
+
+  void truncate(int new_len) {
+    if (new_len < 0) new_len = 0;
+    if (new_len >= len) return;
+    len = new_len;
+    const size_t keep_elems =
+        static_cast<size_t>(new_len) * static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
+    for (auto &k : layer_k) k.resize(keep_elems);
+    for (auto &v : layer_v) v.resize(keep_elems);
+  }
 };
 
 // Auto-discover graft checkpoint file:
@@ -86,14 +119,15 @@ class Cascade3PostVisionGraft {
   // vis_feats_bf16: [ht * wt, in_dim] BF16. Runs on CPU (0.000 GiB GPU VRAM, OpenMP-threaded).
   void encode_visual_kv(const uint16_t *vis_feats_bf16, int ht, int wt, CachedVisualKV &out_kv) const;
 
-  // Run n_layers PostReadoutBlock cross-attention + SwiGLU strictly between frozen norm_f(h_51)
-  // and frozen lm_head.
+  // Run n_layers PostDecoderLayer (V3 w/ optional per-slot Causal SA KV cache) or legacy V1/V2
+  // PostReadoutBlock strictly between frozen norm_f(h_51) and frozen lm_head.
   // h_norm_bf16: [rows, d_model] BF16; out_bf16: [rows, d_model] BF16 (may alias h_norm_bf16).
   // Supports 1 or more images concatenated seamlessly along the visual-token axis.
-  // When kv_list is empty, performs an exact bit-identical copy (text-only bypass).
+  // When kv_list is empty, performs an exact bit-identical copy (text-only bypass, sa_cache untouched).
   void forward_from_kv(const uint16_t *h_norm_bf16, int rows,
                        const std::vector<const CachedVisualKV *> &kv_list,
-                       uint16_t *out_bf16) const;
+                       uint16_t *out_bf16,
+                       PostVisionSaCache *sa_cache = nullptr) const;
 
  private:
   struct VisMixerLayer {
@@ -119,6 +153,22 @@ class Cascade3PostVisionGraft {
     std::vector<float> ff_down;  // [d_model, d_ff]
   };
 
+  struct DecoderBlock {
+    std::vector<float> sa_norm;     // [d_dec]
+    std::vector<float> sa_qkv;      // [3 * d_dec, d_dec]
+    std::vector<float> sa_proj;     // [d_dec, d_dec]
+    std::vector<float> ca_q_norm;   // [d_dec]
+    std::vector<float> ca_kv_norm;  // [d_vis]
+    std::vector<float> ca_q;        // [d_dec, d_dec]
+    std::vector<float> ca_k;        // [d_dec, d_vis]
+    std::vector<float> ca_v;        // [d_dec, d_vis]
+    std::vector<float> ca_o;        // [d_dec, d_dec]
+    std::vector<float> ff_norm;     // [d_dec]
+    std::vector<float> ff_gate;     // [d_ff, d_dec]
+    std::vector<float> ff_up;       // [d_ff, d_dec]
+    std::vector<float> ff_down;     // [d_dec, d_ff]
+  };
+
   PostVisionGraftConfig cfg_;
   PostVisionGraftStats stats_;
   int threads_ = 16;
@@ -131,6 +181,11 @@ class Cascade3PostVisionGraft {
   std::vector<float> pos_proj_;     // [d_vis, pos_dim]
   std::vector<VisMixerLayer> vis_mixer_;
   std::vector<ReadoutBlock> blocks_;
+  std::vector<float> h_in_norm_;    // [d_model] (V3)
+  std::vector<float> h_in_proj_;    // [d_dec, d_model] (V3)
+  std::vector<DecoderBlock> dec_blocks_;  // (V3)
+  std::vector<float> h_out_norm_;   // [d_dec] (V3)
+  std::vector<float> h_out_proj_;   // [d_model, d_dec] (V3)
 };
 
 // Host-RAM per-image CachedVisualKV lease store for B-Line Cascade 3 (0.000 GiB GPU VRAM).

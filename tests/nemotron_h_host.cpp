@@ -804,16 +804,151 @@ int main() {
       float max_out = 0.0f;
       const double cos_out = cos_sim(got_f32, ref_out, max_out);
 
-      std::printf("[PYTORCH PARITY ht=%d wt=%d rows=%d] cos_k0=%.7f (max=%.5f), cos_v0=%.7f (max=%.5f), cos_out=%.7f (max=%.5f)\n",
-                  ht, wt, rows, cos_k, max_k, cos_v, max_v, cos_out, max_out);
+      std::printf("[PYTORCH PARITY ht=%d wt=%d rows=%d v3=%d] cos_k0=%.7f (max=%.5f), cos_v0=%.7f (max=%.5f), cos_out=%.7f (max=%.5f)\n",
+                  ht, wt, rows, pgraft.config().causal_self_attn ? 1 : 0, cos_k, max_k, cos_v, max_v, cos_out, max_out);
       CHECK(cos_k >= 0.9999);
       CHECK(cos_v >= 0.9999);
       CHECK(cos_out >= 0.9999);
+
+      if (pgraft.config().causal_self_attn && rows > 1) {
+        PostVisionSaCache sc;
+        const int Dm = pgraft.config().d_model;
+        std::vector<uint16_t> step_u16(static_cast<size_t>(rows) * Dm);
+        for (int r = 0; r < rows; ++r) {
+          pgraft.forward_from_kv(h_in.data() + static_cast<size_t>(r) * Dm, 1, {&kv},
+                                 step_u16.data() + static_cast<size_t>(r) * Dm, &sc);
+        }
+        CHECK(sc.len == rows);
+        CHECK(step_u16 == got_u16);
+        std::printf("[PYTORCH V3 PARITY] step-by-step PostVisionSaCache bit-exact match across %d rows!\n", rows);
+      }
+    }
+
+    // 15. V3 Cascade3PostVisionGraft (PostDecoderLayer w/ Causal SA KV cache, speculative truncate,
+    //     multi-thread determinism, zero-init identity, and strict text-only bypass)
+    {
+      const int Dc = Dca;
+      const int Dff3 = 20;
+      auto write_v3_dir = [&](const fs::path &dir, bool zero_h_out) {
+        fs::create_directories(dir);
+        {
+          std::ofstream cf(dir / "config.json");
+          cf << "{\"architecture\":\"Cascade3PostVisionGraft\",\"version\":\"2.0\","
+             << "\"n_layers\":" << Nlayers << ",\"vis_layers\":" << Vlayers
+             << ",\"in_dim\":" << I << ",\"d_vis\":" << Dv << ",\"vis_heads\":" << Vh
+             << ",\"vis_ff\":" << Vff << ",\"d_model\":" << D << ",\"d_dec\":" << Dc
+             << ",\"n_heads\":" << Nh << ",\"d_ff\":" << Dff3 << ",\"pos_dim\":" << P
+             << ",\"causal_self_attn\":true}\n";
+        }
+        std::vector<StTensor> ts;
+        add_f32(ts, "vis_mean", {I}, make_f32(I, 0.25f, 101));
+        add_bf16(ts, "vis_in_ln.weight", {I}, make_bf16(I, 1.0f, 102));
+        add_bf16(ts, "vis_in_ln.bias", {I}, make_bf16(I, 0.1f, 103));
+        add_bf16(ts, "vis_in_proj.weight", {Dv, I}, make_bf16(Dv * I, 0.15f, 104));
+        add_bf16(ts, "pos_proj.weight", {Dv, P}, make_bf16(Dv * P, 0.08f, 105));
+        for (int ml = 0; ml < Vlayers; ++ml) {
+          const std::string p = "vis_mixer." + std::to_string(ml) + ".";
+          const int s = 110 + ml * 10;
+          add_bf16(ts, p + "norm1.weight", {Dv}, make_bf16(Dv, 1.0f, s + 1));
+          add_bf16(ts, p + "qkv.weight", {3 * Dv, Dv}, make_bf16(3 * Dv * Dv, 0.12f, s + 2));
+          add_bf16(ts, p + "proj.weight", {Dv, Dv}, make_bf16(Dv * Dv, 0.12f, s + 3));
+          add_bf16(ts, p + "norm2.weight", {Dv}, make_bf16(Dv, 1.0f, s + 4));
+          add_bf16(ts, p + "gate_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 5));
+          add_bf16(ts, p + "up_proj.weight", {Vff, Dv}, make_bf16(Vff * Dv, 0.12f, s + 6));
+          add_bf16(ts, p + "down_proj.weight", {Dv, Vff}, make_bf16(Dv * Vff, 0.12f, s + 7));
+        }
+        add_bf16(ts, "h_in_norm.weight", {D}, make_bf16(D, 1.0f, 140));
+        add_bf16(ts, "h_in_proj.weight", {Dc, D}, make_bf16(Dc * D, 0.12f, 141));
+        for (int b = 0; b < Nlayers; ++b) {
+          const std::string p = "blocks." + std::to_string(b) + ".";
+          const int s = 150 + b * 20;
+          add_bf16(ts, p + "sa_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 1));
+          add_bf16(ts, p + "sa_qkv.weight", {3 * Dc, Dc}, make_bf16(3 * Dc * Dc, 0.12f, s + 2));
+          add_bf16(ts, p + "sa_proj.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 3));
+          add_bf16(ts, p + "ca_q_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 4));
+          add_bf16(ts, p + "ca_kv_norm.weight", {Dv}, make_bf16(Dv, 1.0f, s + 5));
+          add_bf16(ts, p + "ca_q.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 6));
+          add_bf16(ts, p + "ca_k.weight", {Dc, Dv}, make_bf16(Dc * Dv, 0.12f, s + 7));
+          add_bf16(ts, p + "ca_v.weight", {Dc, Dv}, make_bf16(Dc * Dv, 0.12f, s + 8));
+          add_bf16(ts, p + "ca_o.weight", {Dc, Dc}, make_bf16(Dc * Dc, 0.12f, s + 9));
+          add_bf16(ts, p + "ff_norm.weight", {Dc}, make_bf16(Dc, 1.0f, s + 10));
+          add_bf16(ts, p + "ff_gate.weight", {Dff3, Dc}, make_bf16(Dff3 * Dc, 0.12f, s + 11));
+          add_bf16(ts, p + "ff_up.weight", {Dff3, Dc}, make_bf16(Dff3 * Dc, 0.12f, s + 12));
+          add_bf16(ts, p + "ff_down.weight", {Dc, Dff3}, make_bf16(Dc * Dff3, 0.12f, s + 13));
+        }
+        add_bf16(ts, "h_out_norm.weight", {Dc}, make_bf16(Dc, 1.0f, 240));
+        add_bf16(ts, "h_out_proj.weight", {D, Dc},
+                 zero_h_out ? std::vector<uint16_t>(static_cast<size_t>(D * Dc), 0)
+                            : make_bf16(D * Dc, 0.12f, 241));
+        write_st(dir / "cascade3_inkling_vision_graft_v1.safetensors", ts);
+      };
+
+      const fs::path v3_dir = tmp_dir / "v3_graft";
+      write_v3_dir(v3_dir, false);
+      Cascade3PostVisionGraft g3_4t(v3_dir.string(), 4);
+      Cascade3PostVisionGraft g3_1t(v3_dir.string(), 1);
+      CHECK(g3_4t.config().causal_self_attn);
+      CHECK(g3_4t.config().d_dec == Dc);
+      CHECK(g3_4t.config().d_ff == Dff3);
+      CHECK(g3_4t.config().n_layers == Nlayers);
+      CHECK(g3_4t.config().vis_layers == Vlayers);
+
+      const auto vis_in = make_bf16(6 * I, 0.5f, 301);
+      CachedVisualKV kv4, kv1;
+      g3_4t.encode_visual_kv(vis_in.data(), 2, 3, kv4);
+      g3_1t.encode_visual_kv(vis_in.data(), 2, 3, kv1);
+      CHECK(kv4.layer_k == kv1.layer_k);
+      CHECK(kv4.layer_v == kv1.layer_v);
+
+      const int T = 5;
+      const auto h_in = make_bf16(T * D, 0.7f, 302);
+      std::vector<uint16_t> out_par4(static_cast<size_t>(T) * D);
+      std::vector<uint16_t> out_par1(static_cast<size_t>(T) * D);
+      g3_4t.forward_from_kv(h_in.data(), T, {&kv4}, out_par4.data(), nullptr);
+      g3_1t.forward_from_kv(h_in.data(), T, {&kv1}, out_par1.data(), nullptr);
+      CHECK(out_par4 == out_par1);
+      CHECK(out_par4 != h_in);
+
+      // Step-by-step cached decode must match parallel causal pass bit-identically
+      PostVisionSaCache sa;
+      std::vector<uint16_t> out_step(static_cast<size_t>(T) * D);
+      for (int r = 0; r < T; ++r) {
+        g3_4t.forward_from_kv(h_in.data() + static_cast<size_t>(r) * D, 1, {&kv4},
+                              out_step.data() + static_cast<size_t>(r) * D, &sa);
+      }
+      CHECK(sa.len == T);
+      CHECK(out_step == out_par4);
+
+      // Speculative verify + rollback truncate(2) + re-decode rows 2..4 must match bit-identically
+      sa.truncate(2);
+      CHECK(sa.len == 2);
+      std::vector<uint16_t> out_spec(static_cast<size_t>(T - 2) * D);
+      g3_4t.forward_from_kv(h_in.data() + static_cast<size_t>(2) * D, T - 2, {&kv4}, out_spec.data(), &sa);
+      CHECK(sa.len == T);
+      for (size_t i = 0; i < out_spec.size(); ++i) {
+        CHECK(out_spec[i] == out_par4[static_cast<size_t>(2) * D + i]);
+      }
+
+      // Text-only bypass (empty kv_list) must be bit-identical and leave sa_cache untouched
+      std::vector<uint16_t> out_bypass(static_cast<size_t>(D), 0);
+      g3_4t.forward_from_kv(h_in.data(), 1, {}, out_bypass.data(), &sa);
+      CHECK(sa.len == T);
+      for (int i = 0; i < D; ++i) CHECK(out_bypass[static_cast<size_t>(i)] == h_in[static_cast<size_t>(i)]);
+
+      // Zero-init h_out_proj must produce exact identity
+      const fs::path v3_zero = tmp_dir / "v3_zero";
+      write_v3_dir(v3_zero, true);
+      Cascade3PostVisionGraft g3_z(v3_zero.string(), 2);
+      CachedVisualKV kvz;
+      g3_z.encode_visual_kv(vis_in.data(), 2, 3, kvz);
+      std::vector<uint16_t> out_z(static_cast<size_t>(T) * D);
+      g3_z.forward_from_kv(h_in.data(), T, {&kvz}, out_z.data(), nullptr);
+      CHECK(out_z == h_in);
     }
 
     fs::remove_all(tmp_dir);
   }
 
-  std::printf("nemotron_h_host: ALL 13 WAVE-2 + POST-VISION GRAFT CHECKS PASS\n");
+  std::printf("nemotron_h_host: ALL 15 WAVE-2 + POST-VISION GRAFT (V1/V2 + V3) CHECKS PASS\n");
   return 0;
 }
