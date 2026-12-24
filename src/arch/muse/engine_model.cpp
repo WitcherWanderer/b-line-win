@@ -973,8 +973,9 @@ struct EngineModel::Impl {
       const int64_t min_sp = (me && me[0] != '\0') ? std::atoll(me) : 4096;
       kvqsa = MuseKvQsa::load(opts.qsa_model, cfg, fab, max_ctx, num_slots, rows_max, opts.qsa_topk, min_sp);
       if (!opts.quiet) {
-        std::fprintf(stderr, "muse: KVQSA active (%d global NoPE layers, top_k=%d blocks, min_pos=%lld, %.1f MiB/card, global_kv=%s, file=%s)\n",
-                     kvqsa->n_global(), kvqsa->top_k_blocks(), static_cast<long long>(kvqsa->min_sparse_pos()),
+        std::fprintf(stderr, "muse: KVQSA active (%d global NoPE layers, top_k=%d blocks, sink_pages=%d, recent_pages=%d, min_pos=%lld, %.1f MiB/card, global_kv=%s, file=%s)\n",
+                     kvqsa->n_global(), kvqsa->top_k_blocks(), kvqsa->sink_pages(), kvqsa->recent_pages(),
+                     static_cast<long long>(kvqsa->min_sparse_pos()),
                      static_cast<double>(kvqsa->vram_bytes_per_card()) / 1048576.0,
                      kv_host_global ? "host-RAM" : "GPU-VRAM", opts.qsa_model.c_str());
       }

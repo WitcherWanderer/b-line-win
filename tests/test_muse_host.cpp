@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xenithium/arch/muse/config.hpp"
+#include "xenithium/arch/muse/kvqsa_select.hpp"
 #include "xenithium/arch/muse/model.hpp"
 #include "xenithium/arch/muse/weights.hpp"
 #include "xenithium/util/json.hpp"
@@ -344,11 +345,85 @@ void test_muse_v152_ux_policies() {
   }
 }
 
+void test_kvqsa_deterministic_select() {
+  using namespace xenithium::arch::muse;
+  // 1. 10-bit score_bin monotonicity, NaN/negative clamp, and high-score clamp
+  CHECK(qsa_score_bin(-5.0f) == 0u, "negative score clamps to bin 0");
+  CHECK(qsa_score_bin(0.0f) == 0u, "zero score -> bin 0");
+  CHECK(qsa_score_bin(std::numeric_limits<float>::quiet_NaN()) == 0u, "NaN score clamps to bin 0");
+  CHECK(qsa_score_bin(0.03125f) == 0u, "0.03125 boundary -> bin 0");
+  CHECK(qsa_score_bin(0.03175f) == 1u, "just above 0.03125 -> bin 1");
+  CHECK(qsa_score_bin(5000.0f) == static_cast<uint32_t>(kQsaHistBins - 1), "huge score clamps to top bin");
+  uint32_t prev_b = 0u;
+  for (int i = 0; i <= 200; ++i) {
+    const float v = 0.01f * std::pow(1.07f, static_cast<float>(i));
+    const uint32_t b = qsa_score_bin(v);
+    CHECK(b >= prev_b, "qsa_score_bin is strictly monotone");
+    prev_b = b;
+  }
+
+  // 2. Deterministic FP32 cutoff on 42,000 clustered scores (168K context multi-fact needle benchmark):
+  //    512 planted high-value fact blocks (some inside the boundary bin) + 41,488 background blocks.
+  constexpr int N = 42000;
+  constexpr int K = 512;
+  std::vector<float> scores(N);
+  std::vector<uint32_t> hist(kQsaHistBins, 0u);
+  for (int i = 0; i < N; ++i) {
+    // Background scores in [0.5, 2.0) with dense cluster right around boundary ~1.95..2.00
+    scores[i] = 0.5f + 1.5f * (static_cast<float>((i * 7919) % N) / static_cast<float>(N));
+  }
+  // Plant 500 strong needles (> 2.10) and 12 borderline needles inside [2.005, 2.012]
+  // alongside 300 lower distractors in [1.985, 2.002] sharing the same coarse 6.25% bin.
+  for (int i = 0; i < 500; ++i) scores[i * 80 + 7] = 2.15f + 0.01f * static_cast<float>(i % 50);
+  for (int i = 0; i < 12; ++i) scores[i * 1000 + 500] = 2.006f + 0.0005f * static_cast<float>(i);
+  for (int i = 0; i < 300; ++i) scores[i * 130 + 3] = 1.985f + 0.00005f * static_cast<float>(i);
+  for (float s : scores) hist[qsa_score_bin(s)]++;
+
+  const float cut = qsa_hist_cutoff(hist.data(), K);
+  int kept = 0, strong_kept = 0, border_kept = 0;
+  for (int i = 0; i < N; ++i) {
+    if (scores[i] >= cut) {
+      ++kept;
+      if (scores[i] >= 2.15f) ++strong_kept;
+      if (scores[i] >= 2.006f && scores[i] < 2.15f) ++border_kept;
+    }
+  }
+  CHECK(strong_kept == 500, "all 500 strong needles recalled");
+  CHECK(border_kept >= 10, "borderline needles inside boundary bin recalled deterministically");
+  CHECK(kept >= K - 32 && kept <= K + 64, "selected count tight around top_k=512");
+  // Repeat call is bit-identical (zero atomic race)
+  CHECK(qsa_hist_cutoff(hist.data(), K) == cut, "cutoff is bit-exact deterministic");
+
+  // High top_k up to 8192 works cleanly
+  const float cut_8k = qsa_hist_cutoff(hist.data(), kQsaMaxTopKBlocks);
+  int kept_8k = 0;
+  for (float s : scores) if (s >= cut_8k) ++kept_8k;
+  CHECK(kept_8k >= 7900 && kept_8k <= 8500, "top_k=8192 selects ~8192 blocks");
+
+  // 3. Sink + recent page pinning range invariants
+  const auto r_long = qsa_pin_range(/*seam_page=*/100, /*max_blocks=*/2048, /*sink=*/2, /*recent=*/4);
+  CHECK(r_long.sink_end == 2 && r_long.recent_beg == 96, "sink=[0,2), recent=[96,100)");
+  CHECK(r_long.b_lo == 32 && r_long.b_hi == 1536 && r_long.n_cand == 1504, "middle candidate block range exact");
+
+  const auto r_short = qsa_pin_range(/*seam_page=*/4, /*max_blocks=*/64, /*sink=*/2, /*recent=*/4);
+  CHECK(r_short.sink_end == 2 && r_short.recent_beg == 2 && r_short.n_cand == 0, "short context overlaps cleanly with zero negative middle");
+
+  const auto r_off = qsa_pin_range(/*seam_page=*/100, /*max_blocks=*/2048, /*sink=*/0, /*recent=*/0);
+  CHECK(r_off.sink_end == 0 && r_off.recent_beg == 100 && r_off.n_cand == 1600, "sink=0, recent=0 disables pinning");
+
+  // 4. Env parser clamps cleanly
+  CHECK(parse_qsa_pin_pages(nullptr, 2, 16) == 2, "nullptr -> default");
+  CHECK(parse_qsa_pin_pages("0", 2, 16) == 0, "explicit 0 disables pin");
+  CHECK(parse_qsa_pin_pages("99", 2, 16) == 16, "clamped to max");
+  CHECK(parse_qsa_pin_pages("abc", 4, 64) == 4, "invalid string -> default");
+}
+
 int main() {
   test_config();
   test_mxfp4_and_bf16_units();
   test_tiny_forward();
   test_kvqsa_multislot_invariants();
+  test_kvqsa_deterministic_select();
   test_muse_v152_ux_policies();
   test_real_checkpoint();
   std::printf("muse-host: %d checks, %d failed\n", g_checks, g_failures);
