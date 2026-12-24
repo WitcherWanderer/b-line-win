@@ -408,7 +408,15 @@ class JinjaChat final : public text::ChatFormat {
     flag("enable_thinking", opt.enable_thinking);
     flag("preserve_thinking", opt.preserve_thinking);
     Value effort_store;
-    if (const Value *e = base_->effort_for(opt, effort_store)) ctx.set("reasoning_effort", mk.value(*e));
+    if (const Value *e = base_->effort_for(opt, effort_store); e && !e->is_null()) {
+      ctx.set("reasoning_effort", mk.value(*e));
+      // Dory 2.0 Jinja templates toggle efficient mode via medium_effort; bridge OpenAI reasoning_effort="medium"
+      // unless the caller explicitly supplied chat_template_kwargs.medium_effort or disabled thinking.
+      if (e->is_string() && e->str == "medium" && opt.enable_thinking != text::Flag::no &&
+          (!opt.kwargs || !opt.kwargs->is_object() || !opt.kwargs->get("medium_effort"))) {
+        ctx.set("medium_effort", Value::boolean(true));
+      }
+    }
     if (!tpl_->render(ctx, out, err)) {
       if (mk.used()) Marker::strip(err);
       return false;

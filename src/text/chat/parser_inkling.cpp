@@ -1,4 +1,5 @@
 // Xenithium · Inkling-2-Mini chat format and streaming output parser.
+#include <cctype>
 #include "chat_internal.hpp"
 #include "xenithium/text/chat_formats.hpp"
 
@@ -134,13 +135,58 @@ class InklingParser final : public OutputParser {
   std::string tool_buf_;
 };
 
+std::string inkling_norm_effort(string_view sv) {
+  size_t a = 0, b = sv.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(sv[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(sv[b - 1]))) --b;
+  std::string out;
+  out.reserve(b - a);
+  for (size_t i = a; i < b; ++i) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i]))));
+  return out;
+}
+
+bool inkling_known_effort(string_view s) {
+  return s == "none" || s == "minimal" || s == "low" || s == "medium" || s == "high" || s == "xhigh" || s == "max";
+}
+
 class InklingChat final : public ChatFormat {
  public:
   bool render(const Value &, const Value *, const ChatOptions &, std::string &, std::string &err) const override {
     err = "Inkling-2-Mini uses the checkpoint chat_template.jinja";
     return false;
   }
-  bool thinking(const Value *) const override { return true; }
+  bool thinking(const Value *et) const override { return !et || flag_of(et) != Flag::no; }
+  const Value *effort_alias(const Value *effort, Value &store) const override {
+    if (!effort || effort->is_null()) return effort;
+    if ((effort->is_bool() && !effort->b) || (effort->is_number() && effort->num == 0.0)) {
+      store = Value::string("none");
+      return &store;
+    }
+    if (effort->is_string()) {
+      const std::string low = inkling_norm_effort(effort->str);
+      if (low == "off" || low == "false" || low == "0" || low == "disabled") {
+        store = Value::string("none");
+        return &store;
+      }
+      if (inkling_known_effort(low)) {
+        if (low == effort->str) return effort;
+        store = Value::string(low);
+        return &store;
+      }
+    }
+    return effort;
+  }
+  const Value *effort_for(const ChatOptions &opt, Value &store) const override {
+    const Value *e = effort_alias(opt.reasoning_effort, store);
+    if (opt.enable_thinking == Flag::no) {
+      // Explicit enable_thinking=false / --default-thinking off maps to effort "none" unless an unknown string was sent.
+      if (!e || e->is_null() || e->is_number() || (e->is_string() && inkling_known_effort(e->str))) {
+        store = Value::string("none");
+        return &store;
+      }
+    }
+    return e;
+  }
   std::unique_ptr<OutputParser> parser(bool, bool tools) const override { return std::make_unique<InklingParser>(tools, false); }
   std::unique_ptr<OutputParser> parser(bool, const Value *tools) const override {
     const bool have = tools && !tools->is_null();
