@@ -761,7 +761,7 @@
     },
     {
       "id": "bline-mini",
-      "name": "B-Line Mini (Inkling-2-Mini — Unified Hub)",
+      "name": "B-Line Mini (Inkling-2-Mini \u2014 Unified Hub)",
       "family": "Inkling-2-Mini",
       "variant": "Unified HF hub: pick your GPU tier (12-32 GB) + optional Drafter / KVQSA / SelfSpec / Engram / Vision",
       "tier": "bline",
@@ -803,7 +803,7 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-MXFP8-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) — Lossless NVFP4+MXFP8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) \u2014 Lossless NVFP4+MXFP8",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1
@@ -817,7 +817,7 @@
         {
           "id": "b50",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) — imatrix IQ3_S",
+          "label": "Arc Pro B50 (16 GB) \u2014 imatrix IQ3_S",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -831,7 +831,7 @@
         {
           "id": "b580-mix",
           "subfolder": "B580-12GB-IQ2_S-Mix",
-          "label": "Arc B580 (12 GB) — Quality IQ2_S Mix",
+          "label": "Arc B580 (12 GB) \u2014 Quality IQ2_S Mix",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -845,7 +845,7 @@
         {
           "id": "b580-128k",
           "subfolder": "B580-12GB-IQ2_S-128K",
-          "label": "Arc B580 (12 GB) — 128K Long-Context IQ2_S",
+          "label": "Arc B580 (12 GB) \u2014 128K Long-Context IQ2_S",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -904,7 +904,7 @@
     },
     {
       "id": "cascade3",
-      "name": "B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B — Unified Hub)",
+      "name": "B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B \u2014 Unified Hub)",
       "family": "Nemotron-Labs-Cascade-3-30B-A3B",
       "variant": "Unified HF hub: 5 imatrix GPU tiers (12-32 GB / 2x TP2) + optional DBlaze-V2 / Engram / Vision",
       "tier": "bline",
@@ -950,7 +950,7 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 — NVFP4-Q8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 \u2014 NVFP4-Q8",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -965,7 +965,7 @@
         {
           "id": "b50-iq3s",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) — Flagship imatrix IQ3_S (256K)",
+          "label": "Arc Pro B50 (16 GB) \u2014 Flagship imatrix IQ3_S (256K)",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -981,7 +981,7 @@
         {
           "id": "b50-1m",
           "subfolder": "B50-16GB-1M-Mix",
-          "label": "Arc Pro B50 (16 GB) — 1M Context Mix",
+          "label": "Arc Pro B50 (16 GB) \u2014 1M Context Mix",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -997,7 +997,7 @@
         {
           "id": "b580-iq2s",
           "subfolder": "B580-12GB-IQ2_S",
-          "label": "Arc B580 (12 GB) — Quality imatrix IQ2_S (64K)",
+          "label": "Arc B580 (12 GB) \u2014 Quality imatrix IQ2_S (64K)",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1013,7 +1013,7 @@
         {
           "id": "b580-iq2xs",
           "subfolder": "B580-12GB-IQ2_XS",
-          "label": "Arc B580 (12 GB) — 128K + Drafter IQ2_XS",
+          "label": "Arc B580 (12 GB) \u2014 128K + Drafter IQ2_XS",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1108,7 +1108,7 @@
         {
           "id": "qat-g256",
           "subfolder": "QAT-g256",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP — QAT-g256 Flagship",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 QAT-g256 Flagship",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -1124,7 +1124,7 @@
         {
           "id": "w4-g32",
           "subfolder": "W4-g32",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP — W4-g32",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 W4-g32",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -1140,7 +1140,7 @@
         {
           "id": "iq4-xs",
           "subfolder": "IQ4-XS",
-          "label": "Arc Pro B60 (24 GB) — IQ4-XS",
+          "label": "Arc Pro B60 (24 GB) \u2014 IQ4-XS",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -1155,7 +1155,7 @@
         {
           "id": "mix-b22",
           "subfolder": "Mix-B22",
-          "label": "Arc Pro B50 (16 GB) — Mix-B22",
+          "label": "Arc Pro B50 (16 GB) \u2014 Mix-B22",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -1169,7 +1169,7 @@
         {
           "id": "mix-a18",
           "subfolder": "Mix-A18",
-          "label": "Arc B580 (12 GB) — Mix-A18",
+          "label": "Arc B580 (12 GB) \u2014 Mix-A18",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1274,7 +1274,7 @@
         {
           "id": "mxfp4-q8",
           "subfolder": "MXFP4-Q8",
-          "label": "2x / 4x Arc Pro B70 (32 GB) — Native MXFP4-Q8",
+          "label": "2x / 4x Arc Pro B70 (32 GB) \u2014 Native MXFP4-Q8",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             2,
@@ -1289,7 +1289,7 @@
         {
           "id": "2xb60-mixed",
           "subfolder": "2xB60-Mixed",
-          "label": "2x Arc Pro B60 (24 GB) — Mixed IQ3_S + Q6_K",
+          "label": "2x Arc Pro B60 (24 GB) \u2014 Mixed IQ3_S + Q6_K",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             2,
@@ -1376,7 +1376,7 @@
         {
           "id": "q8_0",
           "subfolder": "Q8_0",
-          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 (12-32 GB) — Near-Lossless Q8_0 (4.07 GiB, KL 0.00078)",
+          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 (12-32 GB) \u2014 Near-Lossless Q8_0 (4.07 GiB, KL 0.00078)",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1390,7 +1390,7 @@
         {
           "id": "w4_g32-q8",
           "subfolder": "W4_G32-Q8",
-          "label": "Compact 8-12 GB GPUs & Thin Laptops — W4_G32-Q8 (2.69 GiB, KL 0.04371)",
+          "label": "Compact 8-12 GB GPUs & Thin Laptops \u2014 W4_G32-Q8 (2.69 GiB, KL 0.04371)",
           "min_vram_per_card_gib": 8,
           "cards_supported": [
             1
@@ -1419,7 +1419,7 @@
       "id": "hy41-flash",
       "name": "Tencent Hy4.1-flash (Unified Hub)",
       "family": "Hy4.1-flash",
-      "variant": "Unified HF hub: Official Lossless INT4-Main (80.53 GiB, 1x-4x B70 / 2x-4x B60) + Engram-FP8 (61.47 GiB, 0 VRAM) + DFly2.1 + SigLIP2 Vision",
+      "variant": "Unified Wave 1 + Wave 2 HF hub: Official Lossless INT4-Main (80.53 GiB, 4x B70 pure VRAM / 1x B70 hybrid) + 3 imatrix Pure-VRAM IQ Packs (3x B70 IQ3_S, 2x B70 IQ2_S, 2x B60 IQ2_XXS) + Engram-FP8 (61.47 GiB, 0 VRAM) + DFly2.1 + SigLIP2 Vision",
       "tier": "bline",
       "arch": "hy41",
       "preset": "hy41-flash",
@@ -1448,26 +1448,87 @@
       },
       "ram_gib_by_tp": {
         "1": 96,
-        "2": 64,
-        "3": 32,
+        "2": 16,
+        "3": 16,
         "4": 16
       },
       "measured": false,
       "measured_speeds": {
-        "note": "[TBD-SILICON] Live 1x/2x/3x/4x Intel Arc Pro B70/B60 speeds will be populated after Wave 1 bare-metal verification."
+        "note": "[TBD-SILICON] Live 1x/2x/3x/4x Intel Arc Pro B70/B60 end-to-end speeds and [TBD-KL-W2] Wave 2 KL scores will be populated after bare-metal verification. Verified Battlemage XMX ESIMD MoE microbench (1x B70): 0.038-0.054 ms/layer (1.5-2.2 ms across 41 layers for k=1..8 DFly2.1 tokens)."
       },
-      "size_source": "Verified Wave 1 unified HF subfolders: INT4-Main (80.53 GiB, 51/51 SHA256), Engram-FP8 (61.47 GiB, 9/9 SHA256), DFly2.1 (1.19 GiB, 2/2 SHA256), Vision-SigLIP2-Q8 (0.62 GiB, 2/2 SHA256).",
-      "ram_source": "Base host RAM floor using NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 4 cards (pure VRAM), 32 GiB on 3 cards, 64 GiB on 2 cards (Hot/Cold MoE offload), 96 GiB on 1 card (Hot/Cold MoE offload). Add +64 GiB RAM for <5 us/tok Host-RAM mmap Engram-FP8.",
-      "vram_source": "4x Intel Arc Pro B70 (32 GB) runs 100% pure VRAM (~23.0 GiB/card); 3x Arc Pro B70 (32 GB) runs native uneven EP3 {171,171,170}; 2x Arc Pro B70/B60 (24-32 GB) and 1x Arc Pro B70 (32 GB) run the exact same lossless INT4-Main pack via pinned Host-RAM hot/cold MoE offload.",
-      "license_note": "Tencent Hy4.1-flash-INT4 is distributed under the Tencent Hy License, Version 1.0 (derived from Apache-2.0 with Section 10 MaaS commercial terms).",
+      "size_source": "Wave 1 verified SHA256SUMS: INT4-Main (80.53 GiB, 51/51), Engram-FP8 (61.47 GiB, 9/9), DFly2.1 (1.19 GiB, 2/2), Vision-SigLIP2-Q8 (0.62 GiB, 2/2). Wave 2 imatrix pure-VRAM packs: 3xB70-96GB-IQ3S-Flagship (71.14 GiB), 2xB70-64GB-IQ2S-Mix (57.56 GiB), 2xB60-48GB-IQ2XXS-Mix (45.97 GiB).",
+      "ram_source": "Base host RAM floor using NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 4x/3x/2x cards (100% pure-VRAM Wave 1/Wave 2 packs), 96 GiB on 1x B70 (lossless INT4-Main + AVX2 Hot/Cold MoE offload). Add +64 GiB RAM for <5 us/tok Host-RAM mmap Engram-FP8.",
+      "vram_source": "4x Arc Pro B70 (128 GB): INT4-Main 100% pure VRAM (~23.0 GiB/card); 3x Arc Pro B70 (96 GB) or 4x Arc Pro B60 (96 GB): 3xB70-96GB-IQ3S-Flagship 100% pure VRAM (71.14 GiB); 2x Arc Pro B70 (64 GB): 2xB70-64GB-IQ2S-Mix 100% pure VRAM (57.56 GiB); 2x Arc Pro B60 (48 GB): 2xB60-48GB-IQ2XXS-Mix 100% pure VRAM (45.97 GiB); 1x Arc Pro B70 (32 GB): lossless INT4-Main + pinned Host-RAM AVX2 cold MoE.",
+      "license_note": "Tencent Hy4.1-flash weights are distributed under the Tencent Hy License, Version 1.0 (derived from Apache-2.0 with Section 10 MaaS commercial terms).",
       "install_mode": "unified_hf",
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install hy41-flash --tier auto --with engram,drafter,vision",
       "tiers": [
         {
-          "id": "int4-main",
+          "id": "4xb70-int4-main",
           "subfolder": "INT4-Main",
-          "label": "1x-4x Arc Pro B70 (32 GB) / 2x-4x Arc Pro B60 (24 GB) — Official Lossless INT4-Main (80.53 GiB; pure VRAM on 3x/4x B70, Hot/Cold RAM MoE offload on 1x/2x)",
+          "label": "4x Arc Pro B70 (128 GB) \u2014 Official Lossless INT4-Main (80.53 GiB, 100% pure VRAM ~23.0 GiB/card)",
+          "min_vram_per_card_gib": 32,
+          "cards_supported": [
+            4
+          ],
+          "download_gib": 81,
+          "disk_need_gib": 86,
+          "kv": "int4",
+          "context": 262144,
+          "extra_env": {}
+        },
+        {
+          "id": "3xb70-iq3s",
+          "subfolder": "3xB70-96GB-IQ3S-Flagship",
+          "label": "3x Arc Pro B70 (96 GB) / 4x Arc Pro B60 (96 GB) \u2014 imatrix Pure-VRAM IQ3_S+INT4 Flagship (71.14 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "min_vram_per_card_gib": 24,
+          "min_vram_per_card_gib_by_tp": {
+            "3": 32,
+            "4": 24
+          },
+          "cards_supported": [
+            3,
+            4
+          ],
+          "download_gib": 71,
+          "disk_need_gib": 76,
+          "kv": "int4",
+          "context": 262144,
+          "extra_env": {}
+        },
+        {
+          "id": "2xb70-iq2s",
+          "subfolder": "2xB70-64GB-IQ2S-Mix",
+          "label": "2x Arc Pro B70 (64 GB) \u2014 imatrix Pure-VRAM IQ2_S+IQ3_S Mix (57.56 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "min_vram_per_card_gib": 32,
+          "cards_supported": [
+            2
+          ],
+          "download_gib": 58,
+          "disk_need_gib": 63,
+          "kv": "int4",
+          "context": 131072,
+          "extra_env": {}
+        },
+        {
+          "id": "2xb60-iq2xxs",
+          "subfolder": "2xB60-48GB-IQ2XXS-Mix",
+          "label": "2x Arc Pro B60 (48 GB) \u2014 imatrix Pure-VRAM IQ2_XXS+IQ2_S Mix (45.97 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "min_vram_per_card_gib": 24,
+          "cards_supported": [
+            2
+          ],
+          "download_gib": 46,
+          "disk_need_gib": 51,
+          "kv": "int4",
+          "context": 65536,
+          "extra_env": {}
+        },
+        {
+          "id": "int4-hybrid",
+          "subfolder": "INT4-Main",
+          "label": "1x Arc Pro B70 (32 GB) (or explicit lossless INT4 on 1x-4x) \u2014 Official Lossless INT4-Main (80.53 GiB, AVX2 Hot/Cold RAM MoE offload)",
           "min_vram_per_card_gib": 24,
           "min_vram_per_card_gib_by_tp": {
             "1": 32,
@@ -1484,7 +1545,7 @@
           "download_gib": 81,
           "disk_need_gib": 86,
           "kv": "int4",
-          "context": 262144,
+          "context": 65536,
           "extra_env": {}
         }
       ],
@@ -1514,7 +1575,7 @@
           "needs_engram_tables": false
         }
       ],
-      "note": "Unified B-Line hub (nxtlvltech/Tencent-Hy4.1-Flash-B-Line): one lossless INT4-Main pack scales across 1x, 2x, 3x, and 4x Intel Arc Pro B70/B60 GPUs. Always include --with engram for full model quality (0 VRAM via Host RAM mmap or NVMe pread), plus optional drafter (DFly2.1) and vision (SigLIP2 Q8).",
+      "note": "Combined Wave 1 + Wave 2 unified B-Line hub (nxtlvltech/Tencent-Hy4.1-Flash-B-Line): auto-selects 100% pure-VRAM packs for 4x B70 (INT4-Main), 3x B70 / 4x B60 (3xB70-96GB-IQ3S-Flagship), 2x B70 (2xB70-64GB-IQ2S-Mix), and 2x B60 (2xB60-48GB-IQ2XXS-Mix), plus lossless INT4-Main + AVX2 Hybrid offload on 1x B70. Always include --with engram for full model quality.",
       "verbatim_cites": []
     }
   ]

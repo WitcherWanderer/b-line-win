@@ -348,22 +348,32 @@ def select_unified_tier(entry, hw, requested="auto"):
             if viable:
                 return tier, max(viable), None
         return None, None, "no GPU tier of %s fits %s" % (entry.get("id"), card_summary(hw))
-    # Explicit tier lookup by subfolder or tier id (case-insensitive)
-    chosen = None
-    for tier in tiers:
-        if req.lower() in (str(tier.get("subfolder", "")).lower(), str(tier.get("id", "")).lower()):
-            chosen = tier
-            break
-    if chosen is None:
-        valid = ", ".join(str(t.get("subfolder")) for t in tiers)
-        die("unknown tier %r for %s. Valid tiers: %s" % (req, entry.get("id"), valid), 2)
-    viable, n_elig, min_vram, supported = _tier_viable_tps(chosen, hw)
-    if not viable:
-        need_c = min(supported) if supported else 1
-        reason = "tier %s needs at least %d x %d GB card%s (found %d eligible; %s)" % (
-            chosen["subfolder"], need_c, min_vram, "" if need_c == 1 else "s", n_elig, card_summary(hw))
-        return chosen, None, reason
-    return chosen, max(viable), None
+    # Explicit tier lookup by tier id (exact match) or subfolder (case-insensitive).
+    # When multiple hardware tiers share a subfolder (e.g. INT4-Main pure-VRAM vs Hybrid),
+    # prefer the first matching tier viable on `hw`.
+    matches = [
+        tier for tier in tiers
+        if req.lower() in (str(tier.get("subfolder", "")).lower(), str(tier.get("id", "")).lower())
+    ]
+    if not matches:
+        seen_sub = []
+        for t in tiers:
+            s = str(t.get("subfolder"))
+            if s not in seen_sub:
+                seen_sub.append(s)
+        die("unknown tier %r for %s. Valid tiers: %s" % (req, entry.get("id"), ", ".join(seen_sub)), 2)
+    for tier in matches:
+        viable, _n_elig, _min_vram, _supported = _tier_viable_tps(tier, hw)
+        if viable:
+            return tier, max(viable), None
+    chosen = matches[-1]
+    _viable, n_elig, min_vram, supported = _tier_viable_tps(chosen, hw)
+    need_c = min(supported) if supported else 1
+    vram_by_tp = chosen.get("min_vram_per_card_gib_by_tp") or {}
+    need_v = int(vram_by_tp.get(str(need_c), min_vram) or min_vram)
+    reason = "tier %s needs at least %d x %d GB card%s (found %d eligible; %s)" % (
+        chosen["subfolder"], need_c, need_v, "" if need_c == 1 else "s", n_elig, card_summary(hw))
+    return chosen, None, reason
 
 
 def resolve_unified_addons(entry, with_raw):
