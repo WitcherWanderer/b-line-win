@@ -362,7 +362,7 @@ void maybe_run_gpu_parity() {
         jh.tok_w[t] = 0.25f;
       }
       q.memcpy(iqj_d, &jh, sizeof(jh)).wait();
-      k_hy41_moe_iq_batched_esimd(q, 8, 1, H, I, fmt, tabs, lat_in_d, iqj_d, 10.0f, act_d, part_d, out_d, true);
+      k_hy41_moe_iq_batched_esimd(q, 8, 1, H, I, fmt, tabs, lat_in_d, iqj_d, 10.0f, act_d, part_d, out_d, true, k);
       q.wait();
       std::vector<float> gpu_out(8u * H), cpu_out(8u * H);
       q.memcpy(gpu_out.data(), out_d, gpu_out.size() * 4).wait();
@@ -448,12 +448,12 @@ void maybe_run_gpu_parity() {
           for (int t = 0; t < k; ++t) { rjh[e].tok_pos[t] = t; rjh[e].tok_w[t] = 0.25f; }
         }
         q.memcpy(riqj_d, rjh.data(), NE * sizeof(Hy41IqBatchedJob)).wait();
-        k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true);
+        k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true, k);
         q.wait();
         const int iters = 20;
         const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < iters; ++it)
-          k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true);
+          k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true, k);
         q.wait();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
         const double gbps = (iq_mb * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);

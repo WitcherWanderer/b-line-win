@@ -96,12 +96,13 @@ void hy41_moe_iq_host_ref(int total_rows, int moe_hidden, int moe_inter, float s
                           const Hy41IqHostJob *jobs, int n_jobs,
                           float *lat_out_f32, bool zero_out = true);
 
-// Device lookup tables uploaded once per card (10.6 KB total across all 3 formats!).
+// Device BF16 VNNI-2 lookup tables uploaded once per card (24.25 KB total, 100% L1-resident!).
+// Every GGML grid integer (0..64) is exact in BF16 (0 ULP error) -> 6-instruction BF16-XOR + Xe2 XMX dpas!
 struct Hy41IqTablesDev {
-  uint32_t *iq3s_grid = nullptr;    // [512]   (2 KB)
-  uint64_t *iq2s_grid = nullptr;    // [1024]  (8 KB)
-  uint64_t *iq2xxs_grid = nullptr;  // [256]   (2 KB)
-  uint8_t *ksigns_128 = nullptr;    // [128]   (128 B)
+  uint64_t *iq3s_bf16 = nullptr;    // [512]   (4 KB: 4 BF16 per u64)
+  uint64_t *iq2s_bf16 = nullptr;    // [2048]  (16 KB: 2 u64 = 8 BF16 per entry)
+  uint64_t *iq2xxs_bf16 = nullptr;  // [512]   (4 KB: 2 u64 = 8 BF16 per entry)
+  uint8_t *ksigns_128 = nullptr;    // [256]   (256 B zero-padded)
 };
 
 Hy41IqTablesDev upload_hy41_iq_tables(sycl::queue &q);
@@ -120,10 +121,11 @@ static_assert(sizeof(Hy41IqBatchedJob) == 88, "compact POD IQ job descriptor");
 
 // Batched multi-row (k=1..8) SOA-16 BMG ESIMD Wave 2 LatentMoE kernel for IQ3_S, IQ2_S, and IQ2_XXS!
 // Strict <= 128 B ESIMD payload, 0 [bmg] register spills, deterministic zero-atomic reduction.
+// max_nt_hint must be >= max(job.n_tok) across jobs_dev (default 8; kernel clamps nt <= M for memory safety).
 void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
                                  Hy41IqFmt fmt, const Hy41IqTablesDev &tables,
                                  const bf16 *lat_in, const Hy41IqBatchedJob *jobs_dev,
                                  float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                 float *lat_out_f32, bool zero_out = true);
+                                 float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
 
 }  // namespace xenithium::arch::hy41
