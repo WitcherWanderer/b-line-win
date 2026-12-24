@@ -34,6 +34,7 @@
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/graph_policy.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -229,10 +230,24 @@ int server_main(int argc, char **argv) {
   const xenithium::util::WslProbe wsl_probe = xenithium::util::wsl_probe();
   const bool wsl = xenithium::util::wsl_mode_of(o.wsl);
   setenv("XEN_WSL", wsl ? "1" : "0", 1);
-  if (o.vision != 0 && o.vision_cpu == 0) {
+  const bool gpu_vision = (o.vision != 0 && o.vision_cpu == 0);
+  const auto vis_ur = xenithium::rt::graph_policy::resolve_vision_ur(
+      gpu_vision, std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2"), o.graphs_explicit, o.graphs);
+  if (vis_ur.set_ur_l0_v1) {
     // oneAPI 2026.2 UR Level Zero v2 + NEO 26.44 + oneDNN v3.13.2 segfaults in libze_intel_gpu.so.1
-    // on back-to-back GPU matmul calls; default to Level Zero v1 when GPU vision is active (user env wins).
-    setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+    // on back-to-back GPU matmul calls; default to Level Zero v1 when GPU vision is active (non-empty user env wins).
+    setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 1);
+  }
+  if (vis_ur.disable_graphs) {
+    o.graphs = false;
+    setenv("XEN_MUSE_GRAPHS", "0", 1);
+    setenv("XEN_INKLING2_GRAPHS", "0", 1);
+    setenv("XEN_CASCADE3_GRAPHS", "0", 1);
+    setenv("XEN_DRAFT_GRAPHS", "0", 1);
+    std::fprintf(stderr,
+                 "server: GPU vision uses UR Level Zero v1 (SYCL_UR_USE_LEVEL_ZERO_V2=0); "
+                 "auto-disabling SYCL step/draft graphs to prevent the ~255-request L0 v1 graph-event SIGABRT "
+                 "(override with --graphs 1, or keep full graphs + 0-VRAM vision via --vision-cpu 1)\n");
   }
   const int wsl_keepalive_s = o.wsl_keepalive_s >= 0 ? o.wsl_keepalive_s : wsl ? xenithium::util::kWslKeepaliveS : 0;
   if (wsl)

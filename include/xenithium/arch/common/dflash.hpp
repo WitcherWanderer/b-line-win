@@ -378,6 +378,7 @@ class DFlash {
   void submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree = 0);
   double stage_ms_[kStages] = {};
   int stage_passes_ = 0;
+  bool draft_graphs_off_ = false;
   int wire_parity() { return (par_ ^= 1) ^ 1; }
 };
 

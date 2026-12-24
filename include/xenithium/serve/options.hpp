@@ -49,6 +49,7 @@ struct Options {
   std::string decode_moe_wire = "auto";
   int threads = 16;
   bool graphs = true;
+  bool graphs_explicit = false;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
 
   // ---- prefill ----

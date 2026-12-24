@@ -856,6 +856,7 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (!given("--qsa-topk"))
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
     o.drafter_explicit = given("--drafter");
+    o.graphs_explicit = given("--graphs");
     o.vision_explicit = given("--vision");
     o.vision_cpu_explicit = given("--vision-cpu");
     if (!given("--vision"))

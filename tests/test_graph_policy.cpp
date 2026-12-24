@@ -27,6 +27,39 @@ int main() {
   check(gp::resolve("off", true, true, &why) == 0 && why.empty(), "graph already off: no message");
   check(gp::kv_fp4_from("1") && gp::kv_fp4_from("on") && !gp::kv_fp4_from("0") && !gp::kv_fp4_from(nullptr) && !gp::kv_fp4_from("true"), "KV_FP4 parse = kvfp4::enabled() (1 / on only)");
   check(gp::kv_host_from("1") && !gp::kv_host_from("0") && !gp::kv_host_from("") && !gp::kv_host_from(nullptr), "KV_HOST parse (set and not 0)");
+  check(gp::ur_l0_v1_active("0") && gp::ur_l0_v1_active(" 0 ") && !gp::ur_l0_v1_active("1") && !gp::ur_l0_v1_active("") &&
+            !gp::ur_l0_v1_active("  ") && !gp::ur_l0_v1_active("00") && !gp::ur_l0_v1_active("off") && !gp::ur_l0_v1_active(nullptr),
+        "UR L0 v1 trimmed equality detection");
+  check(gp::draft_graphs_disabled("0") && gp::draft_graphs_disabled(" 0") && gp::draft_graphs_disabled("0 ") &&
+            !gp::draft_graphs_disabled("1") && !gp::draft_graphs_disabled("00") &&
+            !gp::draft_graphs_disabled("") && !gp::draft_graphs_disabled(nullptr),
+        "XEN_DRAFT_GRAPHS=0 trimmed disable detection");
+  {
+    const auto d_prod = gp::resolve_vision_ur(true, nullptr, false, true);
+    check(d_prod.set_ur_l0_v1 && d_prod.disable_graphs, "GPU vision + unset env -> set UR v1 + disable graphs");
+    const auto d_v1 = gp::resolve_vision_ur(true, "0", false, true);
+    check(d_v1.set_ur_l0_v1 && d_v1.disable_graphs, "GPU vision + explicit UR v1 -> normalize UR v1 + disable graphs");
+    const auto d_v1ws = gp::resolve_vision_ur(true, " 0 ", false, true);
+    check(d_v1ws.set_ur_l0_v1 && d_v1ws.disable_graphs, "GPU vision + whitespace-padded 0 -> normalize to 0 + disable graphs");
+    const auto d_v2 = gp::resolve_vision_ur(true, "1", false, true);
+    check(!d_v2.set_ur_l0_v1 && !d_v2.disable_graphs, "GPU vision + explicit UR v2 -> keep graphs on");
+    const auto d_exp = gp::resolve_vision_ur(true, nullptr, true, true);
+    check(d_exp.set_ur_l0_v1 && !d_exp.disable_graphs, "GPU vision + explicit --graphs 1 -> set UR v1, keep graphs on");
+    const auto d_off = gp::resolve_vision_ur(true, nullptr, false, false);
+    check(d_off.set_ur_l0_v1 && !d_off.disable_graphs, "GPU vision + graphs already off -> no redundant disable");
+    const auto d_cpu = gp::resolve_vision_ur(false, "0", false, true);
+    check(!d_cpu.set_ur_l0_v1 && !d_cpu.disable_graphs, "CPU vision / text-only -> keep graphs on");
+    const auto d_empty = gp::resolve_vision_ur(true, "", false, true);
+    check(d_empty.set_ur_l0_v1 && d_empty.disable_graphs, "GPU vision + empty env -> overwrite to UR v1 + disable graphs");
+    const auto d_ws = gp::resolve_vision_ur(true, "   ", false, true);
+    check(d_ws.set_ur_l0_v1 && d_ws.disable_graphs, "GPU vision + whitespace env -> overwrite to UR v1 + disable graphs");
+    const auto d_exp_v1 = gp::resolve_vision_ur(true, "0", true, true);
+    check(d_exp_v1.set_ur_l0_v1 && !d_exp_v1.disable_graphs, "GPU vision + explicit UR v1 + explicit --graphs 1 -> keep graphs on");
+    const auto d_exp_v2 = gp::resolve_vision_ur(true, "1", true, true);
+    check(!d_exp_v2.set_ur_l0_v1 && !d_exp_v2.disable_graphs, "GPU vision + explicit UR v2 + explicit --graphs 1 -> keep graphs on");
+    const auto d_cpu2 = gp::resolve_vision_ur(false, "0", true, true);
+    check(!d_cpu2.set_ur_l0_v1 && !d_cpu2.disable_graphs, "CPU vision + explicit -> keep graphs on");
+  }
   std::printf("graph-policy: %d failed\n", g_fail);
   return g_fail ? 1 : 0;
 }

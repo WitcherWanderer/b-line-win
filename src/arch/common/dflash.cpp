@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/rt/graph_policy.hpp"
 #include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/util/wsl.hpp"
 #include <cstdlib>
@@ -188,6 +189,7 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
 
 DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_dir, const DFlashTarget &tcfg, int64_t capacity, const DFlashOptions &opt)
     : fab_(fab), dir_(dir), cfg_(DFlashConfig::load(dir, opt.wide > 0 ? k::kStepRows16 : 8)), tgt_(tcfg), opt_(opt) {
+  draft_graphs_off_ = rt::graph_policy::draft_graphs_disabled(std::getenv("XEN_DRAFT_GRAPHS"));
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
@@ -1145,9 +1147,9 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     anc[i] = g.anchor;
     for (int r = 0; r < block_rows; ++r) ids[i * block_rows + r] = r == 0 ? g.anchor : static_cast<int32_t>(cfg_.mask_id);
   }
-  if (opt_.profile) {  // stage waits inside: no graph
+  if (opt_.profile || draft_graphs_off_) {  // eager pass: bypasses command-graph cache; submit() updates par_ directly
     submit(ns, ctx_rows, block_rows, ctx_row0, tree);
-    ++stage_passes_;
+    if (opt_.profile) ++stage_passes_;
   } else {
     // One recorded graph per card per (segments, context rows, block rows, first context row, start parity); every
     // per-pass input is in the pinned words / device records.
