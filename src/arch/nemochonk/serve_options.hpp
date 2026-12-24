@@ -1,6 +1,7 @@
 #pragma once
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/serve/backend.hpp"
+#include <cctype>
 #include <filesystem>
 #include <string>
 
@@ -93,6 +94,23 @@ inline int resolve_dflash_depth(const serve::Options &o) {
 // 4 = on-load INT4 g128 RTN for q/o/gate|up/down; 1 = INT8 per-row.
 inline int resolve_dflash_dense_bytes(const serve::Options &o) {
   return o.drafter_int4 != 0 ? 4 : 1;
+}
+
+// Issue #115: Opt-in host-USM verify tape placement (`XEN_NEMO_RAM_TAPE`).
+// Returns: 0 = device VRAM on all ranks (default),
+//          1 = host USM on rank 0 only ("1"|"true"|"on"|"yes"|"rank0"),
+//          2 = host USM on all ranks ("all").
+inline int parse_nemo_ram_tape_mode(const char *env_val) {
+  if (!env_val || env_val[0] == 0) return 0;
+  std::string s(env_val);
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (s == "all") return 2;
+  if (s == "1" || s == "true" || s == "on" || s == "yes" || s == "rank0") return 1;
+  return 0;
+}
+
+inline bool nemo_rank_uses_host_tape(int mode, int rank) {
+  return mode == 2 || (mode == 1 && rank == 0);
 }
 
 } // namespace xenithium::arch::nemochonk

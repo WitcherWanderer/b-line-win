@@ -35,4 +35,44 @@ inline int resolve(const char *graph_env, bool kv_fp4, bool kv_host, std::string
 }
 inline int mode_from_env() { return resolve(std::getenv("XEN_DS41_GRAPH"), kv_fp4_from(std::getenv("XEN_DS41_KV_FP4")), kv_host_from(std::getenv("XEN_DS41_KV_HOST"))); }
 
+// Under oneAPI 2026.2 UR Level Zero v1 (SYCL_UR_USE_LEVEL_ZERO_V2=0) + NEO 26.44,
+// alternating GPU oneDNN vision matmuls with SYCL direct command-graph submits
+// (`submit_graph_direct_with_event_impl`) exhausts an internal ~256-slot event pool
+// and aborts (`SIGABRT` in libze_intel_gpu.so.1) around request ~255.
+// Auto-disable SYCL step/draft graphs when GPU vision + UR L0 v1 are both active
+// unless the user explicitly passed --graphs.
+inline std::string trim_ascii(const char *s) {
+  if (!s) return {};
+  size_t b = 0, e = std::strlen(s);
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return std::string(s + b, e - b);
+}
+inline bool ur_l0_v1_active(const char *ur_v2_env) {
+  return trim_ascii(ur_v2_env) == "0";
+}
+inline bool draft_graphs_disabled(const char *draft_graphs_env) {
+  return trim_ascii(draft_graphs_env) == "0";
+}
+struct VisionUrDecision {
+  bool set_ur_l0_v1 = false;    // setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 1) when unset/empty/whitespace
+  bool disable_graphs = false;  // auto-disable SYCL step & draft graphs
+};
+// Evaluated BEFORE mutating SYCL_UR_USE_LEVEL_ZERO_V2 in server_main:
+// - If GPU vision is active and user did not set a non-whitespace SYCL_UR_USE_LEVEL_ZERO_V2,
+//   select UR L0 v1 (avoiding oneDNN v3.13.2 + UR L0 v2 segfault).
+// - Whenever GPU vision runs under UR L0 v1 (synthesized or user-set "0") and graphs are on
+//   without an explicit --graphs flag, auto-disable SYCL graphs to prevent the ~255-request SIGABRT.
+inline VisionUrDecision resolve_vision_ur(bool gpu_vision, const char *user_ur_v2_env,
+                                          bool graphs_explicit, bool graphs_on) {
+  VisionUrDecision d;
+  if (!gpu_vision) return d;
+  const std::string trimmed = trim_ascii(user_ur_v2_env);
+  const bool user_set = !trimmed.empty();
+  d.set_ur_l0_v1 = !user_set || (trimmed == "0");
+  const bool effective_v1 = !user_set || (trimmed == "0");
+  d.disable_graphs = effective_v1 && graphs_on && !graphs_explicit;
+  return d;
+}
+
 }  // namespace xenithium::rt::graph_policy

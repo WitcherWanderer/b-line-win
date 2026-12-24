@@ -272,6 +272,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -334,7 +335,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--kv", "int8|bf16|int8-v4|int8-v4h|fp16|int4", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
       {"--reserve", "GIB", f64(o.reserve_gib)},
-      {"--tp", "1|2|4", i32(o.tp)},
+      {"--tp", "1|2|3|4", i32(o.tp)},
       {"--card", "N", i32(o.card)},
       {"--emu-card", "off|b65|b60|b50", str(o.emu_card)},
       {"--launch-profile", "auto|b70|b65|b60|b50", str(o.launch_profile)},
@@ -419,6 +420,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter-tree-wide", "N", i32(o.drafter_tree_wide)},
       {"--drafter-mtp-from", "N", i32(o.drafter_mtp_from)},
       {"--drafter-int4", "0|1", i32(o.drafter_int4)},
+      {"--dory-loops", "1..4", i32(o.dory_loops)},
+      {"--dory-kv-mode", "last_loop|per_loop", str(o.dory_kv_mode)},
+      {"--dory-loop-draft", "0|1", i32(o.dory_loop_draft)},
       {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
@@ -433,7 +437,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--lookup", "0|2..8", i32(o.lookup)},
       {"--copy-lookup", "0|1", i32(o.copy_lookup)},
       {"--qsa-model", "PATH", str(o.qsa_model)},
-      {"--qsa-topk", "64..2048", i32(o.qsa_topk)},
+      {"--qsa-topk", "64..8192", i32(o.qsa_topk)},
       {"--selfspec-lora", "PATH", str(o.selfspec_lora)},
       {"--conf-rows", "0|1", i32(o.conf_rows)},
       // adapters
@@ -593,12 +597,22 @@ int validate(const serve::Options &o) {
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..31 nodes");
   if (!o.engram_graft.empty() && o.engram_tables.empty())
     return bad("--engram-graft FILE requires --engram-tables DIR (path to Layer-1 engram-L1.json / engram.json)");
-  if (o.engram_graft.empty() && !o.engram_tables.empty())
-    return bad("--engram-tables DIR requires --engram-graft FILE (clean-room bline-engram-graft-v1 .safetensors)");
+  if (o.engram_graft.empty() && !o.engram_tables.empty()) {
+    // Allow standalone --engram-tables DIR for native Engram architectures (e.g. Hy4.1-flash Engram-FP8).
+    std::error_code ec;
+    const std::filesystem::path ep(o.engram_tables);
+    const bool native_engram = std::filesystem::is_regular_file(ep / "engram_meta.json", ec) ||
+                               std::filesystem::is_regular_file(ep / "engram_L1.bin", ec);
+    if (!native_engram)
+      return bad("--engram-tables DIR requires --engram-graft FILE (clean-room bline-engram-graft-v1 .safetensors)");
+  }
   if (!std::isfinite(o.engram_graft_alpha) || o.engram_graft_alpha < 0.0)
     return bad("--engram-graft-alpha takes a finite value >= 0.0 (0.0 = bit-exact bypass, 1.0 = default)");
   if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (o.dory_loops != 0 && (o.dory_loops < 1 || o.dory_loops > 4)) return bad("--dory-loops takes 1..4");
+  if (!o.dory_kv_mode.empty() && o.dory_kv_mode != "last_loop" && o.dory_kv_mode != "per_loop") return bad("--dory-kv-mode takes last_loop or per_loop");
+  if (o.dory_loop_draft != -1 && o.dory_loop_draft != 0 && o.dory_loop_draft != 1) return bad("--dory-loop-draft takes 0 or 1");
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
@@ -629,8 +643,8 @@ int validate(const serve::Options &o) {
         return bad(("--draft-depths: " + std::to_string(i + 1) + " sequences x " + std::to_string(dd[i] + 1) + " rows exceed --step-rows " + std::to_string(step)).c_str());
     }
   }
-  if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
-    return bad("--tp takes 1, 2 or 4 (4: qwen38), --card a device index (TP1 only; TP2 runs on cards 0 and 1, TP4 on 0-3)");
+  if ((o.tp < 1 || o.tp > 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
+    return bad("--tp takes 1, 2, 3 or 4 (3: hy41; 4: qwen38/hy41), --card a device index (TP1 only; TP2 runs on cards 0-1, TP3 on 0-2, TP4 on 0-3)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70")
     return bad(("--emu-card " + o.emu_card + ": takes off, b65, b60 or b50 (a card smaller than the B70 to run as)").c_str());
   if (!rt::launch_profile_valid(o.launch_profile))
@@ -654,7 +668,7 @@ int validate(const serve::Options &o) {
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.copy_lookup != 0 && o.copy_lookup != 1) return bad("--copy-lookup takes 0 or 1");
-  if (o.qsa_topk < 64 || o.qsa_topk > 2048) return bad("--qsa-topk takes 64..2048");
+  if (o.qsa_topk < 64 || o.qsa_topk > 8192) return bad("--qsa-topk takes 64..8192");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
@@ -856,6 +870,7 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (!given("--qsa-topk"))
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
     o.drafter_explicit = given("--drafter");
+    o.graphs_explicit = given("--graphs");
     o.vision_explicit = given("--vision");
     o.vision_cpu_explicit = given("--vision-cpu");
     if (!given("--vision"))

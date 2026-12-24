@@ -1716,6 +1716,7 @@ struct Server::Impl final : core::EventSink {
     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, err)) return send_error(err);
 
     auto& prompt = p.prompt;
+    std::vector<core::MediaSpan> media_spans;
     auto& prompt_text = p.prompt_text;
     bool& thinking = p.thinking;
     bool& tools_on = p.tools_on;
@@ -1823,7 +1824,13 @@ struct Server::Impl final : core::EventSink {
         // whole request, images and videos alike; the store waits only when another request holds a row.
         static std::atomic<uint64_t> media_owner_seq{0};
         const uint64_t media_owner = ++media_owner_seq;
+        const std::string media_tag =
+            model.name + "|" + cfg.media->media_tag() + "|" + std::to_string(cfg.media->image_token()) + "|" +
+            std::to_string(cfg.media->image_start()) + "|" + std::to_string(cfg.media->image_end());
         std::vector<server::MediaHook::Tokens> imgs;
+        std::vector<core::MediaHash128> img_hashes;
+        imgs.reserve(image_urls.size());
+        img_hashes.reserve(image_urls.size());
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
@@ -1841,14 +1848,18 @@ struct Server::Impl final : core::EventSink {
               return send_error({400, "image " + std::to_string(k + 1) + ": " + opening + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
             }
           }
+          const core::MediaHash128 h = core::media_image_hash_128(
+              im.rgb.data(), im.rgb.size(), im.w, im.h, media_tag, cfg.media->max_pixels());
           server::MediaHook::Tokens t;
           int status = 400;
           if (!cfg.media->add_image(im, t, status, ierr, media_owner))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           imgs.push_back(std::move(t));
+          img_hashes.push_back(h);
         }
         // a video's expansion = per frame: its timestamp's tokens, <|vision_start|>, its ids, <|vision_end|>
         std::vector<std::vector<int32_t>> vids;
+        std::vector<std::vector<core::MediaSpan>> vid_spans;
         for (size_t k = 0; k < video_urls.size(); ++k) {
           std::string bytes, verr;
           if (!util::load_media_url(*video_urls[k], cfg.fetch, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
@@ -1858,15 +1869,25 @@ struct Server::Impl final : core::EventSink {
           if (!cfg.media->add_video(bytes, frames, stamps, status, verr, media_owner))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           std::vector<int32_t> ids;
+          std::vector<core::MediaSpan> fspans;
           for (size_t f = 0; f < frames.size(); ++f) {
+            const std::string_view stamp = f < stamps.size() ? std::string_view(stamps[f]) : std::string_view{};
             if (f < stamps.size())
               for (int32_t t : tok.encode(stamps[f])) ids.push_back(t);
             ids.push_back(cfg.media->vision_start());
+            const int64_t rel_pos = static_cast<int64_t>(ids.size());
             for (int i = 0; i < frames[f].count; ++i) ids.push_back(static_cast<int32_t>(frames[f].base + i));
+            if (frames[f].count > 0) {
+              const core::MediaHash128 fh = core::media_video_frame_hash_128(
+                  reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), f, stamp, media_tag,
+                  cfg.media->max_pixels());
+              fspans.push_back(core::MediaSpan{rel_pos, frames[f].count, fh.lo, fh.hi});
+            }
             ids.push_back(cfg.media->vision_end());
             p.media.push_back(std::move(frames[f].lease));
           }
           vids.push_back(std::move(ids));
+          vid_spans.push_back(std::move(fspans));
         }
         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
         auto count_placeholders = [&] {
@@ -1896,16 +1917,25 @@ struct Server::Impl final : core::EventSink {
         for (int32_t t : prompt) {
           if (t == pad) {
             if (!imgs[k].explicit_ids.empty()) {
+              const int64_t span_pos = static_cast<int64_t>(expanded.size());
+              const int32_t span_cnt = static_cast<int32_t>(imgs[k].explicit_ids.size());
               expanded.insert(expanded.end(), imgs[k].explicit_ids.begin(), imgs[k].explicit_ids.end());
+              media_spans.push_back(core::MediaSpan{span_pos, span_cnt, img_hashes[k].lo, img_hashes[k].hi});
             } else {
               if (istart >= 0) expanded.push_back(istart);
+              const int64_t span_pos = static_cast<int64_t>(expanded.size());
               for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+              if (imgs[k].count > 0)
+                media_spans.push_back(core::MediaSpan{span_pos, imgs[k].count, img_hashes[k].lo, img_hashes[k].hi});
               if (iend >= 0) expanded.push_back(iend);
             }
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {
+            const int64_t vbase = static_cast<int64_t>(expanded.size());
             expanded.insert(expanded.end(), vids[j].begin(), vids[j].end());
+            for (const core::MediaSpan& fs : vid_spans[j])
+              media_spans.push_back(core::MediaSpan{vbase + fs.pos, fs.count, fs.hash_lo, fs.hash_hi});
             ++j;
           } else {
             expanded.push_back(t);
@@ -1914,6 +1944,9 @@ struct Server::Impl final : core::EventSink {
         prompt = std::move(expanded);
       }
       thinking = chat_fmt->thinking(et);
+      if (opt.kwargs && opt.kwargs->is_object()) {
+        if (const json::Value *re = opt.kwargs->get("reasoning_effort"); re && re->is_string() && re->str == "no_think") thinking = false;
+      }
       // The prompt ends inside the reasoning block (the template's "<think>\n"), so the request's first output token is a
       // reasoning token: with --thinking-budget the engine closes that block for it (core:BatchConfig::thinking_budget).
       // (sp.reasoning_open is set after parse_sampling(): that starts from the model defaults and would reset it)
@@ -2053,6 +2086,7 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    sp.media_spans = std::move(media_spans);
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;

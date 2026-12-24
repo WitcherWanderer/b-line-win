@@ -1,0 +1,564 @@
+#include "xenithium/arch/hy41/weights.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+#include "xenithium/arch/hy41/engram.hpp"
+#include "xenithium/arch/hy41/host_ops.hpp"
+
+namespace xenithium::arch::hy41 {
+
+namespace {
+
+std::vector<uint8_t> read_raw_slice(const model::Checkpoint &ck, const model::TensorInfo &ti,
+                                    uint64_t rel_byte_off, uint64_t nbytes) {
+  if (rel_byte_off > ti.bytes || nbytes > ti.bytes - rel_byte_off) {
+    throw std::runtime_error("hy41: slice OOB on tensor " + ti.name);
+  }
+  const auto &sh = ck.shards().at(ti.shard);
+  std::ifstream in(sh.path, std::ios::binary);
+  if (!in) throw std::runtime_error("hy41: cannot open shard " + sh.path);
+  in.seekg(static_cast<std::streamoff>(ti.offset + rel_byte_off), std::ios::beg);
+  std::vector<uint8_t> buf(static_cast<size_t>(nbytes));
+  if (nbytes > 0 && !in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(nbytes))) {
+    throw std::runtime_error("hy41: short read on " + ti.name);
+  }
+  return buf;
+}
+
+std::vector<uint8_t> read_raw(const model::Checkpoint &ck, const model::TensorInfo &ti) {
+  return read_raw_slice(ck, ti, 0, ti.bytes);
+}
+
+std::vector<float> read_f32_tensor(const model::Checkpoint &ck, const std::string &name) {
+  const auto &ti = ck.at(name);
+  const auto raw = read_raw(ck, ti);
+  const size_t n = static_cast<size_t>(ti.numel());
+  std::vector<float> out(n);
+  if (ti.dtype_str == "F32") {
+    std::memcpy(out.data(), raw.data(), n * 4);
+  } else if (ti.dtype_str == "BF16") {
+    const auto *p = reinterpret_cast<const uint16_t *>(raw.data());
+    for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(p[i]);
+  } else if (ti.dtype_str == "F16") {
+    const auto *p = reinterpret_cast<const sycl::half *>(raw.data());
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(p[i]);
+  } else {
+    throw std::runtime_error("hy41: unsupported float tensor dtype " + ti.dtype_str + " on " + name);
+  }
+  return out;
+}
+
+std::vector<uint16_t> read_bf16_linear(const model::Checkpoint &ck, const std::string &prefix) {
+  const std::string wk = prefix + ".weight";
+  const std::string sk = prefix + ".weight_scale";
+  const auto &ti = ck.at(wk);
+  const int64_t n = ti.numel();
+  if (ck.find(sk) != nullptr && ti.dtype_str == "F8_E4M3") {
+    const auto raw_w = read_raw(ck, ti);
+    const auto sc_f32 = read_f32_tensor(ck, sk);
+    const int N = static_cast<int>(ti.dim(0));
+    const int K = static_cast<int>(ti.dim(1));
+    const int64_t exp_sc = static_cast<int64_t>((N + 127) / 128) * static_cast<int64_t>((K + 127) / 128);
+    if (static_cast<int64_t>(sc_f32.size()) != exp_sc) {
+      throw std::runtime_error("hy41: weight_scale numel mismatch on " + wk);
+    }
+    std::vector<uint16_t> out(static_cast<size_t>(N) * static_cast<size_t>(K));
+    dequant_fp8_block128_to_bf16(raw_w.data(), sc_f32.data(), N, K, out.data());
+    return out;
+  }
+  const auto raw = read_raw(ck, ti);
+  std::vector<uint16_t> out(static_cast<size_t>(n));
+  if (ti.dtype_str == "BF16") {
+    std::memcpy(out.data(), raw.data(), static_cast<size_t>(n) * 2);
+  } else if (ti.dtype_str == "F32") {
+    const auto *p = reinterpret_cast<const float *>(raw.data());
+    for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = f32_to_bf16_rne(p[i]);
+  } else {
+    throw std::runtime_error("hy41: unsupported linear dtype " + ti.dtype_str + " on " + wk);
+  }
+  return out;
+}
+
+std::vector<uint16_t> read_bf16_vec(const model::Checkpoint &ck, const std::string &name) {
+  const auto &ti = ck.at(name);
+  const auto raw = read_raw(ck, ti);
+  const size_t n = static_cast<size_t>(ti.numel());
+  std::vector<uint16_t> out(n);
+  if (ti.dtype_str == "BF16") {
+    std::memcpy(out.data(), raw.data(), n * 2);
+  } else if (ti.dtype_str == "F32") {
+    const auto *p = reinterpret_cast<const float *>(raw.data());
+    for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16_rne(p[i]);
+  } else {
+    throw std::runtime_error("hy41: unsupported bf16 vec dtype " + ti.dtype_str + " on " + name);
+  }
+  return out;
+}
+
+// Slice rows [row_begin .. row_begin + row_count) of a [N, K] BF16 matrix
+std::vector<uint16_t> slice_rows_bf16(const std::vector<uint16_t> &mat, int K, int row_begin, int row_count) {
+  if (K <= 0 || row_begin < 0 || row_count < 0 ||
+      static_cast<size_t>(row_begin + row_count) * static_cast<size_t>(K) > mat.size()) {
+    throw std::runtime_error("hy41: slice_rows_bf16 OOB");
+  }
+  std::vector<uint16_t> out(static_cast<size_t>(row_count) * static_cast<size_t>(K));
+  const size_t off = static_cast<size_t>(row_begin) * static_cast<size_t>(K);
+  std::memcpy(out.data(), mat.data() + off, out.size() * 2);
+  return out;
+}
+
+// Slice cols [col_begin .. col_begin + col_count) of a [N, K] BF16 matrix -> [N, col_count]
+std::vector<uint16_t> slice_cols_bf16(const std::vector<uint16_t> &mat, int N, int K, int col_begin, int col_count) {
+  if (N < 0 || K <= 0 || col_begin < 0 || col_count < 0 || col_begin + col_count > K ||
+      static_cast<size_t>(N) * static_cast<size_t>(K) != mat.size()) {
+    throw std::runtime_error("hy41: slice_cols_bf16 OOB");
+  }
+  std::vector<uint16_t> out(static_cast<size_t>(N) * static_cast<size_t>(col_count));
+  for (int r = 0; r < N; ++r) {
+    std::memcpy(out.data() + static_cast<size_t>(r) * static_cast<size_t>(col_count),
+                mat.data() + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(col_begin),
+                static_cast<size_t>(col_count) * 2);
+  }
+  return out;
+}
+
+}  // namespace
+
+CardWeights::~CardWeights() { free_all(); }
+
+void CardWeights::free_all() {
+  if (!q) return;
+  if (has_any_iq_experts) {
+    free_hy41_iq_tables(*q, iq_tables);
+    has_any_iq_experts = false;
+  }
+  for (void *p : dev_allocs) sycl::free(p, *q);
+  for (void *p : host_allocs) sycl::free(p, *q);
+  if (stage_buf) sycl::free(stage_buf, *q);
+  dev_allocs.clear();
+  host_allocs.clear();
+  stage_buf = nullptr;
+  stage_cap = 0;
+  q = nullptr;
+}
+
+void CardWeights::upload_pinned(void *dst_dev, const void *src_host, size_t nbytes) {
+  if (nbytes == 0) return;
+  std::lock_guard<std::mutex> lk(upload_mu);
+  if (nbytes > stage_cap) {
+    if (stage_buf) sycl::free(stage_buf, *q);
+    const size_t cap = std::max(nbytes, size_t{64} * 1024 * 1024);
+    stage_buf = sycl::malloc_host(cap, *q);
+    if (!stage_buf) throw std::runtime_error("hy41: sycl::malloc_host staging failed");
+    stage_cap = cap;
+  }
+  std::memcpy(stage_buf, src_host, nbytes);
+  q->memcpy(dst_dev, stage_buf, nbytes).wait();
+}
+
+void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
+                       int rank, int tp, int hot_experts_per_layer,
+                       sycl::queue &q, CardWeights &out,
+                       const Hy41HotRanker *hot_ranker,
+                       bool use_dense_i8) {
+  out.rank = rank;
+  out.tp = tp;
+  out.q = &q;
+  out.used_dense_i8 = use_dense_i8;
+  const auto pack_fmts = detect_hy41_pack_summary(ck, cfg.layers, cfg.first_k_dense_replace, cfg.n_routed_experts, cfg.moe_hidden, cfg.moe_intermediate);
+  if (pack_fmts.has_any_iq) {
+    out.iq_tables = upload_hy41_iq_tables(q);
+    out.has_any_iq_experts = true;
+  }
+  double hit_rate_sum = 0.0;
+  int hit_rate_cnt = 0;
+
+  auto up_bf16 = [&](const std::vector<uint16_t> &v) -> bf16 * {
+    bf16 *p = out.alloc_dev<bf16>(v.size());
+    out.upload_pinned(p, v.data(), v.size() * 2);
+    return p;
+  };
+  auto up_linear = [&](const std::vector<uint16_t> &v, int N, int K, bool stream_l2 = true) -> LinearW {
+    LinearW lw;
+    if (!use_dense_i8 || (N % 16) != 0 || (K % 32) != 0) {
+      lw.bf16_w = up_bf16(v);
+      return lw;
+    }
+    // Quantize directly into hardware DPAS VNNI-2 Q8_G32 tiles: [K/32, N/16, 2, 8, 16, 2] + [K/32, N/16, 16] scales!
+    // Matches Dory 2.0's 544 GB/s (90.1% B70 read floor) XMX DPAS VNNI-2 layout with 4x finer group-32 precision!
+    const int ntiles = N / 16;
+    const int ng = K / 32;
+    std::vector<int8_t> q8_vnni(static_cast<size_t>(N) * static_cast<size_t>(K));
+    std::vector<uint16_t> sc_vnni(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    for (int g = 0; g < ng; ++g) {
+      for (int t = 0; t < ntiles; ++t) {
+        const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+        uint16_t *sdst = sc_vnni.data() + blk * 16u;
+        int8_t *bdst0 = q8_vnni.data() + blk * 512u;
+        int8_t *bdst1 = bdst0 + 256u;
+        for (int lane = 0; lane < 16; ++lane) {
+          const int r = t * 16 + lane;
+          const uint16_t *sg = v.data() + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 32u;
+          float vals[32];
+          float am = 0.0f;
+          for (int i = 0; i < 32; ++i) {
+            const float fv = bf16_to_f32(sg[i]);
+            vals[i] = fv;
+            const float af = std::fabs(fv);
+            if (af > am) am = af;
+          }
+          const float sv = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+          const uint16_t sb = f32_to_bf16_rne(sv);
+          sdst[lane] = sb;
+          const float inv = (am > 1e-12f) ? (1.0f / bf16_to_f32(sb)) : 0.0f;
+          int8_t q[32];
+          for (int i = 0; i < 32; ++i) {
+            int iv = static_cast<int>(std::lrintf(vals[i] * inv));
+            if (iv > 127) iv = 127;
+            if (iv < -127) iv = -127;
+            q[i] = static_cast<int8_t>(iv);
+          }
+          for (int kp = 0; kp < 8; ++kp) {
+            bdst0[kp * 32 + lane * 2 + 0] = q[kp * 2 + 0];
+            bdst0[kp * 32 + lane * 2 + 1] = q[kp * 2 + 1];
+            bdst1[kp * 32 + lane * 2 + 0] = q[16 + kp * 2 + 0];
+            bdst1[kp * 32 + lane * 2 + 1] = q[16 + kp * 2 + 1];
+          }
+        }
+      }
+    }
+    lw.i8_w = out.alloc_dev<int8_t>(q8_vnni.size());
+    lw.i8_sc = out.alloc_dev<bf16>(sc_vnni.size());
+    lw.vnni = true;
+    lw.stream_l2 = stream_l2;
+    out.upload_pinned(lw.i8_w, q8_vnni.data(), q8_vnni.size());
+    out.upload_pinned(lw.i8_sc, sc_vnni.data(), sc_vnni.size() * 2);
+    return lw;
+  };
+  auto up_f32 = [&](const std::vector<float> &v) -> float * {
+    float *p = out.alloc_dev<float>(v.size());
+    out.upload_pinned(p, v.data(), v.size() * sizeof(float));
+    return p;
+  };
+
+  // Trunk (embed kept on host RAM for rank 0 -> 0 VRAM; lm_head on rank 0 VRAM)
+  if (rank == 0) {
+    out.embed_host_bf16 = read_bf16_vec(ck, "model.embed_tokens.weight");
+    // LM_STREAM=0 per B-Line cookbook: keep lm_head cached cleanly without L2 streaming penalty!
+    out.lm_head_w = up_linear(read_bf16_vec(ck, "lm_head.weight"), cfg.vocab, cfg.hidden, /*stream_l2=*/false);
+    out.final_norm = up_bf16(read_bf16_vec(ck, "model.norm.weight"));
+    out.hc_head_fn = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_fn"));
+    out.hc_head_base = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_base"));
+    out.hc_head_scale = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_scale"));
+  }
+
+  const ShardRange er = cfg.expert_range(rank, tp);
+  const int e_local = er.count;
+  const int hot_e = std::clamp(hot_experts_per_layer, 0, e_local);
+  const int cold_e = e_local - hot_e;
+
+  // Allocate reusable cold-expert bounce buffer if any expert lives in host RAM!
+  if (cold_e > 0) {
+    const size_t gu_pk_elems = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
+    const size_t gu_sc_elems = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
+    const size_t dn_pk_elems = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
+    const size_t dn_sc_elems = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
+    out.bounce_gu_packed = out.alloc_dev<uint32_t>(gu_pk_elems);
+    out.bounce_gu_scale = out.alloc_dev<bf16>(gu_sc_elems);
+    out.bounce_dn_packed = out.alloc_dev<uint32_t>(dn_pk_elems);
+    out.bounce_dn_scale = out.alloc_dev<bf16>(dn_sc_elems);
+  }
+
+  out.layers.resize(static_cast<size_t>(cfg.layers));
+  for (int lid = 0; lid < cfg.layers; ++lid) {
+    LayerWeights &lw = out.layers[static_cast<size_t>(lid)];
+    const std::string p = "model.layers." + std::to_string(lid);
+
+    // Norms & iHC
+    lw.input_ln = up_bf16(read_bf16_vec(ck, p + ".input_layernorm.weight"));
+    lw.post_attn_ln = up_bf16(read_bf16_vec(ck, p + ".post_attention_layernorm.weight"));
+    lw.hc_attn_fn = up_f32(read_f32_tensor(ck, p + ".hc_attn_layer.hc_pre.hc_fn"));
+    lw.hc_attn_base = up_f32(read_f32_tensor(ck, p + ".hc_attn_layer.hc_pre.hc_base"));
+    lw.hc_attn_scale = up_f32(read_f32_tensor(ck, p + ".hc_attn_layer.hc_pre.hc_scale"));
+    lw.hc_mlp_fn = up_f32(read_f32_tensor(ck, p + ".hc_mlp_layer.hc_pre.hc_fn"));
+    lw.hc_mlp_base = up_f32(read_f32_tensor(ck, p + ".hc_mlp_layer.hc_pre.hc_base"));
+    lw.hc_mlp_scale = up_f32(read_f32_tensor(ck, p + ".hc_mlp_layer.hc_pre.hc_scale"));
+
+    // MLA Attention (head-sharded cleanly for TP=1, 2, 3, 4!)
+    const ShardRange hr = cfg.head_range(lid, rank, tp);
+    lw.head_begin = hr.begin;
+    lw.local_heads = hr.count;
+    const int tot_heads = cfg.is_swa_layer(lid) ? cfg.swa_heads : cfg.dsa_heads;
+    const std::string ap = p + ".self_attn";
+
+    // Fused [linear_gate ; q_a_proj ; kv_a_proj] -> 1 launch instead of 3 (0 extra VRAM, -84 launches/tok!)
+    {
+      const auto full_lg = read_bf16_linear(ck, ap + ".linear_gate");
+      const auto lg_slice = slice_rows_bf16(full_lg, cfg.hidden, hr.begin * cfg.v_head_dim, hr.count * cfg.v_head_dim);
+      const auto qa_mat = read_bf16_linear(ck, ap + ".q_a_proj");
+      const auto kva_mat = read_bf16_linear(ck, ap + ".kv_a_proj_with_mqa");
+      std::vector<uint16_t> qkvg;
+      qkvg.reserve(lg_slice.size() + qa_mat.size() + kva_mat.size());
+      qkvg.insert(qkvg.end(), lg_slice.begin(), lg_slice.end());
+      qkvg.insert(qkvg.end(), qa_mat.begin(), qa_mat.end());
+      qkvg.insert(qkvg.end(), kva_mat.begin(), kva_mat.end());
+      const int n_qkvg = hr.count * cfg.v_head_dim + cfg.q_lora_rank + 576;
+      lw.qkvg_proj = up_linear(qkvg, n_qkvg, cfg.hidden);
+    }
+    lw.q_a_ln = up_bf16(read_bf16_vec(ck, ap + ".q_a_layernorm.weight"));
+    {
+      const auto full_qb = read_bf16_linear(ck, ap + ".q_b_proj");
+      lw.q_b_proj = up_linear(slice_rows_bf16(full_qb, cfg.q_lora_rank, hr.begin * cfg.qk_head_dim(), hr.count * cfg.qk_head_dim()),
+                              hr.count * cfg.qk_head_dim(), cfg.q_lora_rank);
+    }
+    lw.kv_a_ln = up_bf16(read_bf16_vec(ck, ap + ".kv_a_layernorm.weight"));
+    {
+      const auto full_kvb = read_bf16_linear(ck, ap + ".kv_b_proj");
+      const int per_h = cfg.qk_nope_head_dim + cfg.v_head_dim;  // 448
+      lw.kv_b_proj = up_bf16(slice_rows_bf16(full_kvb, cfg.kv_lora_rank, hr.begin * per_h, hr.count * per_h));
+    }
+    {
+      const auto full_o = read_bf16_linear(ck, ap + ".o_proj");
+      lw.o_proj = up_linear(slice_cols_bf16(full_o, cfg.hidden, tot_heads * cfg.v_head_dim, hr.begin * cfg.v_head_dim, hr.count * cfg.v_head_dim),
+                            cfg.hidden, hr.count * cfg.v_head_dim);
+    }
+    lw.post_proj_norm = up_bf16(read_bf16_vec(ck, ap + ".post_proj_norm.weight"));
+    {
+      const auto full_sinks = read_f32_tensor(ck, ap + ".learnable_sink_param");
+      std::vector<float> loc_sinks(full_sinks.begin() + hr.begin, full_sinks.begin() + hr.begin + hr.count);
+      lw.sinks = up_f32(loc_sinks);
+    }
+
+    // Engram projections (rank 0 executes before attn iHC; broadcast streams cleanly on TP>1 or run on all ranks)
+    if (cfg.engram_slot(lid) >= 0) {
+      lw.has_engram = true;
+      const std::string ep = p + ".engram_layer";
+      std::vector<uint16_t> hnorms(16 * 96);
+      for (int hi = 0; hi < 16; ++hi) {
+        const auto v = read_bf16_vec(ck, ep + ".lookup_per_head_norms." + std::to_string(hi) + ".weight");
+        std::memcpy(hnorms.data() + hi * 96, v.data(), 96 * 2);
+      }
+      lw.eng_head_norms = up_bf16(hnorms);
+      std::vector<uint16_t> nk(4 * cfg.hidden), nq(4 * cfg.hidden), hcs(4 * cfg.hidden);
+      std::vector<uint16_t> eng_w_cat;
+      std::vector<uint16_t> eng_b_cat;
+      eng_w_cat.reserve(5u * static_cast<size_t>(cfg.hidden) * 1536u);
+      eng_b_cat.reserve(5u * static_cast<size_t>(cfg.hidden));
+      for (int hc = 0; hc < 4; ++hc) {
+        const auto kw = read_bf16_linear(ck, ep + ".key_projs." + std::to_string(hc));
+        const auto kb = read_bf16_vec(ck, ep + ".key_projs." + std::to_string(hc) + ".bias");
+        eng_w_cat.insert(eng_w_cat.end(), kw.begin(), kw.end());
+        eng_b_cat.insert(eng_b_cat.end(), kb.begin(), kb.end());
+        const auto vnk = read_bf16_vec(ck, ep + ".norm_key." + std::to_string(hc) + ".weight");
+        const auto vnq = read_bf16_vec(ck, ep + ".norm_query." + std::to_string(hc) + ".weight");
+        const auto vhs = read_bf16_vec(ck, ep + ".unified_per_hc_scales." + std::to_string(hc));
+        std::memcpy(nk.data() + hc * cfg.hidden, vnk.data(), static_cast<size_t>(cfg.hidden) * 2);
+        std::memcpy(nq.data() + hc * cfg.hidden, vnq.data(), static_cast<size_t>(cfg.hidden) * 2);
+        std::memcpy(hcs.data() + hc * cfg.hidden, vhs.data(), static_cast<size_t>(cfg.hidden) * 2);
+      }
+      {
+        const auto vw = read_bf16_linear(ck, ep + ".value_proj");
+        const auto vb = read_bf16_vec(ck, ep + ".value_proj.bias");
+        eng_w_cat.insert(eng_w_cat.end(), vw.begin(), vw.end());
+        eng_b_cat.insert(eng_b_cat.end(), vb.begin(), vb.end());
+      }
+      lw.eng_kv_proj = up_linear(eng_w_cat, 5 * cfg.hidden, 1536);
+      lw.eng_kv_bias = up_bf16(eng_b_cat);
+      lw.eng_norm_key = up_bf16(nk);
+      lw.eng_norm_query = up_bf16(nq);
+      lw.eng_hc_scales = up_bf16(hcs);
+      lw.eng_pre_gamma = up_bf16(read_bf16_vec(ck, ep + ".unified_pre_gamma"));
+    }
+
+    // MLP / LatentMoE
+    const std::string mp = p + ".mlp";
+    if (!cfg.is_moe_layer(lid)) {
+      lw.dense_gate = up_linear(read_bf16_linear(ck, mp + ".gate_proj"), cfg.dense_intermediate, cfg.hidden);
+      lw.dense_up = up_linear(read_bf16_linear(ck, mp + ".up_proj"), cfg.dense_intermediate, cfg.hidden);
+      lw.dense_down = up_linear(read_bf16_linear(ck, mp + ".down_proj"), cfg.hidden, cfg.dense_intermediate);
+      lw.post_fc2_norm = up_bf16(read_bf16_vec(ck, mp + ".post_fc2_norm.weight"));
+    } else {
+      lw.router_w = up_bf16(read_bf16_vec(ck, mp + ".gate.weight"));
+      lw.router_bias = up_f32(read_f32_tensor(ck, mp + ".gate.e_score_correction_bias"));
+      lw.routed_up_proj = up_linear(read_bf16_linear(ck, mp + ".routed_expert_up_proj"), cfg.hidden, cfg.moe_hidden);
+      // Fused [routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)] -> 1 launch instead of 3!
+      {
+        const int si = cfg.moe_intermediate / tp;
+        const int s0 = rank * si;
+        lw.shared_inter_local = si;
+        const auto rd_mat = read_bf16_linear(ck, mp + ".routed_expert_down_proj");
+        const auto sg_slice = slice_rows_bf16(read_bf16_linear(ck, mp + ".shared_experts.gate_proj"), cfg.hidden, s0, si);
+        const auto su_slice = slice_rows_bf16(read_bf16_linear(ck, mp + ".shared_experts.up_proj"), cfg.hidden, s0, si);
+        std::vector<uint16_t> moe_in;
+        moe_in.reserve(rd_mat.size() + sg_slice.size() + su_slice.size());
+        moe_in.insert(moe_in.end(), rd_mat.begin(), rd_mat.end());
+        moe_in.insert(moe_in.end(), sg_slice.begin(), sg_slice.end());
+        moe_in.insert(moe_in.end(), su_slice.begin(), su_slice.end());
+        lw.moe_in_proj = up_linear(moe_in, cfg.moe_hidden + 2 * si, cfg.hidden);
+        const auto full_sd = read_bf16_linear(ck, mp + ".shared_experts.down_proj");
+        lw.shared_down = up_linear(slice_cols_bf16(full_sd, cfg.hidden, cfg.moe_intermediate, s0, si), cfg.hidden, si);
+      }
+      lw.combine_out_norm = up_bf16(read_bf16_vec(ck, mp + ".combine_output_norm.weight"));
+
+      lw.e_begin = er.begin;
+      lw.e_local = e_local;
+      lw.hot_experts = hot_e;
+
+      // Determine hot/cold expert placement (via Hy41HotRanker if available and cold_e > 0!)
+      const int moe_lid = lid - 1;
+      Hy41HotPlacement place;
+      const bool use_ranker = (hot_ranker != nullptr) && (cold_e > 0) && (moe_lid >= 0) && (moe_lid < hot_ranker->n_layers());
+      if (use_ranker) {
+        place = hot_ranker->build_placement(moe_lid, er.begin, e_local, hot_e);
+        if (static_cast<int>(place.local_global_to_slot.size()) != e_local ||
+            static_cast<int>(place.slot_to_global.size()) != e_local) {
+          throw std::runtime_error("hy41: hot_ranker placement size mismatch");
+        }
+        lw.local_to_slot = place.local_global_to_slot;
+        out.used_hot_ranker = true;
+        hit_rate_sum += hot_ranker->hot_hit_rate(moe_lid, place);
+        hit_rate_cnt += 1;
+      } else {
+        lw.local_to_slot.resize(static_cast<size_t>(e_local));
+        place.slot_to_global.resize(static_cast<size_t>(e_local));
+        for (int i = 0; i < e_local; ++i) {
+          lw.local_to_slot[static_cast<size_t>(i)] = i;
+          place.slot_to_global[static_cast<size_t>(i)] = er.begin + i;
+        }
+      }
+
+      lw.gu_fmt = pack_fmts.layers[static_cast<size_t>(lid - cfg.first_k_dense_replace)].gu_fmt;
+      lw.dn_fmt = pack_fmts.layers[static_cast<size_t>(lid - cfg.first_k_dense_replace)].dn_fmt;
+      const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
+
+      if (layer_has_iq) {
+        if (cold_e > 0) {
+          throw std::runtime_error(
+              "hy41: Wave 2 IQ pack layer " + std::to_string(lid) +
+              " requires pure-VRAM residency (cold_experts=0); use INT4-Main for Host-RAM hybrid offload "
+              "or add GPUs / lower --context.");
+        }
+        if (hot_e > 0) {
+          std::vector<int32_t> hot_ids(place.slot_to_global.begin(), place.slot_to_global.begin() + hot_e);
+          const auto host_exp = load_hy41_layer_experts_host(
+              ck, lid, hot_ids, cfg.moe_hidden, cfg.moe_intermediate);
+          if (hy41_fmt_is_iq(lw.gu_fmt)) {
+            lw.gu_iq_expert_u16 = host_exp.gu_iq_soa16.size() / static_cast<size_t>(hot_e);
+            lw.gu_iq_soa16_dev = out.alloc_dev<uint16_t>(host_exp.gu_iq_soa16.size());
+            out.upload_pinned(lw.gu_iq_soa16_dev, host_exp.gu_iq_soa16.data(), host_exp.gu_iq_soa16.size() * 2);
+          } else {
+            lw.gu_packed_dev = out.alloc_dev<uint32_t>(host_exp.gu_int4_packed.size());
+            lw.gu_scale_dev = out.alloc_dev<bf16>(host_exp.gu_int4_scale.size());
+            out.upload_pinned(lw.gu_packed_dev, host_exp.gu_int4_packed.data(), host_exp.gu_int4_packed.size() * 4);
+            out.upload_pinned(lw.gu_scale_dev, host_exp.gu_int4_scale.data(), host_exp.gu_int4_scale.size() * 2);
+          }
+          if (hy41_fmt_is_iq(lw.dn_fmt)) {
+            lw.dn_iq_expert_u16 = host_exp.dn_iq_soa16.size() / static_cast<size_t>(hot_e);
+            lw.dn_iq_soa16_dev = out.alloc_dev<uint16_t>(host_exp.dn_iq_soa16.size());
+            out.upload_pinned(lw.dn_iq_soa16_dev, host_exp.dn_iq_soa16.data(), host_exp.dn_iq_soa16.size() * 2);
+          } else {
+            lw.dn_packed_dev = out.alloc_dev<uint32_t>(host_exp.dn_int4_packed.size());
+            lw.dn_scale_dev = out.alloc_dev<bf16>(host_exp.dn_int4_scale.size());
+            out.upload_pinned(lw.dn_packed_dev, host_exp.dn_int4_packed.data(), host_exp.dn_int4_packed.size() * 4);
+            out.upload_pinned(lw.dn_scale_dev, host_exp.dn_int4_scale.data(), host_exp.dn_int4_scale.size() * 2);
+          }
+        }
+        continue;
+      }
+
+      // Load this rank's contiguous expert slice [er.begin .. er.begin + e_local) sequentially,
+      // then scatter into hot VRAM slots [0..hot_e) and cold host slots [hot_e..e_local)!
+      const auto &ti_gup = ck.at(mp + ".experts.gate_up_proj_packed");
+      const auto &ti_gus = ck.at(mp + ".experts.gate_up_proj_scale");
+      const auto &ti_dnp = ck.at(mp + ".experts.down_proj_packed");
+      const auto &ti_dns = ck.at(mp + ".experts.down_proj_scale");
+
+      const uint64_t gu_pk_per_e = ti_gup.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
+      const uint64_t gu_sc_per_e = ti_gus.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
+      const uint64_t dn_pk_per_e = ti_dnp.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
+      const uint64_t dn_sc_per_e = ti_dns.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
+
+      if (!use_ranker) {
+        if (hot_e > 0) {
+          const auto gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(hot_e) * gu_pk_per_e);
+          const auto gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(hot_e) * gu_sc_per_e);
+          const auto dnp = read_raw_slice(ck, ti_dnp, static_cast<uint64_t>(er.begin) * dn_pk_per_e, static_cast<uint64_t>(hot_e) * dn_pk_per_e);
+          const auto dns = read_raw_slice(ck, ti_dns, static_cast<uint64_t>(er.begin) * dn_sc_per_e, static_cast<uint64_t>(hot_e) * dn_sc_per_e);
+          lw.gu_packed_dev = out.alloc_dev<uint32_t>(gup.size() / 4);
+          lw.gu_scale_dev = out.alloc_dev<bf16>(gus.size() / 2);
+          lw.dn_packed_dev = out.alloc_dev<uint32_t>(dnp.size() / 4);
+          lw.dn_scale_dev = out.alloc_dev<bf16>(dns.size() / 2);
+          out.upload_pinned(lw.gu_packed_dev, gup.data(), gup.size());
+          out.upload_pinned(lw.gu_scale_dev, gus.data(), gus.size());
+          out.upload_pinned(lw.dn_packed_dev, dnp.data(), dnp.size());
+          out.upload_pinned(lw.dn_scale_dev, dns.data(), dns.size());
+        }
+        if (cold_e > 0) {
+          const uint64_t c0 = static_cast<uint64_t>(er.begin + hot_e);
+          const auto gup = read_raw_slice(ck, ti_gup, c0 * gu_pk_per_e, static_cast<uint64_t>(cold_e) * gu_pk_per_e);
+          const auto gus = read_raw_slice(ck, ti_gus, c0 * gu_sc_per_e, static_cast<uint64_t>(cold_e) * gu_sc_per_e);
+          const auto dnp = read_raw_slice(ck, ti_dnp, c0 * dn_pk_per_e, static_cast<uint64_t>(cold_e) * dn_pk_per_e);
+          const auto dns = read_raw_slice(ck, ti_dns, c0 * dn_sc_per_e, static_cast<uint64_t>(cold_e) * dn_sc_per_e);
+          lw.gu_packed_host = out.alloc_host<uint32_t>(gup.size() / 4);
+          lw.gu_scale_host = out.alloc_host<bf16>(gus.size() / 2);
+          lw.dn_packed_host = out.alloc_host<uint32_t>(dnp.size() / 4);
+          lw.dn_scale_host = out.alloc_host<bf16>(dns.size() / 2);
+          std::memcpy(lw.gu_packed_host, gup.data(), gup.size());
+          std::memcpy(lw.gu_scale_host, gus.data(), gus.size());
+          std::memcpy(lw.dn_packed_host, dnp.data(), dnp.size());
+          std::memcpy(lw.dn_scale_host, dns.data(), dns.size());
+        }
+      } else {
+        const auto all_gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(e_local) * gu_pk_per_e);
+        const auto all_gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(e_local) * gu_sc_per_e);
+        const auto all_dnp = read_raw_slice(ck, ti_dnp, static_cast<uint64_t>(er.begin) * dn_pk_per_e, static_cast<uint64_t>(e_local) * dn_pk_per_e);
+        const auto all_dns = read_raw_slice(ck, ti_dns, static_cast<uint64_t>(er.begin) * dn_sc_per_e, static_cast<uint64_t>(e_local) * dn_sc_per_e);
+        if (hot_e > 0) {
+          std::vector<uint8_t> h_gup(static_cast<size_t>(hot_e) * gu_pk_per_e);
+          std::vector<uint8_t> h_gus(static_cast<size_t>(hot_e) * gu_sc_per_e);
+          std::vector<uint8_t> h_dnp(static_cast<size_t>(hot_e) * dn_pk_per_e);
+          std::vector<uint8_t> h_dns(static_cast<size_t>(hot_e) * dn_sc_per_e);
+          for (int s = 0; s < hot_e; ++s) {
+            const int loc = place.slot_to_global[static_cast<size_t>(s)] - er.begin;
+            if (loc < 0 || loc >= e_local) {
+              throw std::runtime_error("hy41: hot_ranker hot placement OOB");
+            }
+            std::memcpy(h_gup.data() + static_cast<size_t>(s) * gu_pk_per_e, all_gup.data() + static_cast<size_t>(loc) * gu_pk_per_e, gu_pk_per_e);
+            std::memcpy(h_gus.data() + static_cast<size_t>(s) * gu_sc_per_e, all_gus.data() + static_cast<size_t>(loc) * gu_sc_per_e, gu_sc_per_e);
+            std::memcpy(h_dnp.data() + static_cast<size_t>(s) * dn_pk_per_e, all_dnp.data() + static_cast<size_t>(loc) * dn_pk_per_e, dn_pk_per_e);
+            std::memcpy(h_dns.data() + static_cast<size_t>(s) * dn_sc_per_e, all_dns.data() + static_cast<size_t>(loc) * dn_sc_per_e, dn_sc_per_e);
+          }
+          lw.gu_packed_dev = out.alloc_dev<uint32_t>(h_gup.size() / 4);
+          lw.gu_scale_dev = out.alloc_dev<bf16>(h_gus.size() / 2);
+          lw.dn_packed_dev = out.alloc_dev<uint32_t>(h_dnp.size() / 4);
+          lw.dn_scale_dev = out.alloc_dev<bf16>(h_dns.size() / 2);
+          out.upload_pinned(lw.gu_packed_dev, h_gup.data(), h_gup.size());
+          out.upload_pinned(lw.gu_scale_dev, h_gus.data(), h_gus.size());
+          out.upload_pinned(lw.dn_packed_dev, h_dnp.data(), h_dnp.size());
+          out.upload_pinned(lw.dn_scale_dev, h_dns.data(), h_dns.size());
+        }
+        if (cold_e > 0) {
+          lw.gu_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * gu_pk_per_e / 4);
+          lw.gu_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * gu_sc_per_e / 2);
+          lw.dn_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * dn_pk_per_e / 4);
+          lw.dn_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * dn_sc_per_e / 2);
+          for (int c = 0; c < cold_e; ++c) {
+            const int loc = place.slot_to_global[static_cast<size_t>(hot_e + c)] - er.begin;
+            std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_packed_host) + static_cast<size_t>(c) * gu_pk_per_e, all_gup.data() + static_cast<size_t>(loc) * gu_pk_per_e, gu_pk_per_e);
+            std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_scale_host) + static_cast<size_t>(c) * gu_sc_per_e, all_gus.data() + static_cast<size_t>(loc) * gu_sc_per_e, gu_sc_per_e);
+            std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_packed_host) + static_cast<size_t>(c) * dn_pk_per_e, all_dnp.data() + static_cast<size_t>(loc) * dn_pk_per_e, dn_pk_per_e);
+            std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_scale_host) + static_cast<size_t>(c) * dn_sc_per_e, all_dns.data() + static_cast<size_t>(loc) * dn_sc_per_e, dn_sc_per_e);
+          }
+        }
+      }
+    }
+  }
+  if (hit_rate_cnt > 0) out.avg_hot_hit_rate = hit_rate_sum / static_cast<double>(hit_rate_cnt);
+}
+
+}  // namespace xenithium::arch::hy41

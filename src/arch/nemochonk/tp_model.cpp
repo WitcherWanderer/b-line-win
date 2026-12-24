@@ -4,6 +4,7 @@
 // + Full-Model SYCL Step Graphs + HeadCands T=64 + Dual INT4-g128 / Native MXFP4).
 
 #include "tp_model.hpp"
+#include "serve_options.hpp"
 #include "xenithium/arch/nemochonk/upload_serializer.hpp"
 #include "engram_graft/graft_adapter.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
@@ -5409,6 +5410,7 @@ struct CardState {
 
   void free_tapes() {
     if (!q) return;
+    try { q->wait(); } catch (...) {}
     for (void *p : tape_owned)
       sycl::free(p, *q);
     tape_owned.clear();
@@ -5874,6 +5876,7 @@ class TpModel final : public TpStepModel {
   bool use_mxfp4_ = false;
   bool mxfp4_fallback_ = true;
   bool router_bf16_ = false;
+  int ram_tape_mode_ = 0;
   bool prof_ = false;
   bool dec_prof_ = false;
   bool in_graph_ = false;
@@ -6082,11 +6085,16 @@ class TpModel final : public TpStepModel {
       s_ptrs.reserve(32);
       ht_ptrs.reserve(32);
       st_ptrs.reserve(32);
+      const bool use_host_tape = arch::nemochonk::nemo_rank_uses_host_tape(ram_tape_mode_, c);
       for (size_t i = 0; i < S.blocks.size(); ++i) {
         auto &b = S.blocks[i];
         if (!b.is_dsa) {
-          b.gdp_hist_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * hsz, *S.q);
-          b.gdp_state_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * ssz, *S.q);
+          b.gdp_hist_tape = use_host_tape
+                                ? sycl::aligned_alloc_host<float>(256, size_t(max_rows) * hsz, *S.q)
+                                : sycl::aligned_alloc_device<float>(256, size_t(max_rows) * hsz, *S.q);
+          b.gdp_state_tape = use_host_tape
+                                 ? sycl::aligned_alloc_host<float>(256, size_t(max_rows) * ssz, *S.q)
+                                 : sycl::aligned_alloc_device<float>(256, size_t(max_rows) * ssz, *S.q);
           ensure(b.gdp_hist_tape && b.gdp_state_tape, "verify tape allocation failed");
           ensure((reinterpret_cast<uintptr_t>(b.gdp_history) % 16) == 0 &&
                      (reinterpret_cast<uintptr_t>(b.gdp_state) % 16) == 0 &&
@@ -6102,6 +6110,11 @@ class TpModel final : public TpStepModel {
         }
       }
       const size_t nl = h_ptrs.size();
+      if (use_host_tape && nl > 0) {
+        const double mib = double(nl) * double(max_rows) * double(hsz + ssz) * sizeof(float) / 1048576.0;
+        std::fprintf(stderr, "NemoChonk rank %d: XEN_NEMO_RAM_TAPE active — GDP verify tape in host USM (rows=%d, %.1f MiB VRAM saved)\n",
+                     c, max_rows, mib);
+      }
       if (nl > 0) {
         S.gdp_hist_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
         S.gdp_state_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
@@ -6860,6 +6873,7 @@ class TpModel final : public TpStepModel {
       float *lg = S.r_logits, *t1 = S.r_tmp1, *t2 = S.r_tmp2;
       q.parallel_for(sycl::range<1>(size_t(rows) * kExperts), [=](sycl::id<1> i) { lg[i] += t1[i] + t2[i]; });
     } else {
+      ensure(b.router_f32 != nullptr, "router_f32 required when router_bf16 is disabled");
       k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
     }
     const bool use_small_verify = ep_verify_small_ && rows >= ep_verify_min_rows_ && rows <= 8 &&
@@ -7033,6 +7047,7 @@ class TpModel final : public TpStepModel {
       float *lg = S.r_logits, *t1 = S.r_tmp1, *t2 = S.r_tmp2;
       q.parallel_for(sycl::range<1>(size_t(rows) * kExperts), [=](sycl::id<1> i) { lg[i] += t1[i] + t2[i]; });
     } else {
+      ensure(b.router_f32 != nullptr, "router_f32 required when router_bf16 is disabled");
       k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
     }
     k_route_top10(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, rows);
@@ -7626,9 +7641,12 @@ class TpModel final : public TpStepModel {
       get_mat_bf16("mtp_layers.0.shared_experts.w2.weight", kDim, kExpHidden, m_sd);
       get_mat_bf16("mtp_layers.0.gate.weight", kExperts, kDim, m_rg);
 
-      std::vector<float> rg_f32(size_t(kExperts) * kDim);
-      for (size_t i = 0; i < rg_f32.size(); ++i)
-        rg_f32[i] = kernels::bf16_value(m_rg[i]);
+      std::vector<float> rg_f32;
+      if (!router_bf16_) {
+        rg_f32.resize(size_t(kExperts) * kDim);
+        for (size_t i = 0; i < rg_f32.size(); ++i)
+          rg_f32[i] = kernels::bf16_value(m_rg[i]);
+      }
 
       std::vector<uint16_t> tmp;
       for (int c = 0; c < C_; ++c) {
@@ -7672,7 +7690,7 @@ class TpModel final : public TpStepModel {
         slice_col_bf16(m_sd.data(), kDim, kExpHidden, c * ln, ln, tmp);
         pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
 
-        B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
+        if (!router_bf16_) B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
         pack_and_upload_mat(S, m_rg.data(), kExperts, kDim, false, B.router_hi);
       }
 
@@ -7775,7 +7793,7 @@ class TpModel final : public TpStepModel {
         pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
 
         const float *rf = reinterpret_cast<const float *>(rptr("ffn_gate_inp.weight"));
-        B.router_f32 = upload_f32(S, rf, size_t(kExperts) * kDim);
+        if (!router_bf16_) B.router_f32 = upload_f32(S, rf, size_t(kExperts) * kDim);
         std::vector<uint16_t> rhi(size_t(kExperts) * kDim);
         for (size_t i = 0; i < rhi.size(); ++i) rhi[i] = kernels::bf16_bits(rf[i]);
         pack_and_upload_mat(S, rhi.data(), kExperts, kDim, false, B.router_hi);
@@ -8114,9 +8132,12 @@ class TpModel final : public TpStepModel {
         read_dense_bf16(pfx + "ffn_latent_down.weight", kLatent, kDim, mld);
         read_dense_bf16(pfx + "ffn_latent_up.weight", kDim, kLatent, mlu);
         read_dense_bf16(pfx + "ffn_gate_inp.weight", kExperts, kDim, mrg);
-        std::vector<float> rg_f32(size_t(kExperts) * kDim);
-        for (size_t i = 0; i < rg_f32.size(); ++i)
-          rg_f32[i] = kernels::bf16_value(mrg[i]);
+        std::vector<float> rg_f32;
+        if (!router_bf16_) {
+          rg_f32.resize(size_t(kExperts) * kDim);
+          for (size_t i = 0; i < rg_f32.size(); ++i)
+            rg_f32[i] = kernels::bf16_value(mrg[i]);
+        }
         const int ln = kExpHidden / C_;
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
@@ -8126,7 +8147,7 @@ class TpModel final : public TpStepModel {
           pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
           pack_and_upload_mat(S, mld.data(), kLatent, kDim, use_int8, B.ffn_latent_down);
           pack_and_upload_mat(S, mlu.data(), kDim, kLatent, use_int8, B.ffn_latent_up);
-          B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
+          if (!router_bf16_) B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
           pack_and_upload_mat(S, mrg.data(), kExperts, kDim, false, B.router_hi);
         }
 
@@ -8423,7 +8444,7 @@ class TpModel final : public TpStepModel {
           else if (s.key == "exp_probs_b.bias") B.exp_bias = upload_f32(S, raw, kExperts);
           else if (s.key == "ffn_gate_inp.weight") {
             const float *srcf = reinterpret_cast<const float *>(raw);
-            B.router_f32 = upload_f32(S, srcf, size_t(kExperts) * kDim);
+            if (!router_bf16_) B.router_f32 = upload_f32(S, srcf, size_t(kExperts) * kDim);
             if (router_bf16_ || router_gemm) {
               std::vector<uint16_t> hi(size_t(kExperts) * kDim);
               for (size_t i = 0; i < hi.size(); ++i) hi[i] = kernels::bf16_bits(srcf[i]);
@@ -8578,6 +8599,7 @@ public:
     const bool dense_a8 = env_flag("XEN_NEMO_DENSE_A8", true);
     const bool router_gemm = env_flag("XEN_NEMO_ROUTER_GEMM", true);
     router_bf16_ = env_flag("XEN_NEMO_ROUTER_BF16", is_pack_); // BF16 router is exact on pack!
+    ram_tape_mode_ = arch::nemochonk::parse_nemo_ram_tape_mode(std::getenv("XEN_NEMO_RAM_TAPE"));
     prof_ = env_flag("XEN_NEMO_TP_PROF", false);
     dec_prof_ = env_flag("XEN_NEMO_DEC_PROF", false);
     if (dec_prof_) prof_ = true;
@@ -9150,13 +9172,14 @@ public:
     if (exp_str.empty())
       exp_str = "int4";
     const char *wire_str = C_ == 1 ? "none" : (wire_i8_ ? "i8" : (wire_bf16_ ? "bf16" : "fp32"));
+    const char *ram_tape_str = ram_tape_mode_ == 2 ? "all" : (ram_tape_mode_ == 1 ? "rank0" : "off");
     std::fprintf(stderr,
-                 "NemoChonk TP%d/EP%d v1.4.4 ready: format=%s experts=%s(proj:mxfp4=%d,iq3s=%d,iq2s=%d,iq2xxs=%d,i4=%d) "
-                 "kv=%s ctx=%d slots=%d batch=%d exp_a8=%d iq_xmx=%d mtp=%d(depth=%d) copy=%d gpusample=%d graphs=%d router_bf16=%d wire=%s\n",
+                 "NemoChonk TP%d/EP%d ready: format=%s experts=%s(proj:mxfp4=%d,iq3s=%d,iq2s=%d,iq2xxs=%d,i4=%d) "
+                 "kv=%s ctx=%d slots=%d batch=%d exp_a8=%d iq_xmx=%d mtp=%d(depth=%d) copy=%d gpusample=%d graphs=%d router_bf16=%d ram_tape=%s wire=%s\n",
                  C_, C_, fmt_str, exp_str.c_str(), mxfp4_tensors_.load(), iq3s_tensors_.load(), iq2s_tensors_.load(),
                  iq2xxs_tensors_.load(), i4_tensors_.load(),
                  kv_str, ctx_, num_slots_, batch_, expert_a8_ ? 1 : 0, iq_xmx_on_ ? 1 : 0, has_mtp_ ? 1 : 0, depth_,
-                 copy_lookup_ ? 1 : 0, gpu_sample_on_ ? 1 : 0, graphs_on_ ? 1 : 0, router_bf16_ ? 1 : 0, wire_str);
+                 copy_lookup_ ? 1 : 0, gpu_sample_on_ ? 1 : 0, graphs_on_ ? 1 : 0, router_bf16_ ? 1 : 0, ram_tape_str, wire_str);
   }
 
   ~TpModel() override {
@@ -9531,7 +9554,7 @@ public:
             ok = true;
             if (!graphs_logged_) {
               graphs_logged_ = true;
-              std::fprintf(stderr, "NemoChonk TP%d v1.5.0-rc1: SYCL step graph recorded (slot=%d sparse=%d bucket=%d graft=%d)\n",
+              std::fprintf(stderr, "NemoChonk TP%d: SYCL step graph recorded (slot=%d sparse=%d bucket=%d graft=%d)\n",
                            C_, s0, sparse, bucket, static_cast<int>(graft_on));
             }
           } catch (const std::exception &ex) {
@@ -9999,7 +10022,7 @@ public:
           }
           git = graphs_.emplace(gkey, std::move(ent)).first;
           ok = true;
-          std::fprintf(stderr, "NemoChonk TP%d v1.5.0-rc1: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d graft=%d)\n",
+          std::fprintf(stderr, "NemoChonk TP%d: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d graft=%d)\n",
                        C_, s.slot, s.rows, sparse, bucket, static_cast<int>(graft_on));
         } catch (const std::exception &ex) {
           for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }

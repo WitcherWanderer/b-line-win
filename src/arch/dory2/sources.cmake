@@ -1,0 +1,11 @@
+xenithium_arch_sources(dory2
+  HOST
+    config.cpp
+    arch.cpp
+    host_model.cpp
+  DEVICE
+    kernels.cpp
+    model.cpp
+  SERVE
+    serve.cpp
+)

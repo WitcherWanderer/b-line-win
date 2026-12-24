@@ -20,7 +20,7 @@ variables.
 
 ## Native Windows build (b-line-win, 20 Dec 2026)
 
-Not part of nxtlvltech's B-Line. Based on B-Line v1.5.2.
+Not part of nxtlvltech's B-Line. Based on B-Line v1.5.4.
 
 - New `win/` folder: Windows stand-ins for the POSIX calls, a Schannel TLS client, a Windows image decoder, build and start
   scripts, tests. See [win/README.md](win/README.md).
@@ -32,6 +32,37 @@ Not part of nxtlvltech's B-Line. Based on B-Line v1.5.2.
 - Muse-Glimmer 1.5 30B runs on Windows: its runtime is in the Windows build, with `win/serve-muse.ps1` and `win/prep-muse.py`.
 - `src/arch/muse/`: with `XEN_MUSE_QAT_FULL=1` the base pack may leave out the layer matrices, because the QAT pack has them.
   1.6 GB of the 16 GB W4-g32 pack is then enough.
+
+### B-Line `v1.5.4` — Tencent `Hy4.1-flash` (Wave 1E + Wave 2 Pure-VRAM `IQ` Roofline), Post-Image KV Prefix Caching, & Community Muse Speedups (`#116–#119`) (24 Dec 2026)
+- **New Native Architecture — Tencent `Hy4.1-flash` (`src/arch/hy41/`, `8/8` B-Line Cookbook PASS, `FAULT_DELTA = 0`):**
+  - Full native C++20/SYCL/ESIMD implementation (`42` layers, `512` routed experts, `12× DSA MLA + 30× SWA`, `4`-stream IHC, native 4-layer `HY41ENG1` `FP8-E4M3` Engram at `0.000 GiB` VRAM via Host RAM `mmap` `<5 µs/tok` or NVMe `pread` `<0.15 ms/tok`, `DFly2.1` 5-layer speculative drafter, and 27-layer `SigLIP2` `Q8-g128` vision up to `2048×2048`).
+  - **Wave 1E Roofline Engine:** Runtime `Q8_G32` VNNI-2 XMX DPAS dense trunk (`-4.20 GiB/card` VRAM, `LM_STREAM=0`), 2-hop `WIRE_I8` P2P AllReduce, persistent `L0-42L-single` SYCL graphs (zero host roundtrips across all 42 layers), 8 kernel fusions, and 64-thread AVX2+FMA EPYC host MoE pool (`142.3 GB/s`) + `Hy41HotRanker` (`hy41.xrc`).
+  - **Wave 2 Pure-VRAM `IQ3_S / IQ2_S / IQ2_XXS` Xe2 XMX DPAS MoE + Auto-Detecting Loader (`hy41_iq_loader`):** `dpas<8, 1/4/8>` BF16-XOR + K-split SLM kernels (`22` ESIMD kernels max `124 B`, `0` spills, `0.038–0.054 ms/L` = `1.5–2.2 ms` across all 41 layers) running inside `L0-42L-single` SYCL graphs across all 7 unified hub subfolders on **`nxtlvltech/Tencent-Hy4.1-Flash-B-Line`**:
+    - `4× Arc Pro B70` (`INT4-Main`, `KL = 0.00000`, `100%` VRAM): **`30.3 tok/s`** plain / **`37.0 tok/s`** `DFly2.1` (`exact_match=True`), `471.9 tok/s` `4K` prefill, `C=4` `88.5 tok/s`, **`1M` context (`1,048,576`) in `24.41 GiB/card`** (`40.8K` & `81.5K` NIAH exact passkey!).
+    - `3× Arc Pro B70` (`3xB70-96GB-IQ3S-Flagship`, `KL = 0.02085`, `95.62%` top-1, `23.99 GiB` weights): **`34.8 tok/s`** plain / **`44.1` (`T=1.0`) & `44.4 tok/s` (Greedy)** `DFly2.1` (`exact_match=True`), `312.0 tok/s` `4K` prefill, `1M` `int4` KV fits in `27.80 GiB/card`.
+    - `3× Arc Pro B70` (`INT4-Main`, `100%` VRAM `27.12 GiB/card`): **`30.7 tok/s`** plain / **`38.3 tok/s`** `DFly2.1` (`exact_match=True`).
+    - `2× Arc Pro B70` (`2xB70-64GB-IQ2S-Mix`, `KL = 0.06291`, `91.25%` top-1, `28.39 GiB` weights, `0` cold RAM): **`32.3 tok/s`** plain / **`40.6` (`T=1.0`) & `42.6 tok/s` (Greedy)** `DFly2.1` (`exact_match=True`), `391.3 tok/s` `4K` prefill.
+    - `2× Arc Pro B60` (`2xB60-48GB-IQ2XXS-Mix`, `KL = 0.11192`, `89.69%` top-1, **`22.74 GiB/card`** w/ 32K KV, `0` cold RAM): **`32.4 tok/s`** plain, `391.2 tok/s` `4K` prefill.
+    - `2× / 1× Arc Pro B70` (`INT4-Main` Hybrid): `22.1–24.1` / `16.6–19.1 tok/s` plain; `26.7` / `19.4 tok/s` `DFly2.1` (`exact_match=True`).
+  - **CLI & Catalog (`bline models`):** Auto-selects the exact optimal pure-VRAM Wave 1/Wave 2 tier across `4× B70`, `3× B70`, `4× B60`, `2× B70`, `2× B60`, and `1× B70` Hybrid; standalone `--engram-tables DIR` supported cleanly for native Hy4.1 Engram stores.
+- **Post-Image KV Prefix Caching + `MediaEmbLruCache` (All Vision Models):** Content-hashed (`SHA-256`) media spans in `BatchEngine::lcp2()` allow KV prefix cache reuse across follow-up turns AFTER images without splitting mid-image spans or re-running the ViT encoder.
+- **Community Muse Improvements (`@gregnetau`, PRs `#116–#119`):**
+  - `#116`: Fixed `XEN_MUSE_LOCAL_POLL=1` `2^31`-cycle spin stall at 8+ streams (with compile-time `wire_pause()` assertions).
+  - `#117`: Single-launch per-card `int4` KV compaction for accepted draft paths (`XEN_MUSE_COMPACT1=0` kill switch + `head_dim == 128` guard).
+  - `#118`: Opt-in `XEN_MUSE_PF_BF16=1` BF16 prompt GEMM outputs.
+  - `#119`: Opt-in `XEN_MUSE_CTX_RS=1` one-hop drafter context sums.
+
+### B-Line `v1.5.3` — Dory 2.0 (`4B`) Battlemage Roofline, Universal MIT Vision Tower, Idle Auto-Unload (`#49`), Muse KVQSA Determinism (`#114`), NemoChonk `2× B60` VRAM Saver (`#115`), & Vision UR L0 v1 Graph Guard (24 Dec 2026)
+
+- **Dory 2.0 (`4B`, `src/arch/dory2/`):** Native Battlemage ESIMD/XMX roofline port (`perf-v2`, `90.1%` B70 read floor, `W4_G32-Q8` `65.9 tok/s` `K=4` / `78.5 tok/s` `T=1.0` `loop_draft` / `149.6 tok/s` `K=1` / `1,042.6` `4K` prefill / `300.8 tok/s` `C=16`, `Q8_0` `59.5 / 63.1 tok/s` `loop_draft` / `1,027.4` `4K` prefill, `11K` NIAH PASS), wired with universal MIT `DeepSeekV41VisionEncoder` + `PostDecoderLayer` V3 vision graft and fixed `Backend::start()` `graft_->bind_recipient_tokenizer(&tok)` (with cross-arch regression guard in `test_engram_graft_host.cpp`).
+- **Universal Native `DeepSeekV41VisionEncoder` (`src/vision/ds41_vision.cpp`) & Cascade 3 V3 Vision Bridge (`src/arch/nemotron_h/`):** Clean-room C++/SYCL/oneDNN `405.8 MiB` Q8 GPU (`28.9–31.5 ms`, `cos=0.99947`) + `0`-VRAM CPU (`cos=0.99993`) MIT vision tower + Cascade 3 `PostDecoderLayer` V3 bridge with per-slot causal SA KV cache.
+- **Muse KVQSA Determinism, Sink/Recent Pinning & `--qsa-topk 8192` (Fixes `#114`, `@deriknel`):** Upgraded `MuseKvQsa` single-slot & multi-slot paths to a 10-bit (`1024`-bin) histogram + lock-free deterministic FP32 score cutoff (`kvqsa_select.hpp`), pinned sink (`default 2` pages) + recent pre-seam (`default 4` pages) outside the `top_k` budget, and raised `--qsa-topk` to `8192` (live `2× B70` `FAULT_DELTA=0`: `GRAPHS=1 vs 0` `4/8 -> 8/8` byte-exact, `32K topk=2048` `84/84`, `168K topk=4096` `66/84 -> 79/84` with `48/48` in-a-row in `79.3s`).
+- **NemoChonk `2× B60` VRAM Saver & Banner Cleanup (Fixes `#115`, `@jaredgibb`):** Always-on lossless `-69–70.5 MiB/card` (`router_f32` skip under `router_bf16_`), opt-in `XEN_NEMO_RAM_TAPE` (`1`/`rank0` or `all`) host-USM verify tape (`~242 MiB` saved on rank 0, `try/catch q->wait()` teardown), and removed stale `v1.4.4`/`v1.5.0-rc1` banner tags (live `2× B70` `131K` `drm-resident-vram0` `FAULT_DELTA=0`: `-168.0 MiB/card` default, `-429.0 MiB` total on card 0 with `XEN_NEMO_RAM_TAPE=1`).
+- **Opt-In Idle Auto-Unload & On-Demand Reload (PR `#49`, `@higumalu`):** Default-OFF process-level `sleep`/`wake` across `bline-router.py`, `bline-ui.py`, `bline-ctl.sh`, and `install.sh` (`26/26` `test-idle-unload.py` PASS).
+- **Vision Row Limit HTTP `400` (PR `#36`, fixes `#30`):** Single requests exceeding server vision row capacity fail immediately with HTTP `400` + actionable env-var message instead of waiting 10 s for HTTP `503`.
+- **GPU Vision + UR Level Zero v1 Graph Guard (`src/arch/common/dflash.cpp`, `include/xenithium/rt/graph_policy.hpp`, `tools/server/main.cpp`):** Auto-disables SYCL step/draft command graphs when GPU oneDNN vision uses `SYCL_UR_USE_LEVEL_ZERO_V2=0` (preventing the deterministic `~255`-request `SIGABRT`; override via `--graphs 1` or keep full graphs + `0`-VRAM vision via `--vision-cpu 1`).
+- **OpenAI `reasoning_effort` Jinja Forwarding (`tools/server/server.cpp`) & Unified `bline models` Catalog (`scripts/bline-models.py`):** Top-level `reasoning_effort` / `enable_thinking` forwarded to Jinja templates; unified flagship subfolder + optional add-on catalog support preserving legacy `install.sh` compatibility.
+- **Verification Gate:** `0` warnings on touched files, `0` `[bmg]` spills, `2,203` ESIMD kernels (`max 496 B`, `0 > 512 B`), `112/112` host `ctest` PASS, `21/21` Python `tests/install/` PASS (`2,126+` checks, `0` failed), `FAULT_DELTA = 0`.
 
 ## v1.5.2 — B-Line Cascade 3 (`130.3` Plain / `157.0–160.1 tok/s` `DBlaze-V2`, `+12.5 pp` Engram), Shared Native Vision (`B-Line Mini`), Zero-Flag "Just Works" UX & 9 Community PRs (23 Dec 2026)
 

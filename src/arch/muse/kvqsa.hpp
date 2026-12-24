@@ -13,6 +13,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/arch/muse/config.hpp"
+#include "xenithium/arch/muse/kvqsa_select.hpp"
 #include "xenithium/arch/muse/kvqsa_spill_layout.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -55,6 +56,8 @@ class MuseKvQsa {
   int global_index(int layer) const;
   int n_global() const { return n_global_; }
   int top_k_blocks() const { return top_k_; }
+  int sink_pages() const { return sink_pages_; }
+  int recent_pages() const { return recent_pages_; }
   int64_t min_sparse_pos() const { return min_sparse_pos_; }
   size_t vram_bytes_per_card() const { return vram_bytes_per_card_; }
 
@@ -124,8 +127,8 @@ class MuseKvQsa {
     int32_t *plan_counts = nullptr;   // [kMaxSegments] int32
     uint16_t *plan_masks = nullptr;   // [32 * max_pages] uint16
     uint32_t *page_used = nullptr;    // [kMaxSegments * max_pages] uint32
-    uint32_t *global_hist = nullptr;  // [32 * 256] uint32 fused score histogram
-    uint32_t *thresh_meta = nullptr;  // [32 * 3] uint32 (thresh8, tie_budget, tie_counter)
+    uint32_t *global_hist = nullptr;  // [32 * kQsaHistBins] uint32 fused 10-bit score histogram
+    float *thresh_cut = nullptr;      // [32] deterministic FP32 score cutoff per row
     // Device pointer tables & commit staging for 2-kernel batched multi-slot commit across all global layers
     float **k_stage_ptrs = nullptr;      // [n_global]
     float **k_ring_ptrs = nullptr;       // [n_global]
@@ -143,6 +146,8 @@ class MuseKvQsa {
   int max_blocks_ = 0;
   int max_pages_ = 0;
   int top_k_ = 512;
+  int sink_pages_ = kQsaDefaultSinkPages;
+  int recent_pages_ = kQsaDefaultRecentPages;
   int64_t min_sparse_pos_ = 4096;
   size_t vram_bytes_per_card_ = 0;
   std::vector<int> layer_to_global_;

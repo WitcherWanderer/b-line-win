@@ -34,6 +34,7 @@ target_sources(xenithium-test-thinking-budget-host PRIVATE ${PROJECT_SOURCE_DIR}
 xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
 xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a Tier-2 (NVMe) reload restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt (the prefill read past its prompt: c558); a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer
 xenithium_test(image-prefix-host TIMEOUT 120 LIBS xenithium_serve)  # the prefix cache past images: ids by content, rows reused, no reuse for a model whose ids are reused
+xenithium_test(prefix-cache-images TIMEOUT 120 LIBS xenithium_serve)  # v1.5.4: content-hashed post-image KV prefix caching (RAM + Tier-2 spill + mid-image clamp + LRU ViT skip)
 xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort thinking budget table, reasoning.effort alias, own thinking_token_budget, --thinking-budget-table
 target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(fast-preset-host TIMEOUT 120 LIBS xenithium_serve)  # the opt-in "fast" preset: request field + XEN_PRESET_DEFAULT, never on tool turns / own system prompts, the voice prefix (byte-equal to tests/data/fast_preset_voice.txt, credit in NOTICE), the halved thinking budget
@@ -89,6 +90,22 @@ xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 
 target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-in test-time MoE top-k + token_alpha (Eq. 4): the routing math vs a full-softmax reference, the lane algorithm, default identity, bounds / refusals, Config
 target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(ds41-vision-host TIMEOUT 120 LIBS xenithium_ds41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-ds41-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-ds41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-vision-host TIMEOUT 120 LIBS xenithium_hy41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-hy41-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-hy41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-dfly21-host TIMEOUT 120 LIBS xenithium_hy41_dfly21 xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-hy41-dfly21-host PRIVATE -fsycl)
+target_link_options(xenithium-test-hy41-dfly21-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-perf-kernels-host TIMEOUT 120 LIBS xenithium_hy41_cpu_moe xenithium_hy41_moe_esimd Threads::Threads)
+target_include_directories(xenithium-test-hy41-perf-kernels-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch)
+target_compile_options(xenithium-test-hy41-perf-kernels-host PRIVATE -fsycl -fsycl-targets=spir64_gen -mavx2 -mfma)
+target_link_options(xenithium-test-hy41-perf-kernels-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-iq-loader-host TIMEOUT 120 LIBS xenithium_hy41_cpu_moe xenithium_hy41_moe_esimd xenithium_model Threads::Threads)
+target_compile_options(xenithium-test-hy41-iq-loader-host PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(xenithium-test-hy41-iq-loader-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(inkling2-vision-host TIMEOUT 120 LIBS xenithium_arch xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
@@ -326,3 +343,9 @@ target_compile_options(xenithium-test-ds41-idx-xmx-card PRIVATE -ffp-contract=of
 
 xenithium_test(nemotron-h-host SOURCE nemotron_h_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-nemotron-h-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(dory2-host SOURCE dory2_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

@@ -115,7 +115,8 @@ struct Literal {
   Lit kind;
 };
 inline constexpr Literal kLiterals[] = {
-    {"<think>", kThinkStart},     {"</think>", kThinkEnd},        {"<tool_call>", kToolStart},
+    {"<think>", kThinkStart},     {"</think>", kThinkEnd},
+    {"<think:opensource>", kThinkStart}, {"</think:opensource>", kThinkEnd},        {"<tool_call>", kToolStart},
     {"</tool_call>", kToolEnd},   {"<function=", kFuncPrefix},    {"</function>", kFuncEnd},
     {"<parameter=", kParamStart}, {"</parameter>", kParamEnd},    {">", kCloseAngle},
     {"<|im_end|>", kSpecial},     {"<|endoftext|>", kSpecial},    {"<|audio_start|>", kSpecial},

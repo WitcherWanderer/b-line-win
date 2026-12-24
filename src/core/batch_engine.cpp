@@ -197,7 +197,7 @@ BatchEngine::~BatchEngine() {
       const SlotCache &sc = pc_[static_cast<size_t>(s)];
       if (!sc.hist.empty() && !sc.snaps.empty()) {
         const size_t n0 = spill_idx_.size();
-        pc_tier2_write(s, sc.hist, /*save_idx=*/false);
+        pc_tier2_write(s, sc.hist, sc.media_spans, /*save_idx=*/false);
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
@@ -253,6 +253,9 @@ void BatchEngine::submit(uint64_t id, std::vector<int32_t> prompt, const Samplin
   {
     std::lock_guard<std::mutex> lk(mu_);
     submits_.push_back({id, std::move(prompt), params, clock::now()});
+    // Ids that name content for good are compared themselves (pc_id_end): a cancelled request's half-read image keeps its
+    // hash but loses its ids, so only the ids are safe to continue past.
+    if (m_.media_ids_unique()) submits_.back().params.media_spans.clear();
   }
   cv_.notify_one();
 }
@@ -1821,7 +1824,7 @@ void BatchEngine::preempt_now(size_t i) {
     hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
     hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     hist.insert(hist.end(), r.out.begin(), r.out.end());
-    pc_tier2_write(r.slot, hist);  // its KV pages and its newest snapshot go to NVMe before the pages go back
+    pc_tier2_write(r.slot, hist, r.params.media_spans);  // its KV pages and its newest snapshot go to NVMe before the pages go back
   }
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
@@ -1921,15 +1924,11 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
 // gives the first output) and, for a model with a drafter (prefix_strict), T[R] == hist[R] too.
 
 namespace {
-// the length of the common prefix of a and the concatenation b1 ++ b2
-int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t id_end) {
-  const size_t n = std::min(a.size(), n1 + b2.size());
-  size_t i = 0;
-  for (; i < n; ++i) {
-    const int32_t t = a[i];
-    if (t >= id_end || t != (i < n1 ? b1[i] : b2[i - n1])) break;
-  }
-  return static_cast<int64_t>(i);
+// the length of the common prefix of a and the concatenation b1 ++ b2 (matching past content-hashed media spans)
+int64_t lcp2(const std::vector<int32_t> &a, const std::vector<MediaSpan> &a_spans,
+             const int32_t *b1, size_t n1, const std::vector<int32_t> &b2,
+             const std::vector<MediaSpan> &b_spans, int64_t vocab) {
+  return media_lcp2(a, a_spans, b1, n1, b2, b_spans, vocab);
 }
 }  // namespace
 
@@ -1949,10 +1948,13 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
-  const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
+  int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
+  if (pos_inside_media_span(r.params.media_spans, a)) a = clamp_before_media_span(r.params.media_spans, a) / al * al;
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
   if (cfg_.prefix_mark_last) {
-    const int64_t ch = std::max(1, m_.prefill_chunk()), a2 = mk / al * al;
+    const int64_t ch = std::max(1, m_.prefill_chunk());
+    int64_t a2 = mk / al * al;
+    if (pos_inside_media_span(r.params.media_spans, a2)) a2 = clamp_before_media_span(r.params.media_spans, a2) / al * al;
     if (a2 > a && a2 > 0 && a2 == (TN - 1) / ch * ch) return a2;
   }
   return a > 0 && TN - al >= 0 ? a : -1;
@@ -2009,11 +2011,13 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 }
 
 void BatchEngine::pc_evict(int slot) {
-  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist);  // what the RAM tier gives up goes to NVMe first
-  pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
+  pc_tier2_write(slot, c.hist, c.media_spans);  // what the RAM tier gives up goes to NVMe first
+  pc_free_snaps(slot);
   c.hist.clear();
   c.hist.shrink_to_fit();
+  c.media_spans.clear();
+  c.media_spans.shrink_to_fit();
   c.live = -1;
   c.pend = -1;
   if (kv_shared_) m_.kv_release(slot);
@@ -2034,18 +2038,19 @@ void BatchEngine::pc_evict(int slot) {
 //
 // Nothing here runs unless spill_on_: a directory in the config and the model's store open.
 
-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, const std::vector<MediaSpan> &media_spans,
+                                 bool save_idx) {
   if (!spill_on_ || hist.empty()) return;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
   const int64_t pos = c.snaps.back().pos;
   if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
   if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
-  // an image id means nothing to a later process (NVMe records outlive this one), nor here when ids are reused
-  if ((!m_.spill_ephemeral() || !m_.media_ids_unique()) &&
-      std::any_of(hist.begin(), hist.begin() + static_cast<std::ptrdiff_t>(pos), [V = m_.vocab()](int32_t t) { return t >= V; }))
-    return;
-  if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
+  if (pos_inside_media_span(media_spans, pos)) return;  // never spill a state positioned mid-image
+  const std::vector<MediaSpan> spans = clip_media_spans(media_spans, pos);
+  // never spill un-hashed virtual tokens, but where ids name content (media_ids_unique) and records die with the process
+  if (!(m_.spill_ephemeral() && m_.media_ids_unique()) && !media_spans_cover_virtual(hist, pos, spans, m_.vocab())) return;
+  if (spill_idx_.holds(hist, pos, spans, pc_id_end())) return;  // the same state is already on disk
   // what this costs the scheduler (every running request waits for it: a soak test's 30-35 s pauses were
   // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
   const auto t_spill = clock::now();
@@ -2058,6 +2063,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   }
   model::KvSpillIndex::Entry e;
   e.hist = hist;
+  e.media_spans = spans;
   e.pos = pos;
   e.tier = c.tier;
   e.snap_key = snap_key;
@@ -2079,7 +2085,8 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
 }
 
-bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start) {
+bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T,
+                              const std::vector<MediaSpan> &T_spans, int tier, int64_t &start) {
   start = 0;
   // The record by its id, not by the place pc_find saw it at: place() evicted parked sequences for this request since then
   // (pc_evict -> pc_tier2_write), and once the index holds kv_spill_records records every write drops the least recently
@@ -2090,20 +2097,20 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
   if (entry != c.snap) {
     const model::KvSpillIndex::Entry *o = spill_idx_.get(c.snap);  // what the place alone names now
     const char *was = !o ? "no record"
-                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens) ? "a record that also continues this prompt"
-                      : o->pos >= static_cast<int64_t>(T.size())                              ? "another sequence's record that ends past this prompt"
-                                                                                               : "another sequence's record";
+                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens, pc_id_end(), T_spans) ? "a record that also continues this prompt"
+                      : o->pos >= static_cast<int64_t>(T.size())                                                  ? "another sequence's record that ends past this prompt"
+                                                                                                                  : "another sequence's record";
     std::fprintf(stderr, "engine: Tier-2 record %llu (%lld tokens) for a %zu-token prompt moved in the index from place %d to %d before its reload "
                          "(the place alone now names %s)\n",
                  static_cast<unsigned long long>(c.rec), static_cast<long long>(c.R), T.size(), c.snap, entry, was);
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.spill_index_moved++;
   }
-  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);  // it left the index: another record may still continue T
+  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens, pc_id_end(), T_spans);  // it left the index: another record may still continue T
   model::KvSpillIndex::Entry *e = spill_idx_.get(entry);
   if (!e) return false;
   // what the request relies on from here: a state at a position inside T (one token left) over T's own first tokens
-  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens)) {
+  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens, pc_id_end(), T_spans)) {
     std::fprintf(stderr, "engine: Tier-2 record %llu at position %lld does not continue a %zu-token prompt: not reloaded (a cold prefill)\n",
                  static_cast<unsigned long long>(e->id), static_cast<long long>(e->pos), T.size());
     return false;
@@ -2177,6 +2184,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   } else {  // inside its prompt: the tokens fed and the next one
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
   }
+  c.media_spans = clip_media_spans(r.params.media_spans, static_cast<int64_t>(c.hist.size()));
   // a live state whose rows past the prompt came from decode steps continues only with prefix_live: the cold run would
   // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
@@ -2239,7 +2247,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     if (vs >= 0) {
       SlotCache &c = pc_[static_cast<size_t>(vs)];
       // the slot's last snapshot is its resume point; written to NVMe before it goes (pc_evict below finds none left)
-      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist);
+      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist, c.media_spans);
       m_.snap_free(c.snaps[vk].id);
       c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
       --pc_count_;
@@ -2269,7 +2277,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pick(victim);
-  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist);  // as above
+  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist, c.media_spans);  // as above
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -2368,7 +2376,7 @@ int BatchEngine::tier_for(int64_t n, int64_t rem) const {
 }
 
 // The longest usable cached prefix of T: a parked slot's live state or any slot's snapshot (src -1: none).
-BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier) const {
+BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const {
   PcCand best;
   const bool strict = m_.prefix_strict();
   const int64_t TN = static_cast<int64_t>(T.size());
@@ -2378,10 +2386,15 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
-    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, pc_id_end()) : lcp2(T, c.hist.data(), c.hist.size(), {}, pc_id_end());
+    const std::vector<MediaSpan> &b_spans = b ? b->params.media_spans : c.media_spans;
+    const int64_t L = b ? lcp2(T, T_spans, b->prompt.data(), b->prompt_len, b->out, b_spans, pc_id_end())
+                        : lcp2(T, T_spans, c.hist.data(), c.hist.size(), {}, b_spans, pc_id_end());
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
-    // the cold run's last call does not start at R
-    auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
+    // the cold run's last call does not start at R; never resume strictly inside a media span
+    auto continues = [&](int64_t R) {
+      return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L) &&
+             !pos_inside_media_span(T_spans, R) && !pos_inside_media_span(b_spans, R);
+    };
     auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || R == (TN - 1) / chunk * chunk); };
     // prefix_live gives up a cold prefill's numerics for the live state already (its rows past the prompt came from
     // decode steps), so it continues a prompt however few rows follow it; refusing a short follow-up turn re-reads
@@ -2400,7 +2413,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
   // Tier-2: a sequence the RAM tier gave up but NVMe still holds. It loses a tie with anything in RAM (rank -1): the
   // copy back costs a read of the record, so a state already in memory or on a slot is taken first.
   if (spill_on_) {
-    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);
+    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens, pc_id_end(), T_spans);
     if (i >= 0) {
       const model::KvSpillIndex::Entry *e = spill_idx_.get(i);
       if (e && (best.src < 0 || e->pos > best.R)) best = {-2, e->pos, i, -1, e->id};
@@ -2420,7 +2433,8 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
 // saves it at least prefix_min_tokens the leader has not prefilled yet, and only when no cached state would take it
 // further than the leader is now (prefill calls run one at a time, so the wait is the time of rows it would have
 // prefilled itself). Null: place it now.
-BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const {
+BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
+                                         int tier, int64_t &cut) const {
   cut = -1;
   if (!pc_on_ || !cfg_.prefix_share) return nullptr;
   const int64_t TN = static_cast<int64_t>(T.size()), al = std::max(1, m_.snap_align());
@@ -2432,17 +2446,19 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
     if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
-    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, pc_id_end());
-    const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
+    const int64_t L = lcp2(T, T_spans, b.prompt.data(), b.prompt_len, b.out, b.params.media_spans, pc_id_end());
+    int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
+    if (pos_inside_media_span(T_spans, c)) c = clamp_before_media_span(T_spans, c) / al * al;
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
   }
-  if (lead && pc_find(T, tier).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
+  if (lead && pc_find(T, T_spans, tier).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
   if (!lead) cut = -1;
   return lead;
 }
 
-int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
+int BatchEngine::place(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
+                       int64_t need, bool use_cache, int64_t &start, int tier) {
   start = 0;
   if (free_slots_.empty()) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
@@ -2456,7 +2472,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     return slot;
   }
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
-  PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
+  PcCand best = use_cache ? pc_find(T, T_spans, tier) : PcCand{};
   const int64_t TN = static_cast<int64_t>(T.size());
   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
@@ -2467,7 +2483,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       const SlotCache &c = pc_[static_cast<size_t>(s)];
       const Req *b = busy(s);
       if (b ? c.snaps.empty() : c.hist.empty()) continue;
-      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, pc_id_end()) : lcp2(T, c.hist.data(), c.hist.size(), {}, pc_id_end());
+      const int64_t L = b ? lcp2(T, T_spans, b->prompt.data(), b->prompt_len, b->out, b->params.media_spans, pc_id_end())
+                          : lcp2(T, T_spans, c.hist.data(), c.hist.size(), {}, c.media_spans, pc_id_end());
       line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
               std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
       for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";
@@ -2556,7 +2573,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     // Non-pooled models overwrite dst's global pages from best.R onward: spill its deeper prefix first if worth saving.
     if (spill_on_ && !kv_shared_ && !dc.snaps.empty() &&
         dc.snaps.back().pos - best.R >= std::max<int64_t>(1, cfg_.kv_spill_min_tokens))
-      pc_tier2_write(dst, dc.hist);
+      pc_tier2_write(dst, dc.hist, dc.media_spans);
     if (kv_shared_) m_.kv_trim(dst, best.R);
     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
   } else {
@@ -2567,6 +2584,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   dc.tier = tier;
   dc.hist.clear();
   dc.hist.shrink_to_fit();
+  dc.media_spans.clear();
+  dc.media_spans.shrink_to_fit();
   dc.live = -1;
   dc.pend = -1;
   dc.tick = ++pc_tick_;
@@ -2587,7 +2606,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
-  } else if (best.src == -2 && !pc_tier2_in(best, dst, T, tier, start)) {
+  } else if (best.src == -2 && !pc_tier2_in(best, dst, T, T_spans, tier, start)) {
     best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   {
@@ -2738,7 +2757,7 @@ void BatchEngine::loop() {
       int64_t start = 0;
       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
-      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
+      const int slot = place(r.prompt, r.params.media_spans, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
       if (slot < 0) {
         kv_blocked = true;
         break;
@@ -2795,7 +2814,7 @@ void BatchEngine::loop() {
           // prompt logprobs need every prompt row's logits: no cached prefix
           tier = tier_for(static_cast<int64_t>(w.prompt.size()), w.params.max_tokens);
           int64_t cut = -1;
-          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, tier, cut) : nullptr) {
+          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, w.params.media_spans, tier, cut) : nullptr) {
             w.held = true;  // it waits for b's prefill to pass `cut`; the requests behind it go on
             w.hold_id = b->id;
             w.hold_len = cut;
@@ -2810,7 +2829,7 @@ void BatchEngine::loop() {
             stats_.prefix_holds++;
             continue;
           }
-          slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
+          slot = place(w.prompt, w.params.media_spans, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
           if (slot < 0) break;  // waits for pages (the pick stays first)
         }
       }
@@ -2962,7 +2981,7 @@ void BatchEngine::loop() {
         // (the prefix cache keeps the useful ones); a mark when the call ends at the request's cut (pc_cut) or ends its
         // prompt
         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
-            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
+            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0 && !pos_inside_media_span(r.params.media_spans, e))
           pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) ||
                                      (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)

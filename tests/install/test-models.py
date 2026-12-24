@@ -23,7 +23,7 @@ work = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(p
 os.makedirs(work, exist_ok=True)
 KEY = "TESTKEY-DO-NOT-USE"
 ENV_KEYS = ("BLINE_SYSFS", "BLINE_MEMINFO", "BLINE_FAKE_RAM_GB", "BLINE_FAKE_DISK_GB",
-            "BLINE_HOME", "MODELS_DIR", "XEN_MODELS_DIR")
+            "BLINE_HOME", "MODELS_DIR", "XEN_MODELS_DIR", "BLINE_SETTINGS_FILE")
 VERDICTS = ("fits", "fits-slower", "needs-disk", "does-not-fit")
 REQUIRED = ("scripts/bline_models_lib.py", "scripts/bline-models.py", "scripts/data/models-catalog.json",
             "scripts/bline-ctl.sh", "scripts/bline-router.py", "scripts/bline-ui.py", "scripts/bline_ui_lib.py",
@@ -483,6 +483,186 @@ def section5():
           'fit.status === "fits" || fit.status === "fits-slower"' in ui_src)
     check("copy-install text names the repo folder", "cd <your B-Line folder> && scripts/bline-ctl.sh models install" in ui_src)
 
+def section6_unified(entries):
+    print("section 6: unified flagship hubs, GPU tier auto-select, modular --with add-ons & shared engram_tables_dir")
+    clid = cli_tree()
+    # Stub `hf` executable on PATH for testing live unified install execution without network
+    bin_dir = os.path.join(clid, "stub-bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    hf_log = os.path.join(clid, "hf.log")
+    hf_stub = os.path.join(bin_dir, "hf")
+    with open(hf_stub, "w", encoding="utf-8") as fh:
+        fh.write(STUB_SH % (hf_log, hf_log))
+    os.chmod(hf_stub, 0o755)
+
+    # 1. Legacy 3 install.sh-pinned entries are untouched & all 4 unified hubs exist
+    check("legacy 3 install.sh-pinned repos preserved intact",
+          entries["qwen4-35b-a3b-int4"]["repo"] == "nxtlvltech/Qwen4-35B-A3B-B-Line-int4"
+          and entries["qwen4-35b-a3b-int8"]["repo"] == "nxtlvltech/Qwen4-35B-A3B-B-Line-int8"
+          and entries["deepseek41-flash-1214-iq"]["repo"] == "nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ")
+    for uid, repo in (
+        ("bline-mini", "nxtlvltech/B-Line-Mini-Inkling-2-Mini"),
+        ("cascade3", "nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line"),
+        ("muse-glimmer", "nxtlvltech/Muse-Glimmer-1.5-30B-B-Line"),
+        ("nemochonk", "nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line"),
+    ):
+        e = entries.get(uid) or {}
+        check("unified hub %s registered -> %s" % (uid, repo),
+              e.get("install_mode") == "unified_hf" and e.get("repo") == repo and bool(e.get("tiers")) and bool(e.get("addons")),
+              str(e.get("repo")))
+
+    models = os.path.join(work, "u-models"); os.makedirs(models, exist_ok=True)
+    home = os.path.join(work, "u-home"); os.makedirs(home, exist_ok=True)
+    settings_file = os.path.join(work, "u-bline-settings", "settings")
+
+    def uenv(tag, ram=256, disk=500):
+        s, m = M[tag]
+        e = base_env(s, m, ram=ram, disk=disk, models=models, home=home)
+        e["BLINE_SETTINGS_FILE"] = settings_file
+        e["PATH"] = bin_dir + os.pathsep + e.get("PATH", "")
+        return e
+
+    # 2. GPU tier auto-selection across 12 / 16 / 24 / 32 GB, 2x B60, 2x B70, 4x B70
+    auto_cases = (
+        ("1b580", "bline-mini", "B580-12GB-IQ2_S-Mix", 1),
+        ("1b50", "bline-mini", "B50-16GB-IQ3_S", 1),
+        ("1b60", "bline-mini", "B70-B60-NVFP4-MXFP8-Q8", 1),
+        ("1b70", "bline-mini", "B70-B60-NVFP4-MXFP8-Q8", 1),
+        ("1b580", "cascade3", "B580-12GB-IQ2_S", 1),
+        ("1b50", "cascade3", "B50-16GB-IQ3_S", 1),
+        ("1b70", "cascade3", "B70-B60-NVFP4-Q8", 1),
+        ("2b70", "cascade3", "B70-B60-NVFP4-Q8", 2),
+        ("1b580", "muse-glimmer", "Mix-A18", 1),
+        ("1b50", "muse-glimmer", "Mix-B22", 1),
+        ("2b70", "muse-glimmer", "QAT-g256", 2),
+        ("2b60", "nemochonk", "2xB60-Mixed", 2),
+        ("2b70", "nemochonk", "MXFP4-Q8", 2),
+        ("4b70", "nemochonk", "MXFP4-Q8", 4),
+    )
+    for tag, mid, want_tier, want_tp in auto_cases:
+        r = run_cli(clid, ["install", mid, "--dry-run", "--json"], uenv(tag))
+        ok = r.returncode == 0
+        plan = json.loads(r.stdout) if ok else {}
+        check("auto-tier %s on %s -> %s (tp %d)" % (mid, tag, want_tier, want_tp),
+              ok and plan.get("tier") == want_tier and plan.get("tp") == want_tp
+              and plan.get("includes") == [want_tier + "/*"],
+              (r.stdout + r.stderr)[-250:])
+
+    # 3. Hardware refusal on too-small card or incompatible explicit tier
+    r = run_cli(clid, ["install", "nemochonk", "--dry-run"], uenv("1b580"))
+    check("nemochonk on 1x B580 refused (exit 1)", r.returncode == 1, str(r.returncode))
+    r = run_cli(clid, ["install", "nemochonk", "--tier", "MXFP4-Q8", "--dry-run"], uenv("2b60"))
+    check("nemochonk explicit --tier MXFP4-Q8 on 2x B60 (24 GB) refused (exit 1)",
+          r.returncode == 1 and "32 GB" in r.stdout, "%d %s" % (r.returncode, r.stdout[-200:]))
+
+    # 4. Shared global engram_tables_dir persistence (~/.bline/settings) across ALL 4 hubs
+    eng_dir = os.path.join(work, "shared-engram-l1")
+    os.makedirs(eng_dir, exist_ok=True)
+    open(os.path.join(eng_dir, "engram-L1.json"), "w", encoding="utf-8").write("{}\n")
+    r = run_cli(clid, ["set-engram-dir", eng_dir], uenv("2b70"))
+    check("set-engram-dir exits 0 and writes settings file",
+          r.returncode == 0 and os.path.isfile(settings_file), r.stdout + r.stderr)
+    r = run_cli(clid, ["get-engram-dir"], uenv("2b70"))
+    check("get-engram-dir returns exact saved shared path",
+          r.returncode == 0 and r.stdout.strip() == os.path.realpath(eng_dir), r.stdout)
+
+    # Dry-run with --engram-tables MUST NOT overwrite saved settings
+    other_eng = os.path.join(work, "other-engram-dir")
+    r = run_cli(clid, ["install", "bline-mini", "--with", "engram", "--engram-tables", other_eng, "--dry-run", "--json"], uenv("1b70"))
+    plan_other = json.loads(r.stdout) if r.returncode == 0 else {}
+    r_chk = run_cli(clid, ["get-engram-dir"], uenv("1b70"))
+    check("--dry-run --engram-tables previews override without mutating saved settings",
+          r.returncode == 0 and plan_other.get("engram_tables_dir") == os.path.abspath(other_eng)
+          and r_chk.stdout.strip() == os.path.realpath(eng_dir), str(plan_other.get("engram_tables_dir")))
+
+    # Reusing the ONE saved engram_tables_dir across all 4 unified hubs
+    for mid, tag, graft_sub in (
+        ("bline-mini", "1b70", "Engram-L18-Coda-V3"),
+        ("cascade3", "2b70", "Engram-L1-V3"),
+        ("muse-glimmer", "2b70", "Engram-L1-Graft-V3"),
+        ("nemochonk", "4b70", "Engram-L1-Graft-V3"),
+    ):
+        r = run_cli(clid, ["install", mid, "--with", "drafter,vision,engram", "--dry-run", "--json"], uenv(tag))
+        pl = json.loads(r.stdout) if r.returncode == 0 else {}
+        check("shared engram_tables_dir auto-wired into %s launch cmd" % mid,
+              r.returncode == 0
+              and (graft_sub + "/*") in (pl.get("includes") or [])
+              and ("--engram-tables %s" % os.path.realpath(eng_dir)) in (pl.get("launch_cmd") or "")
+              and "build/bline-server" in (pl.get("launch_cmd") or ""),
+              str(pl.get("launch_cmd")))
+
+    # 5. Deduplication (--tier QAT-g256 --with qat,drafter,kvqsa) + invalid args exit 2
+    r = run_cli(clid, ["install", "muse-glimmer", "--tier", "QAT-g256", "--with", "qat,drafter,kvqsa", "--dry-run", "--json"], uenv("2b70"))
+    pl_m = json.loads(r.stdout) if r.returncode == 0 else {}
+    check("muse-glimmer deduplicates QAT-g256/* and emits --drafter-model + --qsa-model",
+          r.returncode == 0 and pl_m.get("includes") == ["QAT-g256/*", "DBlaze-P8/*", "KVQSA-13Global/*"]
+          and "--drafter-model" in pl_m.get("launch_cmd", "") and "--qsa-model" in pl_m.get("launch_cmd", ""),
+          str(pl_m.get("includes")))
+
+    check("unknown --tier exits 2",
+          run_cli(clid, ["install", "bline-mini", "--tier", "NO-SUCH-TIER", "--dry-run"], uenv("1b70")).returncode == 2)
+    check("unknown --with add-on exits 2",
+          run_cli(clid, ["install", "bline-mini", "--with", "bogus", "--dry-run"], uenv("1b70")).returncode == 2)
+    check("--with none,drafter exits 2",
+          run_cli(clid, ["install", "bline-mini", "--with", "none,drafter", "--dry-run"], uenv("1b70")).returncode == 2)
+    check("set-engram-dir rejects newline injection (exit 2)",
+          run_cli(clid, ["set-engram-dir", "/tmp/good\n/tmp/evil"], uenv("1b70")).returncode == 2)
+
+    # 6. Non-TTY without --yes exits 2 (hf stub untouched), --yes invokes exact hf download argv
+    check("non-TTY unified install without --yes exits 2",
+          run_cli(clid, ["install", "bline-mini", "--with", "selfspec,vision"], uenv("1b580")).returncode == 2
+          and calls(hf_log) == [])
+    r = run_cli(clid, ["install", "bline-mini", "--tier", "B580-12GB-IQ2_S-128K",
+                       "--with", "selfspec,vision", "--yes"], uenv("1b580"))
+    want_hf = ["download", "nxtlvltech/B-Line-Mini-Inkling-2-Mini",
+               "--include", "B580-12GB-IQ2_S-128K/*",
+               "--include", "SelfSpec-1Loop-LoRA/*",
+               "--include", "Vision-Q8/*",
+               "--local-dir", os.path.join(models, "bline-mini")]
+    check("unified install --yes executes exact hf download --include argv and prints bline-server",
+          r.returncode == 0 and calls(hf_log) == [want_hf]
+          and "build/bline-server" in r.stdout and "--selfspec-model" in r.stdout and "--vision-model" in r.stdout,
+          "%d %s" % (r.returncode, str(calls(hf_log)) + r.stdout[-250:]))
+
+    # 6b. dory2 unified hub: auto picks Q8_0 on 1x B580 (12 GB), falls back to W4_G32-Q8 on 1x B570 (10 GB),
+    #     handles --tier auto, case-normalized tier id, and auto-wires --engram-tables + --engram-graft
+    r = run_cli(clid, ["info", "dory2", "--json"], uenv("1b580"))
+    dory_info = json.loads(r.stdout) if r.returncode == 0 else {}
+    check("models info dory2 --json recommends Q8_0 on 1x B580 (12 GB)",
+          r.returncode == 0 and dory_info.get("recommended_tier") == "Q8_0" and dory_info.get("recommended_tier_tp") == 1,
+          str(dory_info.get("recommended_tier")))
+    r_b570 = run_cli(clid, ["info", "dory2", "--json"], uenv("1b570"))
+    dory_b570 = json.loads(r_b570.stdout) if r_b570.returncode == 0 else {}
+    check("models info dory2 --json falls back to W4_G32-Q8 on 1x B570 (10 GB)",
+          r_b570.returncode == 0 and dory_b570.get("recommended_tier") == "W4_G32-Q8" and dory_b570.get("recommended_tier_tp") == 1,
+          str(dory_b570.get("recommended_tier")))
+    open(hf_log, "w").close()
+    r_auto = run_cli(clid, ["install", "dory2", "--tier", "auto", "--yes"], uenv("1b580"))
+    want_dory_auto = ["download", "nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line",
+                      "--include", "Q8_0/*",
+                      "--local-dir", os.path.join(models, "dory2-4b")]
+    check("dory2 unified install --tier auto --yes on 1x B580 downloads Q8_0",
+          r_auto.returncode == 0 and calls(hf_log) == [want_dory_auto] and "build/bline-server" in r_auto.stdout,
+          "%d %s" % (r_auto.returncode, str(calls(hf_log)) + r_auto.stdout[-250:]))
+    open(hf_log, "w").close()
+    r = run_cli(clid, ["install", "dory2", "--tier", "w4_g32-q8", "--with", "engram", "--yes"], uenv("1b580"))
+    want_dory_hf = ["download", "nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line",
+                    "--include", "W4_G32-Q8/*",
+                    "--include", "Engram-L1/*",
+                    "--local-dir", os.path.join(models, "dory2-4b")]
+    check("dory2 unified install --tier w4_g32-q8 --with engram --yes executes exact hf argv & wires --engram-tables",
+          r.returncode == 0 and calls(hf_log) == [want_dory_hf]
+          and "--engram-graft" in r.stdout
+          and ("--engram-tables %s" % os.path.realpath(eng_dir)) in r.stdout,
+          "%d %s" % (r.returncode, str(calls(hf_log)) + r.stdout[-250:]))
+
+    # 7. models info --json on unified hub exposes recommended_tier with zero local paths
+    r = run_cli(clid, ["info", "cascade3", "--json"], uenv("1b50"))
+    info_j = json.loads(r.stdout) if r.returncode == 0 else {}
+    check("models info cascade3 --json recommends B50-16GB-IQ3_S on 1x B50",
+          r.returncode == 0 and info_j.get("recommended_tier") == "B50-16GB-IQ3_S" and info_j.get("recommended_tier_tp") == 1,
+          str(info_j.get("recommended_tier")))
+
 def main():
     missing = [rel for rel in REQUIRED if not os.path.exists(os.path.join(REPO, rel))]
     for rel in missing:
@@ -499,6 +679,7 @@ def main():
         section3(entries)
         section4(entries)
         section5()
+        section6_unified(entries)
     finally:
         cleanup()
     print("%d checks, %d failures" % (checks, len(failures)))

@@ -3,7 +3,7 @@
 Runs Qwen4-35B-A3B at about **284 tokens per second** and Muse-Glimmer 1.5 30B at about **105 to 125** on one Arc Pro B70, as a
 normal Windows program: no WSL, no Docker. It has an OpenAI-compatible API and reads images.
 
-This is an unofficial Windows port of [B-Line](https://github.com/nxtlvlyt/b-line) 1.5.2 by nxtlvltech, which is built on
+This is an unofficial Windows port of [B-Line](https://github.com/nxtlvlyt/b-line) 1.5.4 by nxtlvltech, which is built on
 [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon. Neither they nor Intel made or endorse it. For Linux, other models or
 more than one card, use the original B-Line.
 

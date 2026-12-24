@@ -60,8 +60,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <limits>
 #include <vector>
 
+#include "xenithium/core/media_span.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::model {
@@ -485,6 +487,7 @@ class KvSpillIndex {
  public:
   struct Entry {
     std::vector<int32_t> hist;  // the tokens behind the state (the parked sequence's prompt and its reply)
+    std::vector<core::MediaSpan> media_spans;  // content-hashed media spans within [0, pos)
     int64_t pos = 0;            // the position a new request continues from
     int tier = -1;              // the sequence's YaRN tier (a prefix is only reused in its own tier)
     uint64_t kv_key = 0;        // the slot's KV page image on disk (0: the slot kept its pages)
@@ -545,12 +548,20 @@ class KvSpillIndex {
   }
 
   // Whether a request with prompt T may continue from record e (match()'s rule for one record): its tier, e.pos >=
-  // min_tokens, e.pos < |T| (one token is left, whose row gives the first output) and T's first e.pos tokens are the
-  // tokens behind the state.
-  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens) {
+  // min_tokens, e.pos < |T| (one token is left, whose row gives the first output) and T's first e.pos tokens match the
+  // tokens behind the state (including content-hashed media spans when present, never splitting mid-image).
+  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens,
+                        int64_t vocab, const std::vector<core::MediaSpan> &T_spans) {
     if (tier >= 0 && e.tier != tier) return false;
     if (e.pos < min_tokens || e.pos >= static_cast<int64_t>(T.size()) || e.pos > static_cast<int64_t>(e.hist.size())) return false;
-    return std::equal(T.begin(), T.begin() + static_cast<std::ptrdiff_t>(e.pos), e.hist.begin());
+    if (core::pos_inside_media_span(T_spans, e.pos) || core::pos_inside_media_span(e.media_spans, e.pos)) return false;
+    static const std::vector<int32_t> kEmpty;
+    return core::media_lcp2(T, T_spans, e.hist.data(), e.hist.size(), kEmpty, e.media_spans, vocab) >= e.pos;
+  }
+
+  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens) {
+    static const std::vector<core::MediaSpan> kEmptySpans;
+    return continues(e, T, tier, min_tokens, std::numeric_limits<int64_t>::max(), kEmptySpans);
   }
 
   // The record to continue T from: one whose state stands at a position the prompt agrees with (its first e.pos tokens
@@ -558,22 +569,36 @@ class KvSpillIndex {
   // such record wins; a tie goes to the most recently used. -1 = none.
   // A record whose position the prompt diverges from is not usable at a shorter position: the state on disk is the one
   // at e.pos, not one at an earlier row of it.
-  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens) const {
+  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens,
+            int64_t vocab, const std::vector<core::MediaSpan> &T_spans) const {
     int best = -1;
     int64_t best_r = 0;
     uint64_t best_tick = 0;
     for (size_t i = 0; i < ent_.size(); ++i) {
       const Entry &e = ent_[i];
-      if (!continues(e, T, tier, min_tokens)) continue;  // another tier, too short, or the prompt diverges before e.pos
+      if (!continues(e, T, tier, min_tokens, vocab, T_spans)) continue;  // another tier, too short, or diverges before e.pos
       if (best < 0 || e.pos > best_r || (e.pos == best_r && e.tick > best_tick)) best = static_cast<int>(i), best_r = e.pos, best_tick = e.tick;
     }
     return best;
   }
 
-  // Already on disk: the same tokens behind the same position (an eviction of a slot whose record was written earlier).
-  bool holds(const std::vector<int32_t> &hist, int64_t pos) const {
-    for (const Entry &e : ent_)
-      if (e.pos == pos && e.hist == hist) return true;
+  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens) const {
+    static const std::vector<core::MediaSpan> kEmptySpans;
+    return match(T, tier, min_tokens, std::numeric_limits<int64_t>::max(), kEmptySpans);
+  }
+
+  // Already on disk: the same tokens (and media content hashes) behind the same position.
+  bool holds(const std::vector<int32_t> &hist, int64_t pos,
+             const std::vector<core::MediaSpan> &media_spans = {},
+             int64_t vocab = std::numeric_limits<int64_t>::max()) const {
+    if (pos < 0 || pos > static_cast<int64_t>(hist.size())) return false;
+    const std::vector<core::MediaSpan> clipped = core::clip_media_spans(media_spans, pos);
+    static const std::vector<int32_t> kEmpty;
+    for (const Entry &e : ent_) {
+      if (e.pos != pos || e.hist.size() < static_cast<size_t>(pos)) continue;
+      if (core::clip_media_spans(e.media_spans, pos) != clipped) continue;
+      if (core::media_lcp2(hist, clipped, e.hist.data(), e.hist.size(), kEmpty, e.media_spans, vocab) >= pos) return true;
+    }
     return false;
   }
 
@@ -615,8 +640,12 @@ class KvSpillIndex {
   // flusher thread) and write_index_file() writes it: tmp + fsync + rename + directory fsync.
   std::vector<uint8_t> serialize_index(uint64_t model_tag) const {
     std::vector<uint8_t> buf;
+    bool has_media = false;
     size_t need = 32;
-    for (const Entry &e : ent_) need += 72 + e.hist.size() * sizeof(int32_t);
+    for (const Entry &e : ent_) {
+      if (!e.media_spans.empty()) has_media = true;
+      need += 80 + e.hist.size() * sizeof(int32_t) + e.media_spans.size() * 28;
+    }
     buf.reserve(need + 4);
     auto push = [&](const void *p, size_t n) {
       const auto *b = static_cast<const uint8_t *>(p);
@@ -628,7 +657,7 @@ class KvSpillIndex {
     auto push_i32 = [&](int32_t v) { push(&v, sizeof(v)); };
 
     const uint32_t magic = 0x58534958u;  // "XSIX"
-    const uint32_t ver = 1;
+    const uint32_t ver = has_media ? 2u : 1u;
     push_u32(magic);
     push_u32(ver);
     push_u64(model_tag);
@@ -643,6 +672,15 @@ class KvSpillIndex {
       push_u64(e.tick);
       push_u64(static_cast<uint64_t>(e.hist.size()));
       if (!e.hist.empty()) push(e.hist.data(), e.hist.size() * sizeof(int32_t));
+      if (ver >= 2u) {
+        push_u64(static_cast<uint64_t>(e.media_spans.size()));
+        for (const core::MediaSpan &ms : e.media_spans) {
+          push_i64(ms.pos);
+          push_i32(ms.count);
+          push_u64(ms.hash_lo);
+          push_u64(ms.hash_hi);
+        }
+      }
     }
     return buf;
   }
@@ -782,7 +820,7 @@ class KvSpillIndex {
     uint32_t magic = 0, ver = 0;
     uint64_t tag = 0, count = 0;
     if (!pull(&magic, 4) || !pull(&ver, 4) || !pull(&tag, 8) || !pull(&count, 8)) return LoadResult::kCorrupt;
-    if (magic != 0x58534958u || ver != 1) return LoadResult::kCorrupt;
+    if (magic != 0x58534958u || (ver != 1u && ver != 2u)) return LoadResult::kCorrupt;
 
     uint32_t want_crc = 0;
     std::memcpy(&want_crc, buf.data() + buf.size() - 4, 4);
@@ -803,6 +841,17 @@ class KvSpillIndex {
       e.tier = tier;
       e.hist.resize(static_cast<size_t>(hlen));
       if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return LoadResult::kCorrupt;
+      if (ver >= 2u) {
+        uint64_t n_spans = 0;
+        if (!pull(&n_spans, 8) || n_spans > 65536u) return LoadResult::kCorrupt;
+        e.media_spans.resize(static_cast<size_t>(n_spans));
+        for (uint64_t s = 0; s < n_spans; ++s) {
+          core::MediaSpan &ms = e.media_spans[static_cast<size_t>(s)];
+          if (!pull(&ms.pos, 8) || !pull(&ms.count, 4) || !pull(&ms.hash_lo, 8) || !pull(&ms.hash_hi, 8))
+            return LoadResult::kCorrupt;
+        }
+        if (!core::media_spans_valid(e.media_spans, static_cast<int64_t>(e.hist.size()))) return LoadResult::kCorrupt;
+      }
       total_bytes += e.bytes;
       if (e.tick > max_tick) max_tick = e.tick;
       e.id = ++id_;  // ids are this index's own, not part of the file

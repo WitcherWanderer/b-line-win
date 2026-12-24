@@ -47,17 +47,7 @@ class MuseQsaMultiCompactPagesK;
 class MuseQsaCommitBatchCopyK;
 class MuseQsaCommitBatchPoolK;
 
-// Monotone IEEE-754 non-negative float -> 8-bit bucket [0..255]:
-//   sv <= 0.03125 (0x3D000000) -> 0
-//   0.03125 .. 1984.0          -> 16 mantissa sub-bins per octave (6.25% width)
-//   sv >= 1984.0               -> 255
-inline uint32_t score_bin8(float sv) {
-  const float s = sycl::fmax(0.0f, sv);
-  const uint32_t u = sycl::bit_cast<uint32_t>(s);
-  if (u <= 0x3D000000u) return 0u;
-  const uint32_t d = (u - 0x3D000000u) >> 19;
-  return (d > 255u) ? 255u : d;
-}
+// Uses shared 10-bit histogram & deterministic FP32 cutoff helpers from kvqsa_select.hpp.
 
 std::string resolve_qsa_file(const std::string &path) {
   namespace fs = std::filesystem;
@@ -121,7 +111,7 @@ MuseKvQsa::~MuseKvQsa() {
     if (cd.plan_masks) sycl::free(cd.plan_masks, q);
     if (cd.page_used) sycl::free(cd.page_used, q);
     if (cd.global_hist) sycl::free(cd.global_hist, q);
-    if (cd.thresh_meta) sycl::free(cd.thresh_meta, q);
+    if (cd.thresh_cut) sycl::free(cd.thresh_cut, q);
     if (cd.k_stage_ptrs) sycl::free(cd.k_stage_ptrs, q);
     if (cd.k_ring_ptrs) sycl::free(cd.k_ring_ptrs, q);
     if (cd.k_blk_ptrs) sycl::free(cd.k_blk_ptrs, q);
@@ -146,8 +136,11 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
   st->rows_max_ = std::max(rows_max, kMaxDecodeRows);
   st->max_blocks_ = (static_cast<int>((max_ctx + kBlockSize - 1) / kBlockSize) + 2 + 15) & ~15;
   st->max_pages_ = (static_cast<int>((max_ctx + kPageSize - 1) / kPageSize) + 2 + 15) & ~15;
-  st->top_k_ = std::clamp(top_k_blocks, 64, 2048);
-  st->min_sparse_pos_ = std::max<int64_t>(min_sparse_pos, static_cast<int64_t>(st->top_k_ + 1) * kBlockSize);
+  st->sink_pages_ = parse_qsa_pin_pages(std::getenv("XEN_MUSE_QSA_SINK_PAGES"), kQsaDefaultSinkPages, 16);
+  st->recent_pages_ = parse_qsa_pin_pages(std::getenv("XEN_MUSE_QSA_RECENT_PAGES"), kQsaDefaultRecentPages, 64);
+  st->top_k_ = std::clamp(top_k_blocks, 64, kQsaMaxTopKBlocks);
+  const int pinned_blocks = (st->sink_pages_ + st->recent_pages_) * (kPageSize / kBlockSize);
+  st->min_sparse_pos_ = std::max<int64_t>(min_sparse_pos, static_cast<int64_t>(st->top_k_ + pinned_blocks + 1) * kBlockSize);
 
   st->layer_to_global_.assign(static_cast<size_t>(cfg.layers), -1);
   for (int l = 0; l < cfg.layers; ++l) {
@@ -266,8 +259,8 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
     cd.plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(kMaxSegments), vram_c);
     cd.plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(kMaxDecodeRows) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
-    cd.global_hist = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxDecodeRows) * 256ull, vram_c);
-    cd.thresh_meta = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxDecodeRows) * 3ull, vram_c);
+    cd.global_hist = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxDecodeRows) * kQsaHistBins, vram_c);
+    cd.thresh_cut = alloc_dev<float>(q, static_cast<size_t>(kMaxDecodeRows), vram_c);
     cd.k_stage_ptrs = alloc_dev<float *>(q, static_cast<size_t>(st->n_global_), vram_c);
     cd.k_ring_ptrs = alloc_dev<float *>(q, static_cast<size_t>(st->n_global_), vram_c);
     cd.k_blk_ptrs = alloc_dev<sycl::half *>(q, static_cast<size_t>(st->n_global_), vram_c);
@@ -401,11 +394,13 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   uint16_t *plan_masks = cd.plan_masks;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
-  uint32_t *thresh_meta = cd.thresh_meta;
+  float *thresh_cut = cd.thresh_cut;
   const float eps = eps_;
   const int max_b = max_blocks_;
   const int max_p = max_pages_;
   const int top_k = top_k_;
+  const int sink_p = sink_pages_;
+  const int recent_p = recent_pages_;
   const int min_sp = static_cast<int>(min_sparse_pos_);
   const int n_blks_wg = (cnt + 15) / 16;
 
@@ -450,9 +445,9 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           }
         }
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-        const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-        if (pos0 >= min_sp && n_prior > top_k) {
-          for (int i = gid; i < cnt * 256; i += prep_tot) global_hist[i] = 0u;
+        const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+        if (pos0 >= min_sp && pr.n_cand > top_k) {
+          for (int i = gid; i < cnt * kQsaHistBins; i += prep_tot) global_hist[i] = 0u;
           const int n_total_pages = sycl::min((pos0 + cnt + kPageSize - 1) / kPageSize, max_p);
           for (int p = gid; p < n_blks_wg * n_total_pages; p += prep_tot) {
             const int blk = p / n_total_pages;
@@ -503,18 +498,17 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   constexpr int kTotalSgs = kScoreWgs * (kScoreWgThreads / 32);
   if (cnt == 1) {
     q.submit([&](sycl::handler &h) {
-      sycl::local_accessor<uint32_t, 1> wg_hist(256, h);
+      sycl::local_accessor<uint32_t, 1> wg_hist(kQsaHistBins, h);  // 4 KiB SLM
       h.parallel_for<MuseQsaScoreBlocks1K>(
           sycl::nd_range<1>(kScoreWgs * kScoreWgThreads, kScoreWgThreads),
           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int pos0 = pos_word_d[0];
             const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-            const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-            if (pos0 < min_sp || n_prior <= top_k) return;
+            const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+            if (pos0 < min_sp || pr.n_cand <= top_k) return;
 
             const int lid = static_cast<int>(it.get_local_id(0));
-            wg_hist[lid] = 0u;
-            wg_hist[lid + 128] = 0u;
+            for (int idx = lid; idx < kQsaHistBins; idx += kScoreWgThreads) wg_hist[idx] = 0u;
             sycl::group_barrier(it.get_group());
 
             const int sg_id = static_cast<int>(it.get_group(0)) * 4 + (lid >> 5);
@@ -532,7 +526,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
             q20 = static_cast<float>(qp2[0]); q21 = static_cast<float>(qp2[1]); q22 = static_cast<float>(qp2[2]); q23 = static_cast<float>(qp2[3]);
             q30 = static_cast<float>(qp3[0]); q31 = static_cast<float>(qp3[1]); q32 = static_cast<float>(qp3[2]); q33 = static_cast<float>(qp3[3]);
 
-            for (int b = sg_id; b < n_prior; b += kTotalSgs) {
+            for (int b = pr.b_lo + sg_id; b < pr.b_hi; b += kTotalSgs) {
               const sycl::half *kb = k_blk_slot + static_cast<size_t>(b) * kDim + lane * 4;
               const float k0 = static_cast<float>(kb[0]);
               const float k1 = static_cast<float>(kb[1]);
@@ -545,14 +539,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
               if (lane == 0) {
                 const float sc = sycl::fmax(0.0f, d0) + sycl::fmax(0.0f, d1) + sycl::fmax(0.0f, d2) + sycl::fmax(0.0f, d3);
                 scores[b] = sc;
-                const uint32_t bin = score_bin8(sc);
+                const uint32_t bin = qsa_score_bin(sc);
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                  sycl::access::address_space::local_space>(wg_hist[bin])
                     .fetch_add(1u);
               }
             }
             sycl::group_barrier(it.get_group());
-            for (int idx = lid; idx < 256; idx += kScoreWgThreads) {
+            for (int idx = lid; idx < kQsaHistBins; idx += kScoreWgThreads) {
               const uint32_t c = wg_hist[idx];
               if (c != 0u) {
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
@@ -583,9 +577,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           const int pos0 = pos_word_d[0];
           const int sp_raw = pos0 / kPageSize;
           const int seam_page = sp_raw < max_p ? sp_raw : max_p;
-          const int np_raw = seam_page * (kPageSize / kBlockSize);
-          const int n_prior = np_raw < max_b ? np_raw : max_b;
-          if (pos0 < min_sp || n_prior <= top_k) return;
+          const int sk = sink_p > 0 ? (sink_p < seam_page ? sink_p : seam_page) : 0;
+          const int rc_raw = recent_p > 0 ? (seam_page - recent_p) : seam_page;
+          const int rc = rc_raw < sk ? sk : rc_raw;
+          const int b_lo = (sk * 16) < max_b ? (sk * 16) : max_b;
+          const int b_hi_raw = (rc * 16) < max_b ? (rc * 16) : max_b;
+          const int b_hi = b_hi_raw < b_lo ? b_lo : b_hi_raw;
+          const int n_cand = b_hi - b_lo;
+          if (pos0 < min_sp || n_cand <= top_k) return;
 
           const int r_base = static_cast<int>(it.get_group(0)) * 16;
           const int rem_r = cnt - r_base;
@@ -613,14 +612,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           const uint32_t *kbase = reinterpret_cast<const uint32_t *>(k_blk_slot);
           const esimd::simd<uint32_t, NB> idx(0, 1);
           const int b_start = (static_cast<int>(it.get_group(1)) * T + tid) * NB;
-          for (int b0 = b_start; b0 < n_prior; b0 += kBStride) {
+          for (int b0 = b_lo + b_start; b0 < b_hi; b0 += kBStride) {
             esimd::simd<uint32_t, (D / 2) * NB> bk;
 #pragma unroll
             for (int kk = 0; kk < D / KS; ++kk) {
               bk.template select<8 * NB, 1>(kk * 8 * NB) =
                   esimd::load_2d<uint32_t, 8, NB, 1, true, false>(kbase, D * 2 - 1, max_b - 1, D * 2 - 1, kk * 8, b0);
             }
-            const int rem = (n_prior - b0) < NB ? (n_prior - b0) : NB;
+            const int rem = (b_hi - b0) < NB ? (b_hi - b0) : NB;
             for (int t = 0; t < mt; ++t) {
               esimd::simd<float, 8 * NB> acc(0.0f);
 #pragma unroll
@@ -651,20 +650,20 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           }
         });
 
-    // 3b. Parallel 8-way-padded SLM histogram over scores[cnt, n_prior] across all 32 Xe cores
+    // 3b. Parallel 4-way-padded 10-bit SLM histogram over middle candidate blocks [b_lo, b_hi)
     constexpr int kHistWgsPerRow = 16;
     constexpr int kHistThreads = 256;
     constexpr int kHistStride = kHistWgsPerRow * kHistThreads;
-    constexpr int kWays = 8;
+    constexpr int kWays = 4;
     q.submit([&](sycl::handler &h) {
-      sycl::local_accessor<uint32_t, 1> wg_hist(256 * kWays, h);  // 8 KiB SLM
+      sycl::local_accessor<uint32_t, 1> wg_hist(kQsaHistBins * kWays, h);  // 16 KiB SLM
       h.parallel_for<MuseQsaHistNK>(
           sycl::nd_range<1>(static_cast<size_t>(cnt) * kHistStride, kHistThreads),
           [=](sycl::nd_item<1> it) {
             const int pos0 = pos_word_d[0];
             const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-            const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-            if (pos0 < min_sp || n_prior <= top_k) return;
+            const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+            if (pos0 < min_sp || pr.n_cand <= top_k) return;
 
             const int wg = static_cast<int>(it.get_group(0));
             const int r = wg / kHistWgsPerRow;
@@ -672,30 +671,32 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
             const int tid = (wg % kHistWgsPerRow) * kHistThreads + lid;
             const int way = lid & (kWays - 1);
 
-            for (int i = lid; i < 256 * kWays; i += kHistThreads) wg_hist[i] = 0u;
+            for (int i = lid; i < kQsaHistBins * kWays; i += kHistThreads) wg_hist[i] = 0u;
             sycl::group_barrier(it.get_group());
 
             const float *rsc = scores + static_cast<size_t>(r) * max_b;
-            for (int b = tid; b < n_prior; b += kHistStride) {
-              const uint32_t bin = score_bin8(rsc[b]);
+            for (int b = pr.b_lo + tid; b < pr.b_hi; b += kHistStride) {
+              const uint32_t bin = qsa_score_bin(rsc[b]);
               sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                sycl::access::address_space::local_space>(wg_hist[static_cast<int>(bin) * kWays + way])
                   .fetch_add(1u);
             }
             sycl::group_barrier(it.get_group());
 
-            uint32_t sum = 0u;
-            for (int w = 0; w < kWays; ++w) sum += wg_hist[lid * kWays + w];
-            if (sum != 0u) {
-              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                               sycl::access::address_space::global_space>(global_hist[static_cast<size_t>(r) * 256ull + lid])
-                  .fetch_add(sum);
+            for (int bin = lid; bin < kQsaHistBins; bin += kHistThreads) {
+              uint32_t sum = 0u;
+              for (int w = 0; w < kWays; ++w) sum += wg_hist[bin * kWays + w];
+              if (sum != 0u) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(global_hist[static_cast<size_t>(r) * kQsaHistBins + bin])
+                    .fetch_add(sum);
+              }
             }
           });
     });
   }
 
-  // 4. Tiny O(256) threshold finder per row (1 WG per row, single thread scan over global_hist[r*256])
+  // 4. Tiny O(1024) deterministic FP32 cutoff finder per row (zero tie-break atomics in PackMasksK)
   q.parallel_for<MuseQsaFindThreshK>(
       sycl::nd_range<1>(static_cast<size_t>(cnt) * 32, 32),
       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -703,27 +704,13 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
         const int r = static_cast<int>(it.get_group(0));
         const int pos0 = pos_word_d[0];
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-        const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-        if (pos0 < min_sp || n_prior <= top_k) return;
-        const uint32_t *rh = global_hist + static_cast<size_t>(r) * 256ull;
-        uint32_t cum = 0u;
-        uint32_t th = 0u;
-        uint32_t tie_budget = 0u;
-        for (int bin = 255; bin >= 0; --bin) {
-          const uint32_t c = rh[bin];
-          if (cum + c >= static_cast<uint32_t>(top_k)) {
-            th = static_cast<uint32_t>(bin);
-            tie_budget = static_cast<uint32_t>(top_k) - cum;
-            break;
-          }
-          cum += c;
-        }
-        thresh_meta[r * 3 + 0] = th;
-        thresh_meta[r * 3 + 1] = tie_budget;
-        thresh_meta[r * 3 + 2] = 0u;
+        const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+        if (pos0 < min_sp || pr.n_cand <= top_k) return;
+        const uint32_t *rh = global_hist + static_cast<size_t>(r) * kQsaHistBins;
+        thresh_cut[r] = qsa_hist_cutoff(rh, top_k);
       });
 
-  // 5. Fully parallel 32-Xe-core page bitmask packing (32 WGs x 256 threads = 8,192 threads per row)
+  // 5. Fully parallel 32-Xe-core deterministic page bitmask packing + sink/recent pinning
   constexpr int kPackWgsPerRow = 32;
   constexpr int kPackThreads = 256;
   constexpr int kPackStride = kPackWgsPerRow * kPackThreads;
@@ -735,34 +722,28 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
         const int tid = (wg % kPackWgsPerRow) * kPackThreads + static_cast<int>(it.get_local_id(0));
         const int pos0 = pos_word_d[0];
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-        const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
+        const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
         const int n_total_pages = sycl::min((pos0 + cnt + kPageSize - 1) / kPageSize, max_p);
         const int blk = r / 16;
         uint16_t *rmask = plan_masks + static_cast<size_t>(r) * max_p;
 
-        if (pos0 < min_sp || n_prior <= top_k) {
+        if (pos0 < min_sp || pr.n_cand <= top_k) {
           for (int p = tid; p < n_total_pages; p += kPackStride) rmask[p] = 0xFFFFu;
           return;
         }
 
         const float *rsc = scores + static_cast<size_t>(r) * max_b;
-        const uint32_t th = thresh_meta[r * 3 + 0];
-        const uint32_t tie_budget = thresh_meta[r * 3 + 1];
-        uint32_t *tie_ctr = thresh_meta + r * 3 + 2;
+        const float cut_f = thresh_cut[r];
 
         for (int p = tid; p < seam_page; p += kPackStride) {
           uint16_t m = 0u;
-          const int b0 = p * 16;
-          for (int o = 0; o < 16; ++o) {
-            const uint32_t b8 = score_bin8(rsc[b0 + o]);
-            bool keep = (b8 > th);
-            if (!keep && b8 == th) {
-              const uint32_t tk = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                                   sycl::access::address_space::global_space>(*tie_ctr)
-                                      .fetch_add(1u);
-              keep = (tk < tie_budget);
+          if (p < pr.sink_end || p >= pr.recent_beg) {
+            m = 0xFFFFu;
+          } else {
+            const int b0 = p * 16;
+            for (int o = 0; o < 16; ++o) {
+              if (rsc[b0 + o] >= cut_f) m |= static_cast<uint16_t>(1u << o);
             }
-            if (keep) m |= static_cast<uint16_t>(1u << o);
           }
           rmask[p] = m;
           if (m != 0u) {
@@ -791,11 +772,11 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           const int lid = static_cast<int>(it.get_local_id(0));
           const int pos0 = pos_word_d[0];
           const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-          const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
+          const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
           const int n_total_pages = sycl::min((pos0 + cnt + kPageSize - 1) / kPageSize, max_p);
           int32_t *dst_pages = plan_pages + static_cast<size_t>(blk) * max_p;
 
-          if (pos0 < min_sp || n_prior <= top_k) {
+          if (pos0 < min_sp || pr.n_cand <= top_k) {
             for (int p = lid; p < n_total_pages; p += 256) dst_pages[p] = p;
             if (lid == 0) plan_counts[blk] = n_total_pages;
             return;
@@ -860,12 +841,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
   uint16_t *plan_masks = cd.plan_masks;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
-  uint32_t *thresh_meta = cd.thresh_meta;
+  float *thresh_cut = cd.thresh_cut;
   const float eps = eps_;
   const int num_slots = num_slots_;
   const int max_b = max_blocks_;
   const int max_p = max_pages_;
   const int top_k = top_k_;
+  const int sink_p = sink_pages_;
+  const int recent_p = recent_pages_;
   const int min_sp = static_cast<int>(min_sparse_pos_);
 
   // 1. Batched [Q0..Q3 | K] projection across all n_segs * seg_m rows in one XMX BF16 GEMM
@@ -918,9 +901,11 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
           }
         }
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-        const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-        if (pos0 >= min_sp && n_prior > top_k) {
-          for (int idx = row_tid; idx < 256; idx += kRowThreads) global_hist[static_cast<size_t>(r) * 256ull + idx] = 0u;
+        const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+        if (pos0 >= min_sp && pr.n_cand > top_k) {
+          for (int idx = row_tid; idx < kQsaHistBins; idx += kRowThreads) {
+            global_hist[static_cast<size_t>(r) * kQsaHistBins + idx] = 0u;
+          }
           const int n_total_pages = sycl::min((pos0 + seg_m + kPageSize - 1) / kPageSize, max_p);
           const int seg_tid = j * kRowThreads + row_tid;
           const int seg_tot = seg_m * kRowThreads;
@@ -995,9 +980,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
           if (slot < 0 || slot >= num_slots) return;
           const int sp_raw = pos0 / kPageSize;
           const int seam_page = sp_raw < max_p ? sp_raw : max_p;
-          const int np_raw = seam_page * (kPageSize / kBlockSize);
-          const int n_prior = np_raw < max_b ? np_raw : max_b;
-          if (pos0 < min_sp || n_prior <= top_k) return;
+          const int sk = sink_p > 0 ? (sink_p < seam_page ? sink_p : seam_page) : 0;
+          const int rc_raw = recent_p > 0 ? (seam_page - recent_p) : seam_page;
+          const int rc = rc_raw < sk ? sk : rc_raw;
+          const int b_lo = (sk * 16) < max_b ? (sk * 16) : max_b;
+          const int b_hi_raw = (rc * 16) < max_b ? (rc * 16) : max_b;
+          const int b_hi = b_hi_raw < b_lo ? b_lo : b_hi_raw;
+          const int n_cand = b_hi - b_lo;
+          if (pos0 < min_sp || n_cand <= top_k) return;
 
           const int r_base = s * seg_m;
           const int n = seg_m;
@@ -1024,14 +1014,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
               k_blk_all + static_cast<size_t>(slot) * static_cast<size_t>(max_b) * D);
           const esimd::simd<uint32_t, NB> idx(0, 1);
           const int b_start = (static_cast<int>(it.get_group(1)) * T + tid) * NB;
-          for (int b0 = b_start; b0 < n_prior; b0 += b_stride) {
+          for (int b0 = b_lo + b_start; b0 < b_hi; b0 += b_stride) {
             esimd::simd<uint32_t, (D / 2) * NB> bk;
 #pragma unroll
             for (int kk = 0; kk < D / KS; ++kk) {
               bk.template select<8 * NB, 1>(kk * 8 * NB) =
                   esimd::load_2d<uint32_t, 8, NB, 1, true, false>(kbase, D * 2 - 1, max_b - 1, D * 2 - 1, kk * 8, b0);
             }
-            const int rem = (n_prior - b0) < NB ? (n_prior - b0) : NB;
+            const int rem = (b_hi - b0) < NB ? (b_hi - b0) : NB;
             for (int t = 0; t < mt; ++t) {
               esimd::simd<float, 8 * NB> acc(0.0f);
 #pragma unroll
@@ -1063,14 +1053,14 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
         });
   }
 
-  // 3b. Parallel 8-way-padded SLM histogram over scores[r, n_prior(s)]
+  // 3b. Parallel 4-way-padded 10-bit SLM histogram over middle candidate blocks [b_lo, b_hi)
   {
     const int hist_wgs_per_row = std::min(16, std::max(4, 256 / cnt));
     constexpr int kHistThreads = 256;
     const int hist_stride = hist_wgs_per_row * kHistThreads;
-    constexpr int kWays = 8;
+    constexpr int kWays = 4;
     q.submit([&](sycl::handler &h) {
-      sycl::local_accessor<uint32_t, 1> wg_hist(256 * kWays, h);
+      sycl::local_accessor<uint32_t, 1> wg_hist(kQsaHistBins * kWays, h);  // 16 KiB SLM
       h.parallel_for<MuseQsaMultiHistNK>(
           sycl::nd_range<1>(static_cast<size_t>(cnt) * hist_stride, kHistThreads),
           [=](sycl::nd_item<1> it) {
@@ -1081,37 +1071,39 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
             const int pos0 = srec[kernels::kSegPos];
             const int slot = srec[kernels::kSegSlot];
             const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-            const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-            if (slot < 0 || slot >= num_slots || pos0 < min_sp || n_prior <= top_k) return;
+            const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+            if (slot < 0 || slot >= num_slots || pos0 < min_sp || pr.n_cand <= top_k) return;
 
             const int lid = static_cast<int>(it.get_local_id(0));
             const int tid = (wg % hist_wgs_per_row) * kHistThreads + lid;
             const int way = lid & (kWays - 1);
 
-            for (int i = lid; i < 256 * kWays; i += kHistThreads) wg_hist[i] = 0u;
+            for (int i = lid; i < kQsaHistBins * kWays; i += kHistThreads) wg_hist[i] = 0u;
             sycl::group_barrier(it.get_group());
 
             const float *rsc = scores + static_cast<size_t>(r) * max_b;
-            for (int b = tid; b < n_prior; b += hist_stride) {
-              const uint32_t bin = score_bin8(rsc[b]);
+            for (int b = pr.b_lo + tid; b < pr.b_hi; b += hist_stride) {
+              const uint32_t bin = qsa_score_bin(rsc[b]);
               sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                sycl::access::address_space::local_space>(wg_hist[static_cast<int>(bin) * kWays + way])
                   .fetch_add(1u);
             }
             sycl::group_barrier(it.get_group());
 
-            uint32_t sum = 0u;
-            for (int w = 0; w < kWays; ++w) sum += wg_hist[lid * kWays + w];
-            if (sum != 0u) {
-              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                               sycl::access::address_space::global_space>(global_hist[static_cast<size_t>(r) * 256ull + lid])
-                  .fetch_add(sum);
+            for (int bin = lid; bin < kQsaHistBins; bin += kHistThreads) {
+              uint32_t sum = 0u;
+              for (int w = 0; w < kWays; ++w) sum += wg_hist[bin * kWays + w];
+              if (sum != 0u) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(global_hist[static_cast<size_t>(r) * kQsaHistBins + bin])
+                    .fetch_add(sum);
+              }
             }
           });
     });
   }
 
-  // 4. O(256) threshold finder per row
+  // 4. O(1024) deterministic FP32 cutoff finder per row
   q.parallel_for<MuseQsaMultiFindThreshK>(
       sycl::nd_range<1>(static_cast<size_t>(cnt) * 32, 32),
       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -1122,27 +1114,13 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
         const int pos0 = srec[kernels::kSegPos];
         const int slot = srec[kernels::kSegSlot];
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-        const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
-        if (slot < 0 || slot >= num_slots || pos0 < min_sp || n_prior <= top_k) return;
-        const uint32_t *rh = global_hist + static_cast<size_t>(r) * 256ull;
-        uint32_t cum = 0u;
-        uint32_t th = 0u;
-        uint32_t tie_budget = 0u;
-        for (int bin = 255; bin >= 0; --bin) {
-          const uint32_t c = rh[bin];
-          if (cum + c >= static_cast<uint32_t>(top_k)) {
-            th = static_cast<uint32_t>(bin);
-            tie_budget = static_cast<uint32_t>(top_k) - cum;
-            break;
-          }
-          cum += c;
-        }
-        thresh_meta[r * 3 + 0] = th;
-        thresh_meta[r * 3 + 1] = tie_budget;
-        thresh_meta[r * 3 + 2] = 0u;
+        const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
+        if (slot < 0 || slot >= num_slots || pos0 < min_sp || pr.n_cand <= top_k) return;
+        const uint32_t *rh = global_hist + static_cast<size_t>(r) * kQsaHistBins;
+        thresh_cut[r] = qsa_hist_cutoff(rh, top_k);
       });
 
-  // 5. Parallel page bitmask packing per row + per-segment union page_used
+  // 5. Parallel deterministic page bitmask packing per row + sink/recent pinning + per-segment union page_used
   {
     const int pack_wgs_per_row = std::min(32, std::max(8, 256 / cnt));
     constexpr int kPackThreads = 256;
@@ -1159,33 +1137,27 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
           const int slot = srec[kernels::kSegSlot];
           if (slot < 0 || slot >= num_slots) return;
           const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-          const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
+          const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
           const int n_total_pages = sycl::min((pos0 + seg_m + kPageSize - 1) / kPageSize, max_p);
           uint16_t *rmask = plan_masks + static_cast<size_t>(r) * max_p;
 
-          if (pos0 < min_sp || n_prior <= top_k) {
+          if (pos0 < min_sp || pr.n_cand <= top_k) {
             for (int p = tid; p < n_total_pages; p += pack_stride) rmask[p] = 0xFFFFu;
             return;
           }
 
           const float *rsc = scores + static_cast<size_t>(r) * max_b;
-          const uint32_t th = thresh_meta[r * 3 + 0];
-          const uint32_t tie_budget = thresh_meta[r * 3 + 1];
-          uint32_t *tie_ctr = thresh_meta + r * 3 + 2;
+          const float cut_f = thresh_cut[r];
 
           for (int p = tid; p < seam_page; p += pack_stride) {
             uint16_t m = 0u;
-            const int b0 = p * 16;
-            for (int o = 0; o < 16; ++o) {
-              const uint32_t b8 = score_bin8(rsc[b0 + o]);
-              bool keep = (b8 > th);
-              if (!keep && b8 == th) {
-                const uint32_t tk = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                                     sycl::access::address_space::global_space>(*tie_ctr)
-                                        .fetch_add(1u);
-                keep = (tk < tie_budget);
+            if (p < pr.sink_end || p >= pr.recent_beg) {
+              m = 0xFFFFu;
+            } else {
+              const int b0 = p * 16;
+              for (int o = 0; o < 16; ++o) {
+                if (rsc[b0 + o] >= cut_f) m |= static_cast<uint16_t>(1u << o);
               }
-              if (keep) m |= static_cast<uint16_t>(1u << o);
             }
             rmask[p] = m;
             if (m != 0u) {
@@ -1221,10 +1193,10 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
             return;
           }
           const int seam_page = sycl::min(pos0 / kPageSize, max_p);
-          const int n_prior = sycl::min(seam_page * (kPageSize / kBlockSize), max_b);
+          const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
           const int n_total_pages = sycl::min((pos0 + seg_m + kPageSize - 1) / kPageSize, max_p);
 
-          if (pos0 < min_sp || n_prior <= top_k) {
+          if (pos0 < min_sp || pr.n_cand <= top_k) {
             for (int p = lid; p < n_total_pages; p += 256) dst_pages[p] = p;
             if (lid == 0) plan_counts[s] = n_total_pages;
             return;

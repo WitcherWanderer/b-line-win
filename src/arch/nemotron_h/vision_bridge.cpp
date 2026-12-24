@@ -132,6 +132,7 @@ struct PostVisionThreadPool {
 namespace {
 
 constexpr const char *kDefaultBridgeFile = "cascade3_inkling_vision_graft_v1.safetensors";
+constexpr const char *kDory2BridgeFile = "dory2_ds41_vision_graft_v1.safetensors";
 
 inline float bf16_to_f32(uint16_t b) {
   uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -392,6 +393,38 @@ std::string resolve_cascade3_vision_bridge_file(const std::string &model_dir, co
                            "); pass --vision-bridge <path> or place it under <model_dir>/vision-graft/");
 }
 
+std::string resolve_dory2_vision_bridge_file(const std::string &model_dir, const std::string &bridge_opt) {
+  namespace fs = std::filesystem;
+  auto try_path = [](const fs::path &p, std::string &out) -> bool {
+    if (exists_regular(p)) { out = p.string(); return true; }
+    const fs::path f = p / kDory2BridgeFile;
+    if (exists_regular(f)) { out = f.string(); return true; }
+    return false;
+  };
+  std::string found;
+  if (!bridge_opt.empty()) {
+    if (try_path(fs::path(bridge_opt), found)) return found;
+    throw std::runtime_error("dory2 --vision-bridge not found: " + bridge_opt +
+                             " (expected " + std::string(kDory2BridgeFile) + ")");
+  }
+  const fs::path md(model_dir);
+  const std::vector<fs::path> candidates = {
+      md / "vision-graft" / kDory2BridgeFile,
+      md / "vision-bridge" / kDory2BridgeFile,
+      md / "Vision-Graft" / kDory2BridgeFile,
+      md / kDory2BridgeFile,
+      md.parent_path() / "Vision-Graft" / kDory2BridgeFile,
+      md.parent_path() / "dory2-vision-graft" / kDory2BridgeFile,
+      md.parent_path() / "dory2-vision-bridge" / kDory2BridgeFile,
+  };
+  for (const auto &c : candidates) {
+    if (exists_regular(c)) return c.string();
+  }
+  throw std::runtime_error("dory2 --vision requires Dory2PostVisionGraft checkpoint (" +
+                           std::string(kDory2BridgeFile) +
+                           "); pass --vision-bridge <path> or place it under <model_dir>/Vision-Graft/");
+}
+
 void make_2d_sincos(int ht, int wt, int pos_dim, std::vector<float> &out) {
   if (ht <= 0 || wt <= 0 || pos_dim <= 0 || (pos_dim % 4) != 0)
     throw std::invalid_argument("vision_bridge: invalid make_2d_sincos dimensions");
@@ -431,7 +464,11 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
   const auto t0 = std::chrono::steady_clock::now();
 
   fs::path st_path(path);
-  if (fs::is_directory(st_path)) st_path /= kDefaultBridgeFile;
+  if (fs::is_directory(st_path)) {
+    if (exists_regular(st_path / kDefaultBridgeFile)) st_path /= kDefaultBridgeFile;
+    else if (exists_regular(st_path / kDory2BridgeFile)) st_path /= kDory2BridgeFile;
+    else st_path /= kDefaultBridgeFile;
+  }
   if (!exists_regular(st_path))
     throw std::runtime_error("vision_bridge: cannot open safetensors file: " + st_path.string());
 
@@ -449,10 +486,11 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     if (!json::parse(ss.str(), jv) || !jv.is_object())
       throw std::runtime_error("vision_bridge: invalid config.json next to " + st_path.string());
     if (const auto *arch = jv.get("architecture")) {
-      if (!arch->is_string() || arch->str != "Cascade3PostVisionGraft") {
+      if (!arch->is_string() ||
+          (arch->str != "Cascade3PostVisionGraft" && arch->str != "Dory2PostVisionGraft")) {
         throw std::runtime_error("vision_bridge: unsupported architecture '" +
                                  (arch->is_string() ? arch->str : std::string("<non-string>")) +
-                                 "' (expected 'Cascade3PostVisionGraft')");
+                                 "' (expected 'Cascade3PostVisionGraft' or 'Dory2PostVisionGraft')");
       }
     }
     auto get_int = [&](const char *k, int &dst, bool *seen = nullptr) {
@@ -469,9 +507,14 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     get_int("vis_ff", cfg_.vis_ff);
     get_int("d_model", cfg_.d_model);
     get_int("d_ca", cfg_.d_ca);
+    get_int("d_dec", cfg_.d_dec);
     get_int("n_heads", cfg_.n_heads, &have_cfg_n_heads);
     get_int("d_ff", cfg_.d_ff);
     get_int("pos_dim", cfg_.pos_dim);
+    get_int("prompt_ctx_tokens", cfg_.prompt_ctx_tokens);
+    if (cfg_.prompt_ctx_tokens < 1) cfg_.prompt_ctx_tokens = 1;
+    get_int("vit_downsample_r", cfg_.vit_downsample_r);
+    if (cfg_.vit_downsample_r < 1) cfg_.vit_downsample_r = 1;
     if (const auto *f = jv.get("eps"); f && f->is_number()) cfg_.eps = static_cast<float>(f->num);
     if (const auto *f = jv.get("image_token_id"); f && f->is_number())
       cfg_.image_token_id = static_cast<int32_t>(f->num);
@@ -484,10 +527,17 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
   std::unordered_map<std::string, TensorRec> hdr;
   parse_safetensors_header(in, file_size, data_off, hdr);
 
-  if (hdr.find("vis_in_proj.weight") == hdr.end() || hdr.find("blocks.0.q_proj.weight") == hdr.end()) {
+  const bool is_v3 =
+      hdr.find("h_in_proj.weight") != hdr.end() &&
+      hdr.find("blocks.0.sa_qkv.weight") != hdr.end() &&
+      hdr.find("blocks.0.ca_q.weight") != hdr.end();
+  const bool is_v12 = hdr.find("blocks.0.q_proj.weight") != hdr.end();
+  if (hdr.find("vis_in_proj.weight") == hdr.end() || (!is_v3 && !is_v12)) {
     throw std::runtime_error("vision_bridge: checkpoint is not Cascade3PostVisionGraft "
-                             "(missing vis_in_proj.weight or blocks.0.q_proj.weight)");
+                             "(missing vis_in_proj.weight or V1/V2 blocks.0.q_proj.weight / "
+                             "V3 h_in_proj.weight + blocks.0.{sa_qkv,ca_q}.weight)");
   }
+  cfg_.causal_self_attn = is_v3;
 
   const auto &vin = hdr.at("vis_in_proj.weight");
   if (vin.shape.size() != 2) throw std::runtime_error("vision_bridge: vis_in_proj.weight must be 2D");
@@ -497,10 +547,19 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
   if (auto it = hdr.find("pos_proj.weight"); it != hdr.end() && it->second.shape.size() == 2) {
     cfg_.pos_dim = static_cast<int>(it->second.shape[1]);
   }
-  const auto &bq0 = hdr.at("blocks.0.q_proj.weight");
-  if (bq0.shape.size() != 2) throw std::runtime_error("vision_bridge: blocks.0.q_proj.weight must be 2D");
-  cfg_.d_ca = static_cast<int>(bq0.shape[0]);
-  cfg_.d_model = static_cast<int>(bq0.shape[1]);
+  if (is_v3) {
+    const auto &hin = hdr.at("h_in_proj.weight");
+    if (hin.shape.size() != 2) throw std::runtime_error("vision_bridge: h_in_proj.weight must be 2D");
+    cfg_.d_dec = static_cast<int>(hin.shape[0]);
+    cfg_.d_ca = cfg_.d_dec;
+    cfg_.d_model = static_cast<int>(hin.shape[1]);
+  } else {
+    const auto &bq0 = hdr.at("blocks.0.q_proj.weight");
+    if (bq0.shape.size() != 2) throw std::runtime_error("vision_bridge: blocks.0.q_proj.weight must be 2D");
+    cfg_.d_ca = static_cast<int>(bq0.shape[0]);
+    cfg_.d_dec = cfg_.d_ca;
+    cfg_.d_model = static_cast<int>(bq0.shape[1]);
+  }
 
   if (auto it = hdr.find("blocks.0.ff_gate.weight"); it != hdr.end() && it->second.shape.size() == 2) {
     cfg_.d_ff = static_cast<int>(it->second.shape[0]);
@@ -514,7 +573,8 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     ++detected_vis_layers;
   }
   int detected_n_layers = 0;
-  while (hdr.find("blocks." + std::to_string(detected_n_layers) + ".q_proj.weight") != hdr.end()) {
+  const char *blk_probe = is_v3 ? ".ca_q.weight" : ".q_proj.weight";
+  while (hdr.find("blocks." + std::to_string(detected_n_layers) + blk_probe) != hdr.end()) {
     ++detected_n_layers;
   }
   if (have_cfg_vis_layers && cfg_.vis_layers != detected_vis_layers)
@@ -528,7 +588,7 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
   if (!have_cfg_n_heads && (cfg_.d_ca % cfg_.n_heads) != 0) cfg_.n_heads = 1;
 
   if (cfg_.in_dim <= 0 || cfg_.d_vis <= 0 || cfg_.d_model <= 0 || cfg_.d_ca <= 0 ||
-      cfg_.d_ff <= 0 || cfg_.pos_dim <= 0 || (cfg_.pos_dim % 4) != 0 ||
+      cfg_.d_dec <= 0 || cfg_.d_ff <= 0 || cfg_.pos_dim <= 0 || (cfg_.pos_dim % 4) != 0 ||
       cfg_.vis_layers < 0 || cfg_.n_layers <= 0 ||
       cfg_.vis_heads <= 0 || (cfg_.d_vis % cfg_.vis_heads) != 0 ||
       cfg_.n_heads <= 0 || (cfg_.d_ca % cfg_.n_heads) != 0 ||
@@ -561,20 +621,45 @@ Cascade3PostVisionGraft::Cascade3PostVisionGraft(const std::string &path, int th
     load(p + "down_proj.weight", {cfg_.d_vis, cfg_.vis_ff}, L.down_proj);
   }
 
-  blocks_.resize(static_cast<size_t>(cfg_.n_layers));
-  for (int b = 0; b < cfg_.n_layers; ++b) {
-    const std::string p = "blocks." + std::to_string(b) + ".";
-    auto &B = blocks_[static_cast<size_t>(b)];
-    load(p + "q_norm.weight", {cfg_.d_model}, B.q_norm);
-    load(p + "kv_norm.weight", {cfg_.d_vis}, B.kv_norm);
-    load(p + "q_proj.weight", {cfg_.d_ca, cfg_.d_model}, B.q_proj);
-    load(p + "k_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.k_proj);
-    load(p + "v_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.v_proj);
-    load(p + "o_proj.weight", {cfg_.d_model, cfg_.d_ca}, B.o_proj);
-    load(p + "ff_norm.weight", {cfg_.d_model}, B.ff_norm);
-    load(p + "ff_gate.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_gate);
-    load(p + "ff_up.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_up);
-    load(p + "ff_down.weight", {cfg_.d_model, cfg_.d_ff}, B.ff_down);
+  if (is_v3) {
+    load("h_in_norm.weight", {cfg_.d_model}, h_in_norm_);
+    load("h_in_proj.weight", {cfg_.d_dec, cfg_.d_model}, h_in_proj_);
+    dec_blocks_.resize(static_cast<size_t>(cfg_.n_layers));
+    for (int b = 0; b < cfg_.n_layers; ++b) {
+      const std::string p = "blocks." + std::to_string(b) + ".";
+      auto &B = dec_blocks_[static_cast<size_t>(b)];
+      load(p + "sa_norm.weight", {cfg_.d_dec}, B.sa_norm);
+      load(p + "sa_qkv.weight", {3 * cfg_.d_dec, cfg_.d_dec}, B.sa_qkv);
+      load(p + "sa_proj.weight", {cfg_.d_dec, cfg_.d_dec}, B.sa_proj);
+      load(p + "ca_q_norm.weight", {cfg_.d_dec}, B.ca_q_norm);
+      load(p + "ca_kv_norm.weight", {cfg_.d_vis}, B.ca_kv_norm);
+      load(p + "ca_q.weight", {cfg_.d_dec, cfg_.d_dec}, B.ca_q);
+      load(p + "ca_k.weight", {cfg_.d_dec, cfg_.d_vis}, B.ca_k);
+      load(p + "ca_v.weight", {cfg_.d_dec, cfg_.d_vis}, B.ca_v);
+      load(p + "ca_o.weight", {cfg_.d_dec, cfg_.d_dec}, B.ca_o);
+      load(p + "ff_norm.weight", {cfg_.d_dec}, B.ff_norm);
+      load(p + "ff_gate.weight", {cfg_.d_ff, cfg_.d_dec}, B.ff_gate);
+      load(p + "ff_up.weight", {cfg_.d_ff, cfg_.d_dec}, B.ff_up);
+      load(p + "ff_down.weight", {cfg_.d_dec, cfg_.d_ff}, B.ff_down);
+    }
+    load("h_out_norm.weight", {cfg_.d_dec}, h_out_norm_);
+    load("h_out_proj.weight", {cfg_.d_model, cfg_.d_dec}, h_out_proj_);
+  } else {
+    blocks_.resize(static_cast<size_t>(cfg_.n_layers));
+    for (int b = 0; b < cfg_.n_layers; ++b) {
+      const std::string p = "blocks." + std::to_string(b) + ".";
+      auto &B = blocks_[static_cast<size_t>(b)];
+      load(p + "q_norm.weight", {cfg_.d_model}, B.q_norm);
+      load(p + "kv_norm.weight", {cfg_.d_vis}, B.kv_norm);
+      load(p + "q_proj.weight", {cfg_.d_ca, cfg_.d_model}, B.q_proj);
+      load(p + "k_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.k_proj);
+      load(p + "v_proj.weight", {cfg_.d_ca, cfg_.d_vis}, B.v_proj);
+      load(p + "o_proj.weight", {cfg_.d_model, cfg_.d_ca}, B.o_proj);
+      load(p + "ff_norm.weight", {cfg_.d_model}, B.ff_norm);
+      load(p + "ff_gate.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_gate);
+      load(p + "ff_up.weight", {cfg_.d_ff, cfg_.d_model}, B.ff_up);
+      load(p + "ff_down.weight", {cfg_.d_model, cfg_.d_ff}, B.ff_down);
+    }
   }
 
   if (threads_ > 1) pool_ = std::make_unique<PostVisionThreadPool>(threads_);
@@ -709,10 +794,17 @@ void Cascade3PostVisionGraft::encode_visual_kv(const uint16_t *vis_feats_bf16, i
   std::vector<float> k_raw(static_cast<size_t>(nv) * cfg_.d_ca);
   std::vector<float> v_raw(static_cast<size_t>(nv) * cfg_.d_ca);
   for (int b = 0; b < cfg_.n_layers; ++b) {
-    const auto &B = blocks_[static_cast<size_t>(b)];
-    rmsnorm_rows_bf16(vh.data(), B.kv_norm.data(), nv, Dv, cfg_.eps, xn.data(), pool);
-    linear_rows_bf16(xn.data(), B.k_proj.data(), nv, cfg_.d_ca, Dv, k_raw.data(), pool);
-    linear_rows_bf16(xn.data(), B.v_proj.data(), nv, cfg_.d_ca, Dv, v_raw.data(), pool);
+    if (cfg_.causal_self_attn) {
+      const auto &B = dec_blocks_[static_cast<size_t>(b)];
+      rmsnorm_rows_bf16(vh.data(), B.ca_kv_norm.data(), nv, Dv, cfg_.eps, xn.data(), pool);
+      linear_rows_bf16(xn.data(), B.ca_k.data(), nv, cfg_.d_ca, Dv, k_raw.data(), pool);
+      linear_rows_bf16(xn.data(), B.ca_v.data(), nv, cfg_.d_ca, Dv, v_raw.data(), pool);
+    } else {
+      const auto &B = blocks_[static_cast<size_t>(b)];
+      rmsnorm_rows_bf16(vh.data(), B.kv_norm.data(), nv, Dv, cfg_.eps, xn.data(), pool);
+      linear_rows_bf16(xn.data(), B.k_proj.data(), nv, cfg_.d_ca, Dv, k_raw.data(), pool);
+      linear_rows_bf16(xn.data(), B.v_proj.data(), nv, cfg_.d_ca, Dv, v_raw.data(), pool);
+    }
 
     auto &kb = out_kv.layer_k[static_cast<size_t>(b)];
     auto &vb = out_kv.layer_v[static_cast<size_t>(b)];
@@ -733,7 +825,8 @@ void Cascade3PostVisionGraft::encode_visual_kv(const uint16_t *vis_feats_bf16, i
 
 void Cascade3PostVisionGraft::forward_from_kv(const uint16_t *h_norm_bf16, int rows,
                                               const std::vector<const CachedVisualKV *> &kv_list,
-                                              uint16_t *out_bf16) const {
+                                              uint16_t *out_bf16,
+                                              PostVisionSaCache *sa_cache) const {
   if (rows <= 0) return;
   if (!h_norm_bf16 || !out_bf16)
     throw std::invalid_argument("vision_bridge: null pointer in forward_from_kv");
@@ -758,6 +851,215 @@ void Cascade3PostVisionGraft::forward_from_kv(const uint16_t *h_norm_bf16, int r
       throw std::invalid_argument("vision_bridge: invalid or mismatched CachedVisualKV in forward_from_kv");
     }
     nv_tot += kv->nv;
+  }
+
+  if (cfg_.causal_self_attn) {
+    const int Dc = cfg_.d_dec;
+    int past_len = 0;
+    if (sa_cache != nullptr) {
+      if (sa_cache->layer_k.empty()) {
+        sa_cache->n_layers = cfg_.n_layers;
+        sa_cache->n_heads = Hca;
+        sa_cache->head_dim = Hd;
+        sa_cache->len = 0;
+        sa_cache->layer_k.assign(static_cast<size_t>(cfg_.n_layers), {});
+        sa_cache->layer_v.assign(static_cast<size_t>(cfg_.n_layers), {});
+      } else {
+        const size_t expected_elems = static_cast<size_t>(sa_cache->len) * static_cast<size_t>(Dc);
+        if (sa_cache->n_layers != cfg_.n_layers || sa_cache->n_heads != Hca ||
+            sa_cache->head_dim != Hd || sa_cache->len < 0 ||
+            static_cast<int>(sa_cache->layer_k.size()) != cfg_.n_layers ||
+            static_cast<int>(sa_cache->layer_v.size()) != cfg_.n_layers) {
+          throw std::invalid_argument("vision_bridge: mismatched PostVisionSaCache metadata");
+        }
+        for (int b = 0; b < cfg_.n_layers; ++b) {
+          if (sa_cache->layer_k[static_cast<size_t>(b)].size() != expected_elems ||
+              sa_cache->layer_v[static_cast<size_t>(b)].size() != expected_elems) {
+            throw std::invalid_argument("vision_bridge: corrupted PostVisionSaCache buffer length");
+          }
+        }
+        past_len = sa_cache->len;
+      }
+    }
+
+    const int total_sa = past_len + rows;
+    struct SaCacheRollbackGuard {
+      PostVisionSaCache *c = nullptr;
+      int orig_len = 0;
+      bool armed = false;
+      ~SaCacheRollbackGuard() {
+        if (armed && c) {
+          const size_t keep = static_cast<size_t>(orig_len) *
+                              static_cast<size_t>(c->n_heads) * static_cast<size_t>(c->head_dim);
+          c->len = orig_len;
+          for (auto &k : c->layer_k) if (k.size() > keep) k.resize(keep);
+          for (auto &v : c->layer_v) if (v.size() > keep) v.resize(keep);
+        }
+      }
+    } cache_guard{sa_cache, past_len, sa_cache != nullptr};
+
+    // 1. Bottleneck input projection: h_norm (BF16) -> RMSNorm -> Linear(2688->d_dec) -> FP32 z
+    std::vector<float> h_in(static_cast<size_t>(rows) * D);
+    for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = bf16_to_f32(h_norm_bf16[i]);
+
+    std::vector<float> hn(static_cast<size_t>(rows) * D);
+    rmsnorm_rows_bf16(h_in.data(), h_in_norm_.data(), rows, D, cfg_.eps, hn.data(), pool);
+    std::vector<float> z(static_cast<size_t>(rows) * Dc);
+    linear_rows_bf16(hn.data(), h_in_proj_.data(), rows, Dc, D, z.data(), pool);
+
+    std::vector<float> z_bf16(static_cast<size_t>(rows) * Dc);
+    std::vector<float> zn(static_cast<size_t>(rows) * Dc);
+    std::vector<float> qkv(static_cast<size_t>(rows) * 3 * Dc);
+    std::vector<float> sa_ctx(static_cast<size_t>(rows) * Dc);
+    std::vector<float> q_ca(static_cast<size_t>(rows) * Dc);
+    std::vector<float> ca_ctx(static_cast<size_t>(rows) * Dc);
+    std::vector<float> step_delta(static_cast<size_t>(rows) * Dc);
+    std::vector<float> sw(static_cast<size_t>(rows) * cfg_.d_ff);
+    std::vector<float> local_k;
+    std::vector<float> local_v;
+    if (sa_cache == nullptr) {
+      local_k.resize(static_cast<size_t>(rows) * Dc);
+      local_v.resize(static_cast<size_t>(rows) * Dc);
+    }
+
+    for (int b = 0; b < cfg_.n_layers; ++b) {
+      const auto &B = dec_blocks_[static_cast<size_t>(b)];
+
+      // 2a. Causal Self-Attention over answer sequence (w/ optional per-slot KV cache)
+      for (size_t i = 0; i < z.size(); ++i) z_bf16[i] = round_bf16(z[i]);
+      rmsnorm_rows_bf16(z_bf16.data(), B.sa_norm.data(), rows, Dc, cfg_.eps, zn.data(), pool);
+      linear_rows_bf16(zn.data(), B.sa_qkv.data(), rows, 3 * Dc, Dc, qkv.data(), pool);
+
+      float *k_buf = nullptr;
+      float *v_buf = nullptr;
+      if (sa_cache != nullptr) {
+        auto &kb = sa_cache->layer_k[static_cast<size_t>(b)];
+        auto &vb = sa_cache->layer_v[static_cast<size_t>(b)];
+        kb.resize(static_cast<size_t>(total_sa) * Dc);
+        vb.resize(static_cast<size_t>(total_sa) * Dc);
+        k_buf = kb.data();
+        v_buf = vb.data();
+      } else {
+        k_buf = local_k.data();
+        v_buf = local_v.data();
+      }
+      for (int r = 0; r < rows; ++r) {
+        const float *row_qkv = qkv.data() + static_cast<size_t>(r) * 3 * Dc;
+        std::memcpy(k_buf + static_cast<size_t>(past_len + r) * Dc, row_qkv + Dc, static_cast<size_t>(Dc) * sizeof(float));
+        std::memcpy(v_buf + static_cast<size_t>(past_len + r) * Dc, row_qkv + 2 * Dc, static_cast<size_t>(Dc) * sizeof(float));
+      }
+
+      auto sa_work = [&](int rh0, int rh1) {
+        std::vector<float> sc(static_cast<size_t>(total_sa));
+        std::vector<float> acc(static_cast<size_t>(Hd));
+        for (int rh = rh0; rh < rh1; ++rh) {
+          const int r = rh / Hca;
+          const int h = rh % Hca;
+          const int attend_len = past_len + r + 1;
+          const float *qr = qkv.data() + static_cast<size_t>(r) * 3 * Dc + static_cast<size_t>(h) * Hd;
+          float smax = -std::numeric_limits<float>::infinity();
+          for (int j = 0; j < attend_len; ++j) {
+            const float *kj = k_buf + static_cast<size_t>(j) * Dc + static_cast<size_t>(h) * Hd;
+            const float s = dot_f32(qr, kj, Hd) * scale;
+            sc[static_cast<size_t>(j)] = s;
+            if (s > smax) smax = s;
+          }
+          float ssum = 0.0f;
+          for (int j = 0; j < attend_len; ++j) {
+            const float e = std::exp(sc[static_cast<size_t>(j)] - smax);
+            sc[static_cast<size_t>(j)] = e;
+            ssum += e;
+          }
+          const float inv_sum = 1.0f / std::max(ssum, 1e-12f);
+          std::fill(acc.begin(), acc.end(), 0.0f);
+          for (int j = 0; j < attend_len; ++j) {
+            const float pr = sc[static_cast<size_t>(j)] * inv_sum;
+            const float *vj = v_buf + static_cast<size_t>(j) * Dc + static_cast<size_t>(h) * Hd;
+            for (int d = 0; d < Hd; ++d) acc[static_cast<size_t>(d)] += pr * vj[d];
+          }
+          float *dst = sa_ctx.data() + static_cast<size_t>(r) * Dc + static_cast<size_t>(h) * Hd;
+          for (int d = 0; d < Hd; ++d) dst[d] = round_bf16(acc[static_cast<size_t>(d)]);
+        }
+      };
+      if (pool && rows * Hca >= 4) pool->parallel_for(rows * Hca, sa_work);
+      else sa_work(0, rows * Hca);
+
+      linear_rows_bf16(sa_ctx.data(), B.sa_proj.data(), rows, Dc, Dc, step_delta.data(), pool);
+      for (size_t i = 0; i < z.size(); ++i) z[i] += step_delta[i];
+
+      // 2b. Visual Cross-Attention to precomputed 2D spatial patch K/V
+      for (size_t i = 0; i < z.size(); ++i) z_bf16[i] = round_bf16(z[i]);
+      rmsnorm_rows_bf16(z_bf16.data(), B.ca_q_norm.data(), rows, Dc, cfg_.eps, zn.data(), pool);
+      linear_rows_bf16(zn.data(), B.ca_q.data(), rows, Dc, Dc, q_ca.data(), pool);
+
+      auto ca_work = [&](int rh0, int rh1) {
+        std::vector<float> sc(static_cast<size_t>(nv_tot));
+        std::vector<float> acc(static_cast<size_t>(Hd));
+        for (int rh = rh0; rh < rh1; ++rh) {
+          const int r = rh / Hca;
+          const int h = rh % Hca;
+          const float *qr = q_ca.data() + static_cast<size_t>(r) * Dc + static_cast<size_t>(h) * Hd;
+          float smax = -std::numeric_limits<float>::infinity();
+          int off = 0;
+          for (const CachedVisualKV *kv : kv_list) {
+            const float *kh = kv->layer_k[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kv->nv * Hd;
+            for (int j = 0; j < kv->nv; ++j) {
+              const float *kj = kh + static_cast<size_t>(j) * Hd;
+              const float s = dot_f32(qr, kj, Hd) * scale;
+              sc[static_cast<size_t>(off + j)] = s;
+              if (s > smax) smax = s;
+            }
+            off += kv->nv;
+          }
+          float ssum = 0.0f;
+          for (int j = 0; j < nv_tot; ++j) {
+            const float e = std::exp(sc[static_cast<size_t>(j)] - smax);
+            sc[static_cast<size_t>(j)] = e;
+            ssum += e;
+          }
+          const float inv_sum = 1.0f / std::max(ssum, 1e-12f);
+          std::fill(acc.begin(), acc.end(), 0.0f);
+          off = 0;
+          for (const CachedVisualKV *kv : kv_list) {
+            const float *vh_ptr = kv->layer_v[static_cast<size_t>(b)].data() + static_cast<size_t>(h) * kv->nv * Hd;
+            for (int j = 0; j < kv->nv; ++j) {
+              const float pr = sc[static_cast<size_t>(off + j)] * inv_sum;
+              const float *vj = vh_ptr + static_cast<size_t>(j) * Hd;
+              for (int d = 0; d < Hd; ++d) acc[static_cast<size_t>(d)] += pr * vj[d];
+            }
+            off += kv->nv;
+          }
+          float *dst = ca_ctx.data() + static_cast<size_t>(r) * Dc + static_cast<size_t>(h) * Hd;
+          for (int d = 0; d < Hd; ++d) dst[d] = round_bf16(acc[static_cast<size_t>(d)]);
+        }
+      };
+      if (pool && rows * Hca >= 4) pool->parallel_for(rows * Hca, ca_work);
+      else ca_work(0, rows * Hca);
+
+      linear_rows_bf16(ca_ctx.data(), B.ca_o.data(), rows, Dc, Dc, step_delta.data(), pool);
+      for (size_t i = 0; i < z.size(); ++i) z[i] += step_delta[i];
+
+      // 2c. SwiGLU FFN in bottleneck d_dec
+      for (size_t i = 0; i < z.size(); ++i) z_bf16[i] = round_bf16(z[i]);
+      rmsnorm_rows_bf16(z_bf16.data(), B.ff_norm.data(), rows, Dc, cfg_.eps, zn.data(), pool);
+      swiglu_gate_up_bf16(zn.data(), B.ff_gate.data(), B.ff_up.data(), rows, cfg_.d_ff, Dc, sw.data(), pool);
+      linear_rows_bf16(sw.data(), B.ff_down.data(), rows, Dc, cfg_.d_ff, step_delta.data(), pool);
+      for (size_t i = 0; i < z.size(); ++i) z[i] += step_delta[i];
+    }
+
+    // 3. Output residual projection: h_norm_f32 + h_out_proj(h_out_norm(z_bf16))
+    for (size_t i = 0; i < z.size(); ++i) z_bf16[i] = round_bf16(z[i]);
+    rmsnorm_rows_bf16(z_bf16.data(), h_out_norm_.data(), rows, Dc, cfg_.eps, zn.data(), pool);
+    std::vector<float> out_delta(static_cast<size_t>(rows) * D);
+    linear_rows_bf16(zn.data(), h_out_proj_.data(), rows, D, Dc, out_delta.data(), pool);
+    for (size_t i = 0; i < h_in.size(); ++i) {
+      out_bf16[i] = f32_to_bf16_rne(h_in[i] + out_delta[i]);
+    }
+    if (sa_cache != nullptr) {
+      sa_cache->len = total_sa;
+      cache_guard.armed = false;
+    }
+    return;
   }
 
   std::vector<float> x(static_cast<size_t>(rows) * D);

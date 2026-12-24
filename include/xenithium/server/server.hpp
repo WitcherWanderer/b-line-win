@@ -93,6 +93,8 @@ class MediaHook {
   virtual int32_t vision_end() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
+  // Short identifier for the active vision encoder / config (mixed into media content hashes).
+  virtual std::string media_tag() const { return {}; }
 };
 
 // A card the model runs on, as GET /v1/models reports it (benchmarks record what they measured on).

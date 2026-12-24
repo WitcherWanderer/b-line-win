@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+//
+// Standalone parity & EPYC roofline benchmark suite for Hy4.1-flash Deliverables A & B:
+//   - Deliverable A: Hy41CpuMoePool (AVX2+FMA multi-threaded INT4-g128, k=1,4,8, async overlap)
+//                    vs FP64 scalar reference + Hy41HotRanker (HY41XRC1 save/load/checksum/Zipf capture)
+//   - Deliverable B: Multi-row (k=1,4,8) BMG ESIMD INT4-g128 + Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS
+//                    host reference & SOA-16 round-trip + opt-in live GPU parity (XEN_HY41_PERF_GPU=1)
+#include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
+#include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
+#include "nemochonk/iq_grids.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace xenithium::arch::hy41;
+
+namespace {
+
+int g_pass = 0, g_fail = 0;
+
+void check(bool cond, const char *msg) {
+  if (cond) {
+    ++g_pass;
+  } else {
+    ++g_fail;
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+  }
+}
+
+uint16_t f32_to_bf16(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+uint16_t f32_to_fp16(float f) {
+  // Exact enough for positive small test scales (0.001..0.5)
+  uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  uint32_t sign = (x >> 16) & 0x8000u;
+  int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = (x >> 13) & 0x03FFu;
+  if (exp <= 0) return static_cast<uint16_t>(sign);
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+}
+
+float max_abs_err(const std::vector<float> &a, const std::vector<float> &b) {
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+  return m;
+}
+
+struct SyntheticInt4Expert {
+  std::vector<uint32_t> gu_pk;
+  std::vector<uint16_t> gu_sc;
+  std::vector<uint32_t> dn_pk;
+  std::vector<uint16_t> dn_sc;
+};
+
+SyntheticInt4Expert make_int4_expert(std::mt19937 &rng, int H, int I, bool stress_clamp = false) {
+  SyntheticInt4Expert e;
+  e.gu_pk.resize(static_cast<size_t>(2 * I) * static_cast<size_t>(H / 8));
+  e.gu_sc.resize(static_cast<size_t>(2 * I) * static_cast<size_t>(H / 128));
+  e.dn_pk.resize(static_cast<size_t>(H) * static_cast<size_t>(I / 8));
+  e.dn_sc.resize(static_cast<size_t>(H) * static_cast<size_t>(I / 128));
+
+  std::uniform_int_distribution<uint32_t> u32d(0u, 0xFFFFFFFFu);
+  std::uniform_real_distribution<float> scd(stress_clamp ? 0.08f : 0.005f, stress_clamp ? 0.25f : 0.025f);
+  for (auto &v : e.gu_pk) v = u32d(rng);
+  for (auto &v : e.gu_sc) v = f32_to_bf16(scd(rng));
+  for (auto &v : e.dn_pk) v = u32d(rng);
+  for (auto &v : e.dn_sc) v = f32_to_bf16(scd(rng));
+  return e;
+}
+
+void test_cpu_moe_parity_and_async() {
+  std::mt19937 rng(42);
+  const int H = 512, I = 512;  // fast parity geometry (multiple of 128 & 256)
+  const float limit = 10.0f;
+  Hy41CpuMoePool pool(8);
+  std::printf("[CPU MoE] threads=%d avx2=%d\n", pool.num_threads(), pool.using_avx2() ? 1 : 0);
+
+  std::vector<SyntheticInt4Expert> exps;
+  for (int e = 0; e < 4; ++e) exps.push_back(make_int4_expert(rng, H, I, e == 3));
+
+  std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+  for (int k : {1, 4, 8}) {
+    const int total_rows = std::max(k, 8);
+    std::vector<uint16_t> lat_in(static_cast<size_t>(total_rows) * static_cast<size_t>(H));
+    for (auto &v : lat_in) v = f32_to_bf16(xd(rng));
+
+    std::vector<std::vector<int32_t>> pos(4);
+    std::vector<std::vector<float>> wts(4);
+    std::vector<Hy41CpuExpertJob> jobs(4);
+    for (int e = 0; e < 4; ++e) {
+      const int nt = (e == 0) ? k : std::max(1, k - (e % k));
+      for (int t = 0; t < nt; ++t) {
+        pos[static_cast<size_t>(e)].push_back((t + e) % total_rows);
+        wts[static_cast<size_t>(e)].push_back(0.15f + 0.1f * static_cast<float>(e));
+      }
+      jobs[static_cast<size_t>(e)] = {exps[static_cast<size_t>(e)].gu_pk.data(),
+                                      exps[static_cast<size_t>(e)].gu_sc.data(),
+                                      exps[static_cast<size_t>(e)].dn_pk.data(),
+                                      exps[static_cast<size_t>(e)].dn_sc.data(),
+                                      pos[static_cast<size_t>(e)].data(),
+                                      wts[static_cast<size_t>(e)].data(),
+                                      nt};
+    }
+
+    std::vector<float> ref(static_cast<size_t>(total_rows) * static_cast<size_t>(H));
+    std::vector<float> got_sync(ref.size());
+    std::vector<float> got_async(ref.size());
+
+    hy41_cpu_moe_int4_scalar_ref(total_rows, H, I, limit, lat_in.data(), jobs.data(), 4, ref.data(), true);
+    pool.execute(total_rows, H, I, limit, lat_in.data(), jobs.data(), 4, got_sync.data(), true);
+    pool.submit_async(total_rows, H, I, limit, lat_in.data(), jobs.data(), 4, got_async.data(), true);
+    pool.wait_async();
+
+    const float err_sync = max_abs_err(ref, got_sync);
+    const float err_async = max_abs_err(got_sync, got_async);
+    std::printf("[PASS] CPU INT4-g128 k=%d: max_err_vs_scalar=%.2e async_diff=%.2e\n", k, err_sync, err_async);
+    check(err_sync < 1e-3f, "CPU AVX2 INT4-g128 matches scalar reference (< 1e-3)");
+    check(err_async == 0.0f, "CPU async submit/wait matches sync bit-for-bit");
+  }
+}
+
+void test_hot_ranker() {
+  Hy41HotRanker ranker(41, 512);
+  // Zipf-skewed routes on layer 0: top 120 experts receive ~75% of routes
+  for (int e = 0; e < 512; ++e) {
+    const int weight = (e >= 392) ? 50 : 5;  // put hottest experts at high IDs [392..511]
+    std::vector<int32_t> ids(static_cast<size_t>(weight), e);
+    ranker.record(0, ids.data(), weight);
+  }
+  const auto pl_1x = ranker.build_placement(0, 0, 512, 120);
+  const double hit_ranked = ranker.hot_hit_rate(0, pl_1x);
+  check(pl_1x.slot_to_global[0] == 392, "hottest expert placed at VRAM slot 0");
+  check(pl_1x.local_global_to_slot[392] == 0, "O(1) local_global_to_slot maps global 392 -> slot 0");
+  check(hit_ranked > 0.70, "Zipf hot placement captures > 70% of routes in 120 VRAM slots");
+
+  const std::string tmp = "/tmp/test_hy41_ranker.xrc";
+  std::string err;
+  check(ranker.save(tmp, &err), "Hy41HotRanker::save succeeds");
+  Hy41HotRanker loaded(41, 512);
+  check(loaded.load(tmp, &err), "Hy41HotRanker::load succeeds with valid checksum");
+  check(loaded.count(0, 400) == 50ull && loaded.count(0, 10) == 5ull, "loaded counts match saved counts");
+
+  // Flip 1 byte in payload -> checksum MUST reject!
+  {
+    FILE *f = std::fopen(tmp.c_str(), "r+b");
+    if (f) {
+      std::fseek(f, 32, SEEK_SET);
+      uint8_t b = 0;
+      if (std::fread(&b, 1, 1, f) == 1) {
+        b ^= 0xFFu;
+        std::fseek(f, 32, SEEK_SET);
+        std::fwrite(&b, 1, 1, f);
+      }
+      std::fclose(f);
+    }
+  }
+  Hy41HotRanker bad(41, 512);
+  check(!bad.load(tmp, &err), "corrupted HY41XRC1 rejected by checksum");
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  std::printf("[PASS] Hy41HotRanker HY41XRC1 save/load/checksum/Zipf (hit_rate=%.1f%%)\n", hit_ranked * 100.0);
+}
+
+void test_iq_soa16_and_dequant() {
+  std::mt19937 rng(1234);
+  std::uniform_int_distribution<int> bd(0, 255);
+  const int H = 512, I = 512;
+
+  for (Hy41IqFmt fmt : {Hy41IqFmt::iq3s, Hy41IqFmt::iq2s, Hy41IqFmt::iq2xxs}) {
+    const size_t bb = hy41_iq_block_bytes(fmt);
+    const size_t h_rb = static_cast<size_t>(H / 256) * bb;
+    std::vector<uint8_t> raw(static_cast<size_t>(2 * I) * h_rb);
+    for (auto &b : raw) b = static_cast<uint8_t>(bd(rng));
+    // Set clean valid fp16 scales at offset 0 of every block so no NaN/Inf
+    const uint16_t d16 = f32_to_fp16(0.01f);
+    for (int r = 0; r < 2 * I; ++r) {
+      for (int bk = 0; bk < H / 256; ++bk) {
+        uint8_t *p = raw.data() + static_cast<size_t>(r) * h_rb + static_cast<size_t>(bk) * bb;
+        p[0] = static_cast<uint8_t>(d16 & 0xFFu);
+        p[1] = static_cast<uint8_t>(d16 >> 8);
+      }
+    }
+
+    // Check IQ3_S exact bit-parity against nemochonk::iq::dequant_iq3_s_row!
+    if (fmt == Hy41IqFmt::iq3s) {
+      std::vector<float> d1(static_cast<size_t>(H)), d2(static_cast<size_t>(H));
+      dequant_hy41_iq_row_host(raw.data(), d1.data(), H, fmt);
+      xenithium::nemochonk::iq::dequant_iq3_s_row(raw.data(), d2.data(), H);
+      check(max_abs_err(d1, d2) == 0.0f, "IQ3_S host dequant matches nemochonk::iq::dequant_iq3_s_row bit-for-bit");
+    }
+
+    // Verify SOA-16 repack preserves every single uint16 lane reversibly!
+    std::vector<uint8_t> soa(raw.size());
+    repack_hy41_iq_soa16(raw.data(), soa.data(), 1, 2 * I, H, fmt);
+    const int nb = H / 256;
+    const int n_u16 = static_cast<int>(bb / 2);
+    const auto *raw16 = reinterpret_cast<const uint16_t *>(raw.data());
+    const auto *soa16 = reinterpret_cast<const uint16_t *>(soa.data());
+    bool exact = true;
+    for (int r = 0; r < 2 * I && exact; ++r) {
+      const int nt = r / 16, lane = r % 16;
+      for (int bk = 0; bk < nb && exact; ++bk) {
+        for (int u = 0; u < n_u16; ++u) {
+          const uint16_t a = raw16[(static_cast<size_t>(r) * static_cast<size_t>(nb) + static_cast<size_t>(bk)) * static_cast<size_t>(n_u16) + static_cast<size_t>(u)];
+          const uint16_t b = soa16[((static_cast<size_t>(nt) * static_cast<size_t>(nb) + static_cast<size_t>(bk)) * static_cast<size_t>(n_u16) + static_cast<size_t>(u)) * 16u + static_cast<size_t>(lane)];
+          if (a != b) {
+            exact = false;
+            break;
+          }
+        }
+      }
+    }
+    check(exact, "SOA-16 repack lossless round-trip exact");
+  }
+  std::printf("[PASS] Wave 2 IQ3_S / IQ2_S / IQ2_XXS host dequant & SOA-16 repack verified\n");
+}
+
+void bench_epyc_cold_moe() {
+  // Real Hy4.1 dimensions: H=1536, I=1536 (3.48 MiB per expert!).
+  // Simulate 12 cold experts in a layer (typical 1x B70 with 392/512 cold before ranking, or 6 cold with ranking).
+  constexpr int H = 1536, I = 1536, N_EXP = 12;
+  std::mt19937 rng(7);
+  std::vector<SyntheticInt4Expert> exps;
+  for (int e = 0; e < N_EXP; ++e) exps.push_back(make_int4_expert(rng, H, I));
+
+  std::vector<uint16_t> lat_in(8u * H, f32_to_bf16(0.25f));
+  std::vector<float> lat_out(8u * H, 0.0f);
+  Hy41CpuMoePool pool(0);  // auto physical cores on EPYC 7713
+
+  const double bytes_per_layer = static_cast<double>(N_EXP) * 3.480 * 1024.0 * 1024.0;
+  for (int k : {1, 4, 8}) {
+    std::vector<int32_t> pos(static_cast<size_t>(k));
+    std::vector<float> wts(static_cast<size_t>(k), 0.25f);
+    for (int t = 0; t < k; ++t) pos[static_cast<size_t>(t)] = t;
+    std::vector<Hy41CpuExpertJob> jobs(N_EXP);
+    for (int e = 0; e < N_EXP; ++e) {
+      jobs[static_cast<size_t>(e)] = {exps[static_cast<size_t>(e)].gu_pk.data(),
+                                      exps[static_cast<size_t>(e)].gu_sc.data(),
+                                      exps[static_cast<size_t>(e)].dn_pk.data(),
+                                      exps[static_cast<size_t>(e)].dn_sc.data(),
+                                      pos.data(), wts.data(), k};
+    }
+    // Warmup
+    pool.execute(8, H, I, 10.0f, lat_in.data(), jobs.data(), N_EXP, lat_out.data(), true);
+    const int iters = 10;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) {
+      pool.execute(8, H, I, 10.0f, lat_in.data(), jobs.data(), N_EXP, lat_out.data(), true);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+    const double gbps = (bytes_per_layer / 1e9) / (ms / 1e3);
+    std::printf("[BENCH EPYC %dT] %d cold experts (%.1f MiB) k=%d: %.3f ms/layer (%.1f GB/s eff, 41L=%.1f ms -> %.1f tok/s roof)\n",
+                pool.num_threads(), N_EXP, bytes_per_layer / (1024.0 * 1024.0), k, ms, gbps, ms * 41.0,
+                (1000.0 * k) / (ms * 41.0));
+  }
+}
+
+void maybe_run_gpu_parity() {
+  const char *env = std::getenv("XEN_HY41_PERF_GPU");
+  if (!env || std::atoi(env) == 0) {
+    std::printf("[SKIP] Live GPU CPU==GPU ESIMD parity (set XEN_HY41_PERF_GPU=1 on Intel Arc B70)\n");
+    return;
+  }
+  sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
+  std::printf("[GPU] device=%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+  const int H = 512, I = 512;
+  std::mt19937 rng(99);
+  std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+  std::vector<uint16_t> lat_in_h(8u * H);
+  for (auto &v : lat_in_h) v = f32_to_bf16(xd(rng));
+
+  bf16 *lat_in_d = sycl::malloc_device<bf16>(lat_in_h.size(), q);
+  q.memcpy(lat_in_d, lat_in_h.data(), lat_in_h.size() * 2).wait();
+
+  // 1) INT4-g128 multi-row & batched GPU == CPU parity for k=1, 4, 8
+  auto e0 = make_int4_expert(rng, H, I);
+  uint32_t *gu_d = sycl::malloc_device<uint32_t>(e0.gu_pk.size(), q);
+  bf16 *gus_d = sycl::malloc_device<bf16>(e0.gu_sc.size(), q);
+  uint32_t *dn_d = sycl::malloc_device<uint32_t>(e0.dn_pk.size(), q);
+  bf16 *dns_d = sycl::malloc_device<bf16>(e0.dn_sc.size(), q);
+  q.memcpy(gu_d, e0.gu_pk.data(), e0.gu_pk.size() * 4);
+  q.memcpy(gus_d, e0.gu_sc.data(), e0.gu_sc.size() * 2);
+  q.memcpy(dn_d, e0.dn_pk.data(), e0.dn_pk.size() * 4);
+  q.memcpy(dns_d, e0.dn_sc.data(), e0.dn_sc.size() * 2);
+  bf16 *act_d = sycl::malloc_device<bf16>(8u * I, q);
+  float *part_d = sycl::malloc_device<float>(8u * H, q);
+  float *out_d = sycl::malloc_device<float>(8u * H, q);
+  Hy41Int4BatchedJob *j_d = sycl::malloc_device<Hy41Int4BatchedJob>(1, q);
+  q.wait();
+
+  for (int k : {1, 4, 8}) {
+    Hy41Int4BatchedJob jh{gu_d, gus_d, dn_d, dns_d, {}, {}, k, 0};
+    for (int t = 0; t < k; ++t) {
+      jh.tok_pos[t] = t;
+      jh.tok_w[t] = 0.2f + 0.05f * static_cast<float>(t);
+    }
+    q.memcpy(j_d, &jh, sizeof(jh)).wait();
+    k_hy41_moe_int4_batched_esimd(q, 8, 1, H, I, lat_in_d, j_d, 10.0f, act_d, part_d, out_d, true);
+    q.wait();
+    std::vector<float> gpu_out(8u * H), cpu_out(8u * H);
+    q.memcpy(gpu_out.data(), out_d, gpu_out.size() * 4).wait();
+    Hy41CpuExpertJob cj{e0.gu_pk.data(), e0.gu_sc.data(), e0.dn_pk.data(), e0.dn_sc.data(), jh.tok_pos, jh.tok_w, k};
+    hy41_cpu_moe_int4_scalar_ref(8, H, I, 10.0f, lat_in_h.data(), &cj, 1, cpu_out.data(), true);
+    const float err = max_abs_err(cpu_out, gpu_out);
+    std::printf("[GPU PASS] INT4-g128 batched ESIMD k=%d: CPU==GPU max_err=%.2e\n", k, err);
+    check(err < 1e-3f, "GPU INT4-g128 batched ESIMD matches CPU ref (< 1e-3)");
+  }
+
+  // 2) Wave 2 IQ3_S / IQ2_S / IQ2_XXS GPU == CPU parity for k=1, 4, 8
+  Hy41IqTablesDev tabs = upload_hy41_iq_tables(q);
+  Hy41IqBatchedJob *iqj_d = sycl::malloc_device<Hy41IqBatchedJob>(1, q);
+  std::uniform_int_distribution<int> bd(0, 255);
+  const uint16_t d16 = f32_to_fp16(0.01f);
+  for (Hy41IqFmt fmt : {Hy41IqFmt::iq3s, Hy41IqFmt::iq2s, Hy41IqFmt::iq2xxs}) {
+    const size_t bb = hy41_iq_block_bytes(fmt);
+    std::vector<uint8_t> gu_raw(static_cast<size_t>(2 * I) * (H / 256) * bb);
+    std::vector<uint8_t> dn_raw(static_cast<size_t>(H) * (I / 256) * bb);
+    for (auto &b : gu_raw) b = static_cast<uint8_t>(bd(rng));
+    for (auto &b : dn_raw) b = static_cast<uint8_t>(bd(rng));
+    for (int r = 0; r < 2 * I; ++r)
+      for (int bk = 0; bk < H / 256; ++bk) {
+        uint8_t *p = gu_raw.data() + (static_cast<size_t>(r) * (H / 256) + bk) * bb;
+        p[0] = d16 & 0xFFu;
+        p[1] = d16 >> 8;
+      }
+    for (int r = 0; r < H; ++r)
+      for (int bk = 0; bk < I / 256; ++bk) {
+        uint8_t *p = dn_raw.data() + (static_cast<size_t>(r) * (I / 256) + bk) * bb;
+        p[0] = d16 & 0xFFu;
+        p[1] = d16 >> 8;
+      }
+    std::vector<uint8_t> gu_soa(gu_raw.size()), dn_soa(dn_raw.size());
+    repack_hy41_iq_soa16(gu_raw.data(), gu_soa.data(), 1, 2 * I, H, fmt);
+    repack_hy41_iq_soa16(dn_raw.data(), dn_soa.data(), 1, H, I, fmt);
+
+    uint16_t *gu_sd = sycl::malloc_device<uint16_t>(gu_soa.size() / 2, q);
+    uint16_t *dn_sd = sycl::malloc_device<uint16_t>(dn_soa.size() / 2, q);
+    q.memcpy(gu_sd, gu_soa.data(), gu_soa.size());
+    q.memcpy(dn_sd, dn_soa.data(), dn_soa.size()).wait();
+
+    for (int k : {1, 4, 8}) {
+      Hy41IqBatchedJob jh{gu_sd, dn_sd, {}, {}, k, 0};
+      for (int t = 0; t < k; ++t) {
+        jh.tok_pos[t] = t;
+        jh.tok_w[t] = 0.25f;
+      }
+      q.memcpy(iqj_d, &jh, sizeof(jh)).wait();
+      k_hy41_moe_iq_batched_esimd(q, 8, 1, H, I, fmt, tabs, lat_in_d, iqj_d, 10.0f, act_d, part_d, out_d, true, k);
+      q.wait();
+      std::vector<float> gpu_out(8u * H), cpu_out(8u * H);
+      q.memcpy(gpu_out.data(), out_d, gpu_out.size() * 4).wait();
+      Hy41IqHostJob hj{gu_raw.data(), dn_raw.data(), jh.tok_pos, jh.tok_w, k};
+      hy41_moe_iq_host_ref(8, H, I, 10.0f, fmt, lat_in_h.data(), &hj, 1, cpu_out.data(), true);
+      const float err = max_abs_err(cpu_out, gpu_out);
+      std::printf("[GPU PASS] IQ fmt=%d ESIMD k=%d: CPU==GPU max_err=%.2e\n", static_cast<int>(fmt), k, err);
+      check(err < 1e-3f, "GPU IQ ESIMD matches CPU host ref (< 1e-3)");
+    }
+    sycl::free(gu_sd, q);
+    sycl::free(dn_sd, q);
+  }
+  // 3) Real Hy4.1 geometry (H=1536, I=1536, 4 experts/layer = TP4 per-card active MoE work!) GPU microbench
+  {
+    constexpr int RH = 1536, RI = 1536, NE = 4;
+    std::vector<SyntheticInt4Expert> rexps;
+    for (int e = 0; e < NE; ++e) rexps.push_back(make_int4_expert(rng, RH, RI));
+    bf16 *rin_d = sycl::malloc_device<bf16>(8u * RH, q);
+    bf16 *ract_d = sycl::malloc_device<bf16>(NE * 8u * RI, q);
+    float *rpart_d = sycl::malloc_device<float>(NE * 8u * RH, q);
+    float *rout_d = sycl::malloc_device<float>(8u * RH, q);
+    q.memset(rin_d, 0, 8u * RH * 2);
+
+    std::vector<uint32_t *> gup(NE), dnp(NE);
+    std::vector<bf16 *> gus(NE), dns(NE);
+    for (int e = 0; e < NE; ++e) {
+      gup[e] = sycl::malloc_device<uint32_t>(rexps[e].gu_pk.size(), q);
+      gus[e] = sycl::malloc_device<bf16>(rexps[e].gu_sc.size(), q);
+      dnp[e] = sycl::malloc_device<uint32_t>(rexps[e].dn_pk.size(), q);
+      dns[e] = sycl::malloc_device<bf16>(rexps[e].dn_sc.size(), q);
+      q.memcpy(gup[e], rexps[e].gu_pk.data(), rexps[e].gu_pk.size() * 4);
+      q.memcpy(gus[e], rexps[e].gu_sc.data(), rexps[e].gu_sc.size() * 2);
+      q.memcpy(dnp[e], rexps[e].dn_pk.data(), rexps[e].dn_pk.size() * 4);
+      q.memcpy(dns[e], rexps[e].dn_sc.data(), rexps[e].dn_sc.size() * 2);
+    }
+    Hy41Int4BatchedJob *rj_d = sycl::malloc_device<Hy41Int4BatchedJob>(NE, q);
+    q.wait();
+
+    const double int4_mb = NE * 3.480;
+    for (int k : {1, 4, 8}) {
+      std::vector<Hy41Int4BatchedJob> rjh(NE);
+      for (int e = 0; e < NE; ++e) {
+        rjh[e] = {gup[e], gus[e], dnp[e], dns[e], {}, {}, k, 0};
+        for (int t = 0; t < k; ++t) { rjh[e].tok_pos[t] = t; rjh[e].tok_w[t] = 0.25f; }
+      }
+      q.memcpy(rj_d, rjh.data(), NE * sizeof(Hy41Int4BatchedJob)).wait();
+      k_hy41_moe_int4_batched_esimd(q, 8, NE, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_d, true);
+      q.wait();
+      const int iters = 20;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int it = 0; it < iters; ++it)
+        k_hy41_moe_int4_batched_esimd(q, 8, NE, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_d, true);
+      q.wait();
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+      const double gbps = (int4_mb * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
+      std::printf("[GPU BENCH BMG] INT4-g128 batched %d exp (%.2f MiB) k=%d: %.3f ms/layer (%.1f GB/s eff, 41L=%.1f ms)\n",
+                  NE, int4_mb, k, ms, gbps, ms * 41.0);
+    }
+    for (int e = 0; e < NE; ++e) {
+      sycl::free(gup[e], q); sycl::free(gus[e], q); sycl::free(dnp[e], q); sycl::free(dns[e], q);
+    }
+    sycl::free(rj_d, q);
+
+    // Wave 2 IQ3_S / IQ2_S / IQ2_XXS microbench (4 experts, 1536x1536)
+    Hy41IqBatchedJob *riqj_d = sycl::malloc_device<Hy41IqBatchedJob>(NE, q);
+    for (Hy41IqFmt fmt : {Hy41IqFmt::iq3s, Hy41IqFmt::iq2s, Hy41IqFmt::iq2xxs}) {
+      const size_t bb = hy41_iq_block_bytes(fmt);
+      const size_t gu_sz = static_cast<size_t>(2 * RI) * (RH / 256) * bb;
+      const size_t dn_sz = static_cast<size_t>(RH) * (RI / 256) * bb;
+      const double iq_mb = NE * static_cast<double>(gu_sz + dn_sz) / (1024.0 * 1024.0);
+      std::vector<uint16_t *> gsd(NE), dsd(NE);
+      for (int e = 0; e < NE; ++e) {
+        gsd[e] = sycl::malloc_device<uint16_t>(gu_sz / 2, q);
+        dsd[e] = sycl::malloc_device<uint16_t>(dn_sz / 2, q);
+        q.memset(gsd[e], 0, gu_sz);
+        q.memset(dsd[e], 0, dn_sz);
+      }
+      q.wait();
+      for (int k : {1, 4, 8}) {
+        std::vector<Hy41IqBatchedJob> rjh(NE);
+        for (int e = 0; e < NE; ++e) {
+          rjh[e] = {gsd[e], dsd[e], {}, {}, k, 0};
+          for (int t = 0; t < k; ++t) { rjh[e].tok_pos[t] = t; rjh[e].tok_w[t] = 0.25f; }
+        }
+        q.memcpy(riqj_d, rjh.data(), NE * sizeof(Hy41IqBatchedJob)).wait();
+        k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true, k);
+        q.wait();
+        const int iters = 20;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters; ++it)
+          k_hy41_moe_iq_batched_esimd(q, 8, NE, RH, RI, fmt, tabs, rin_d, riqj_d, 10.0f, ract_d, rpart_d, rout_d, true, k);
+        q.wait();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+        const double gbps = (iq_mb * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
+        const char *fn = (fmt == Hy41IqFmt::iq3s) ? "IQ3_S" : (fmt == Hy41IqFmt::iq2s ? "IQ2_S" : "IQ2_XXS");
+        std::printf("[GPU BENCH BMG] %-7s batched %d exp (%.2f MiB) k=%d: %.3f ms/layer (%.1f GB/s eff, 41L=%.1f ms)\n",
+                    fn, NE, iq_mb, k, ms, gbps, ms * 41.0);
+      }
+      for (int e = 0; e < NE; ++e) { sycl::free(gsd[e], q); sycl::free(dsd[e], q); }
+    }
+    sycl::free(riqj_d, q);
+    sycl::free(rout_d, q); sycl::free(rpart_d, q); sycl::free(ract_d, q); sycl::free(rin_d, q);
+  }
+
+  free_hy41_iq_tables(q, tabs);
+  sycl::free(iqj_d, q);
+  sycl::free(j_d, q);
+  sycl::free(out_d, q);
+  sycl::free(part_d, q);
+  sycl::free(act_d, q);
+  sycl::free(dns_d, q);
+  sycl::free(dn_d, q);
+  sycl::free(gus_d, q);
+  sycl::free(gu_d, q);
+  sycl::free(lat_in_d, q);
+}
+
+}  // namespace
+
+int main() {
+  test_cpu_moe_parity_and_async();
+  test_hot_ranker();
+  test_iq_soa16_and_dequant();
+  bench_epyc_cold_moe();
+  maybe_run_gpu_parity();
+  std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

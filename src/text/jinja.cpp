@@ -1679,6 +1679,62 @@ Val Eval::method(const Val &obj, const std::string &name) {
         if (!o || !n || o->k != Val::str || n->k != Val::str) fail("replace() arguments must be str");
         return Val::Str(py_replace(s, o->s, n->s, c ? c->as_int() : -1));
       });
+    if (name == "format")
+      return Val::Func([s](Args &a, Kw &kw) {
+        std::string out;
+        out.reserve(s.size() + 32);
+        size_t auto_idx = 0;
+        for (size_t i = 0; i < s.size();) {
+          if (s[i] == '{') {
+            if (i + 1 < s.size() && s[i + 1] == '{') {
+              out.push_back('{');
+              i += 2;
+              continue;
+            }
+            const size_t close = s.find('}', i + 1);
+            if (close == std::string::npos) fail("Single '{' encountered in format string");
+            std::string key = s.substr(i + 1, close - i - 1);
+            if (const size_t col = key.find(':'); col != std::string::npos) {
+              if (col + 1 < key.size()) fail("format() specifiers not supported: " + key.substr(col));
+              key.resize(col);
+            }
+            if (key.empty()) {
+              if (auto_idx >= a.size()) fail("format() replacement index out of range");
+              out += to_str(a[auto_idx++]);
+            } else {
+              bool all_digits = true;
+              for (char ch : key) if (!std::isdigit(static_cast<unsigned char>(ch))) { all_digits = false; break; }
+              if (all_digits) {
+                if (a.empty()) fail("format() replacement index out of range");
+                size_t idx = 0;
+                for (char ch : key) {
+                  const size_t d = static_cast<size_t>(ch - '0');
+                  if (idx > (a.size() - 1) / 10 || idx * 10 + d >= a.size()) fail("format() replacement index out of range");
+                  idx = idx * 10 + d;
+                }
+                if (idx >= a.size()) fail("format() replacement index out of range");
+                out += to_str(a[idx]);
+              } else {
+                const Val *found = nullptr;
+                for (const auto &kv : kw) if (kv.first == key) { found = &kv.second; break; }
+                if (!found) fail("format() missing key: " + key);
+                out += to_str(*found);
+              }
+            }
+            i = close + 1;
+          } else if (s[i] == '}') {
+            if (i + 1 < s.size() && s[i + 1] == '}') {
+              out.push_back('}');
+              i += 2;
+              continue;
+            }
+            fail("Single '}' encountered in format string");
+          } else {
+            out.push_back(s[i++]);
+          }
+        }
+        return Val::Str(std::move(out));
+      });
     if (name == "upper" || name == "lower") {
       const bool up = name == "upper";
       return Val::Func([s, up](Args &, Kw &) { return Val::Str(ascii_case(s, up)); });

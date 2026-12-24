@@ -149,6 +149,7 @@ class Inkling2MediaHook final : public server::MediaHook {
   int32_t image_token() const override { return store_.config().image_token_id; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
   int32_t pad_token(int64_t) const override { return store_.config().image_token_id; }
+  std::string media_tag() const override { return "inkling2"; }
 
  private:
   Inkling2VisionStore &store_;

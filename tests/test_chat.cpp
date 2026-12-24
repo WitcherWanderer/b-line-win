@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xenithium/text/chat_formats.hpp"
+#include "xenithium/server/chat_request.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -891,6 +892,87 @@ int main(int argc, char **argv) {
             "nemotron_h: tool image_url rejected when opt.images is false");
     }
     std::filesystem::remove_all(tmp_dir);
+  }
+
+  // Top-level OpenAI reasoning_effort -> Jinja render context forwarding (Inkling-2-Mini & Dory 2.0)
+  {
+    const auto ts = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" + std::to_string(getpid());
+    const std::filesystem::path tmp_ink = std::filesystem::temp_directory_path() / ("xen_test_inkling_effort_" + ts);
+    const std::filesystem::path tmp_dory = std::filesystem::temp_directory_path() / ("xen_test_dory_effort_" + ts);
+    std::filesystem::create_directories(tmp_ink);
+    std::filesystem::create_directories(tmp_dory);
+    {
+      std::ofstream jf(tmp_ink / "chat_template.jinja");
+      jf << R"JINJA({%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
+{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+{%- if eff is string -%}{%- set key = eff | trim -%}{%- if key not in effort_map -%}{{- raise_exception("Unknown reasoning_effort: " ~ eff) -}}{%- endif -%}{%- set num = effort_map[key] -%}{%- else -%}{%- set num = eff | float -%}{%- endif -%}
+{{- "<|message_system|>Thinking effort level: " -}}{%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}{{- "<|end_message|>" -}}
+{%- for m in messages -%}{{- m.role ~ ":" ~ m.content -}}{%- endfor -%})JINJA";
+    }
+    {
+      std::ofstream jf(tmp_dory / "chat_template.jinja");
+      jf << R"JINJA({%- set enable_thinking = enable_thinking if enable_thinking is defined else True -%}
+{%- set medium_effort = medium_effort if medium_effort is defined else False -%}
+{%- for m in messages -%}{{- m.content -}}{%- if m.role == "user" and medium_effort -%}{{- "\n\n{reasoning effort: efficient}" -}}{%- endif -%}{%- endfor -%}
+{%- if enable_thinking -%}{{- "<think>\n" -}}{%- else -%}{{- "<think></think>" -}}{%- endif -%})JINJA";
+    }
+    auto render_req = [](text::ChatFormat &fmt, const char *req_json, std::string &out, bool &think_out) {
+      json::Value req, alias;
+      if (!json::parse(req_json, req)) return false;
+      const json::Value *msgs = req.get("messages");
+      const json::Value *kw = req.get_object("chat_template_kwargs");
+      text::ChatOptions opt;
+      const json::Value *et = xenithium::server::chat_reasoning_options(req, kw, opt, alias);
+      opt.enable_thinking = text::flag_of(et);
+      opt.kwargs = kw;
+      think_out = fmt.thinking(et);
+      std::string err;
+      return fmt.render(*msgs, nullptr, opt, out, err);
+    };
+    auto inkf = text::open_chat_format("inkling2", tmp_ink.string(), "auto");
+    check(inkf != nullptr, "inkling2: Jinja format opens for reasoning_effort test");
+    if (inkf) {
+      std::string out; bool th = false;
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}]})", out, th) &&
+                out.find("Thinking effort level: 0.9") != std::string::npos && th,
+            "inkling2: default reasoning_effort -> 0.9 (thinking on)");
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})", out, th) &&
+                out.find("Thinking effort level: 0<") != std::string::npos && !th,
+            "inkling2: top-level reasoning_effort=none -> 0 (thinking off)");
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"})", out, th) &&
+                out.find("Thinking effort level: 0.2") != std::string::npos && th,
+            "inkling2: top-level reasoning_effort=low -> 0.2");
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"})", out, th) &&
+                out.find("Thinking effort level: 0<") != std::string::npos && !th,
+            "inkling2: top-level reasoning_effort=off aliases cleanly to none -> 0");
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})", out, th) &&
+                out.find("Thinking effort level: 0<") != std::string::npos && !th,
+            "inkling2: top-level enable_thinking=false maps to effort none -> 0");
+      check(render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"medium"}})", out, th) &&
+                out.find("Thinking effort level: 0.7") != std::string::npos && th,
+            "inkling2: chat_template_kwargs.reasoning_effort=medium -> 0.7");
+      check(!render_req(*inkf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"banana"})", out, th),
+            "inkling2: unknown reasoning_effort still fails cleanly");
+    }
+    auto doryf = text::open_chat_format("dory2", tmp_dory.string(), "auto");
+    check(doryf != nullptr, "dory2: Jinja format opens for reasoning_effort test");
+    if (doryf) {
+      std::string out; bool th = false;
+      check(render_req(*doryf, R"({"messages":[{"role":"user","content":"hi"}]})", out, th) &&
+                out.find("{reasoning effort: efficient}") == std::string::npos && out.find("<think>\n") != std::string::npos,
+            "dory2: default renders thinking on without medium_effort");
+      check(render_req(*doryf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})", out, th) &&
+                out.find("<think></think>") != std::string::npos && out.find("{reasoning effort: efficient}") == std::string::npos,
+            "dory2: top-level reasoning_effort=none disables thinking");
+      check(render_req(*doryf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})", out, th) &&
+                out.find("{reasoning effort: efficient}") != std::string::npos && out.find("<think>\n") != std::string::npos,
+            "dory2: top-level reasoning_effort=medium enables medium_effort efficient tag");
+      check(render_req(*doryf, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","chat_template_kwargs":{"medium_effort":false}})", out, th) &&
+                out.find("{reasoning effort: efficient}") == std::string::npos && out.find("<think>\n") != std::string::npos,
+            "dory2: explicit chat_template_kwargs.medium_effort=false overrides reasoning_effort=medium");
+    }
+    std::filesystem::remove_all(tmp_ink);
+    std::filesystem::remove_all(tmp_dory);
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "

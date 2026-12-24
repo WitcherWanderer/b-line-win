@@ -16,7 +16,7 @@
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
 option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 nemotron_h CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 nemotron_h dory2 hy41 CACHE INTERNAL "arch modules under src/arch/")
 if(XENITHIUM_NEMOCHONK)
   list(APPEND XENITHIUM_ARCHS nemochonk)
   set_property(SOURCE model/registry.cpp serve/registry.cpp APPEND PROPERTY COMPILE_DEFINITIONS XENITHIUM_NEMOCHONK)
@@ -80,9 +80,34 @@ xenithium_sycl(xenithium_engram_graft_gpu)
 target_include_directories(xenithium_engram_graft_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_engram_graft_gpu PUBLIC xenithium_engram_graft xenithium_rt xenithium_kernels Threads::Threads)
 
+add_library(xenithium_ds41_vision STATIC vision/ds41_vision.cpp vision/hy41_vision.cpp)
+xenithium_sycl(xenithium_ds41_vision)
+target_include_directories(xenithium_ds41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_ds41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
+
+add_library(xenithium_hy41_vision STATIC vision/hy41_vision.cpp)
+xenithium_sycl(xenithium_hy41_vision)
+target_include_directories(xenithium_hy41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_hy41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
+
+add_library(xenithium_hy41_dfly21 STATIC arch/hy41/hy41_dfly21.cpp)
+xenithium_sycl(xenithium_hy41_dfly21)
+target_include_directories(xenithium_hy41_dfly21 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_hy41_dfly21 PUBLIC xenithium_rt xenithium_model xenithium_util Threads::Threads)
+
+add_library(xenithium_hy41_cpu_moe STATIC arch/hy41/hy41_cpu_moe.cpp)
+target_include_directories(xenithium_hy41_cpu_moe PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium_hy41_cpu_moe PRIVATE -mavx2 -mfma)
+target_link_libraries(xenithium_hy41_cpu_moe PUBLIC Threads::Threads)
+
+add_library(xenithium_hy41_moe_esimd STATIC arch/hy41/hy41_moe_esimd.cpp arch/hy41/hy41_iq_loader.cpp)
+xenithium_sycl(xenithium_hy41_moe_esimd)
+target_include_directories(xenithium_hy41_moe_esimd PUBLIC ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/arch)
+target_link_libraries(xenithium_hy41_moe_esimd PUBLIC xenithium_rt xenithium_model Threads::Threads)
+
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
-target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu)
+target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu xenithium_ds41_vision)
 
 # c220 ds41: DeepSeek-V4.1 device code in ONE library: the kernels (src/kernels/ds41), the forward ops and forward skeleton, the SYCL allocator
 # (src/arch/ds41/{forward*,device_alloc*}). Not linked into xenithium_arch or the server. IEEE fp32 divide and sqrt (the e4m3-scale fp4 round trip

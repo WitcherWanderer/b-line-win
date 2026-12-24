@@ -370,6 +370,8 @@ struct Model::Impl {
   std::vector<int> slot_pos;
   std::vector<std::vector<std::shared_ptr<const CachedVisualKV>>> slot_vis;
   std::vector<int> slot_vis_first_pos;
+  std::vector<PostVisionSaCache> slot_vis_sa;
+  std::vector<int> slot_vis_sa_pre_verify_len;
   std::vector<uint16_t> vis_h_in;
   std::vector<uint16_t> vis_h_out;
   TpGpuSampler sampler;
@@ -919,6 +921,8 @@ struct Model::Impl {
     slot_pos.assign(static_cast<size_t>(opt.slots), 0);
     slot_vis.resize(static_cast<size_t>(opt.slots));
     slot_vis_first_pos.assign(static_cast<size_t>(opt.slots), std::numeric_limits<int>::max());
+    slot_vis_sa.resize(static_cast<size_t>(opt.slots));
+    slot_vis_sa_pre_verify_len.assign(static_cast<size_t>(opt.slots), -1);
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
     const size_t ssm_slot_elems = static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size;
     const bool has_drafter = !opt.drafter_dir.empty();
@@ -1235,7 +1239,8 @@ struct Model::Impl {
       vision_store->graft().forward_from_kv(
           vis_h_in.data() + static_cast<size_t>(r0) * static_cast<size_t>(H),
           r - r0, kv_ptrs,
-          vis_h_out.data() + static_cast<size_t>(r0) * static_cast<size_t>(H));
+          vis_h_out.data() + static_cast<size_t>(r0) * static_cast<size_t>(H),
+          &slot_vis_sa[static_cast<size_t>(sl)]);
     }
 
     for (int c = 0; c < nc; ++c) {
@@ -1249,6 +1254,8 @@ struct Model::Impl {
     slot_pos[static_cast<size_t>(slot)] = 0;
     slot_vis[static_cast<size_t>(slot)].clear();
     slot_vis_first_pos[static_cast<size_t>(slot)] = std::numeric_limits<int>::max();
+    slot_vis_sa[static_cast<size_t>(slot)].clear();
+    slot_vis_sa_pre_verify_len[static_cast<size_t>(slot)] = -1;
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
     const size_t ssm_slot_elems = static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size;
     for (int c = 0; c < nc; ++c) {
@@ -1347,6 +1354,8 @@ struct Model::Impl {
     if (pos0 == 0) {
       slot_vis[static_cast<size_t>(slot)].clear();
       slot_vis_first_pos[static_cast<size_t>(slot)] = std::numeric_limits<int>::max();
+      slot_vis_sa[static_cast<size_t>(slot)].clear();
+      slot_vis_sa_pre_verify_len[static_cast<size_t>(slot)] = -1;
     }
     bool has_vis = false;
     std::vector<int32_t> clean_toks;
@@ -2173,6 +2182,11 @@ struct Model::Impl {
     }
 
     if (vis_active) {
+      for (int sl : last_seg_slots) {
+        if (has_active_vision_slot(sl)) {
+          slot_vis_sa_pre_verify_len[static_cast<size_t>(sl)] = slot_vis_sa[static_cast<size_t>(sl)].len;
+        }
+      }
       std::vector<int> row_slots(static_cast<size_t>(total_rows));
       for (size_t s = 0; s < last_seg_slots.size(); ++s) {
         const int r0 = last_seg_row0[s];
@@ -2234,6 +2248,8 @@ void Model::set_vision_store(const Cascade3VisionStore *store) {
     m_->wait_all();
     for (auto &sv : m_->slot_vis) sv.clear();
     std::fill(m_->slot_vis_first_pos.begin(), m_->slot_vis_first_pos.end(), std::numeric_limits<int>::max());
+    for (auto &sc : m_->slot_vis_sa) sc.clear();
+    std::fill(m_->slot_vis_sa_pre_verify_len.begin(), m_->slot_vis_sa_pre_verify_len.end(), -1);
     m_->vision_store = store;
   }
 }
@@ -2312,6 +2328,11 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
       }
       if (slot_has_vis) {
         const int last_pos = pos0 + off + chunk - 1;
+        if (last_pos >= m_->slot_vis_first_pos[static_cast<size_t>(slot)] &&
+            m_->slot_vis_sa[static_cast<size_t>(slot)].len > 0) {
+          m_->slot_vis_sa[static_cast<size_t>(slot)].truncate(
+              m_->slot_vis_sa[static_cast<size_t>(slot)].len - 1);
+        }
         m_->apply_post_vision_to_dnorm(&slot, 1, &last_pos);
       }
       for (int c = 0; c < m_->nc; ++c) {
@@ -2472,6 +2493,16 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
   const auto tc0 = std::chrono::steady_clock::now();
 
   // 1. Bit-exact Mamba-2 commit on all 23 Mamba layers across all cards
+  // Also truncate V3 PostDecoderLayer per-slot Causal SA cache to exact accepted length (including keep==0).
+  for (size_t i = 0; i < m_->last_seg_slots.size(); ++i) {
+    const int sl = m_->last_seg_slots[i];
+    const int keep = (i < n_acc) ? std::clamp(a[i].n, 0, m_->last_seg_rows[i]) : 0;
+    const int pre_sa = m_->slot_vis_sa_pre_verify_len[static_cast<size_t>(sl)];
+    if (pre_sa >= 0) {
+      m_->slot_vis_sa[static_cast<size_t>(sl)].truncate(pre_sa + keep);
+      m_->slot_vis_sa_pre_verify_len[static_cast<size_t>(sl)] = -1;
+    }
+  }
   for (size_t i = 0; i < n_acc; ++i) {
     const int sl = m_->last_seg_slots[i];
     const int keep = std::clamp(a[i].n, 0, m_->last_seg_rows[i]);

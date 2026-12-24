@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/media_span.hpp"
 
 namespace xenithium::core {
 
@@ -65,6 +66,9 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // Content-hashed media spans in the prompt (sorted, non-overlapping [pos, pos + count)).
+  // Enables prefix cache matching past identical images/video frames even when ephemeral virtual token ids change.
+  std::vector<MediaSpan> media_spans;
   // The generation prompt ends inside the model's reasoning block, so the request's first output token is a reasoning
   // token (a chat whose template was rendered with thinking on; the server knows from its chat format). Only
   // BatchConfig::thinking_budget > 0 acts on it: the engine then closes the block for the request (Stats::thinking_cuts).
