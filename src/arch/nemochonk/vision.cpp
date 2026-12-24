@@ -1,6 +1,7 @@
 // Xenithium · nemochonk arch: 30-layer Pixtral Vision Tower + Mistral3 2x2 PatchMerger + Adapter
 // Supports --vision 1 (Card-0 GPU only) and --vision-cpu 1 (zero-VRAM host CPU offload).
 #include "xenithium/arch/nemochonk/vision.hpp"
+#include "xenithium/core/media_span.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -923,6 +924,12 @@ bool PixtralVisionEncoder::encode_image(const util::Image &img, int64_t max_pixe
 // ---- PixtralVisionStore (Host-RAM embedding pool, 0 GPU VRAM) -------------------------------------------------------
 
 struct PixtralVisionStore::AllocState {
+  struct CachedEmb {
+    std::vector<uint16_t> emb;
+    int ht = 0;
+    int wt = 0;
+  };
+  core::MediaEmbLruCache<CachedEmb> emb_cache;
   std::mutex mu;
   std::condition_variable cv;
   int64_t cap = 0;
@@ -992,13 +999,27 @@ PixtralVisionStore::~PixtralVisionStore() = default;
 
 bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out,
                                    int &status, std::string &err, uint64_t owner) {
-  std::vector<uint16_t> emb;
-  int ht = 0, wt = 0;
+  const core::MediaHash128 h = core::media_image_hash_128(
+      img.rgb.data(), img.rgb.size(), img.w, img.h, "pixtral-emb-v1", max_pixels_);
+  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
+  const bool cache_hit = (cached != nullptr);
   double ms = 0.0;
-  if (!enc_->encode_image(img, max_pixels_, emb, ht, wt, ms, err)) {
-    status = 400;
-    return false;
+  if (!cached) {
+    auto fresh = std::make_shared<AllocState::CachedEmb>();
+    if (!enc_->encode_image(img, max_pixels_, fresh->emb, fresh->ht, fresh->wt, ms, err)) {
+      status = 400;
+      return false;
+    }
+    const int nm = fresh->ht * fresh->wt;
+    if (nm <= 0 || nm > cap_rows_) {
+      status = 400;
+      err = "image produces " + std::to_string(nm) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
+      return false;
+    }
+    alloc_->emb_cache.put(h, fresh, fresh->emb.size() * sizeof(uint16_t));
+    cached = std::move(fresh);
   }
+  const int ht = cached->ht, wt = cached->wt;
   const int n_merged = ht * wt;
   if (n_merged <= 0 || n_merged > cap_rows_) {
     status = 400;
@@ -1024,7 +1045,8 @@ bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::To
     return false;
   }
 
-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
+  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
+              cached->emb.size() * sizeof(uint16_t));
   auto st = alloc_;
   out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
     st->release(base_row, n_merged, owner);
@@ -1043,9 +1065,14 @@ bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::To
     out.explicit_ids.push_back((r + 1 < ht) ? c.image_break_id : c.image_end_id);
   }
 
-  std::fprintf(stderr, "nemochonk vision: encoded %dx%d -> %dx%d (%d img + %d breaks/end) in %.1f ms (%s)\n",
-               img.w, img.h, ht, wt, n_merged, ht, ms,
-               enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
+  if (cache_hit) {
+    std::fprintf(stderr, "nemochonk vision: cache hit %dx%d -> %dx%d (%d img + %d breaks/end, 0.0 ms, ViT skipped)\n",
+                 img.w, img.h, ht, wt, n_merged, ht);
+  } else {
+    std::fprintf(stderr, "nemochonk vision: encoded %dx%d -> %dx%d (%d img + %d breaks/end) in %.1f ms (%s)\n",
+                 img.w, img.h, ht, wt, n_merged, ht, ms,
+                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
+  }
   return true;
 }
 

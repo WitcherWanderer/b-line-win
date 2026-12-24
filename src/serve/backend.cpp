@@ -325,6 +325,7 @@ class VisionHook final : public server::MediaHook {
   int32_t vision_start() const override { return st_.config().vision_start; }
   int32_t vision_end() const override { return st_.config().vision_end; }
   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
+  std::string media_tag() const override { return "qwen-vit"; }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
     model::VisionInput in;
     status = 400;

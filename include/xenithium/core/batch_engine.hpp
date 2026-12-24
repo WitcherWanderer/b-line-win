@@ -852,7 +852,8 @@ class BatchEngine final : public Engine {
   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).
-  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier);
+  int place(const std::vector<int32_t> &prompt, const std::vector<MediaSpan> &media_spans,
+            int64_t need, bool use_cache, int64_t &start, int tier);
   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
   int tier_for(int64_t n, int64_t rem) const;
@@ -863,6 +864,7 @@ class BatchEngine final : public Engine {
   };
   struct SlotCache {
     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)
+    std::vector<MediaSpan> media_spans;  // parked: content-hashed media spans within hist
     int64_t live = -1;          // parked: the position its live state continues from (-1: none)
     std::vector<Snap> snaps;    // ascending positions; valid while the slot holds its pages
     uint64_t tick = 0;          // last use
@@ -888,8 +890,8 @@ class BatchEngine final : public Engine {
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
     uint64_t rec = 0;  // src -2: the Tier-2 record's id (KvSpillIndex::Entry::id), what pc_tier2_in reloads by
   };
-  PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
-  Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
+  PcCand pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const;
+  Req *pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   size_t pc_victim(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
@@ -938,13 +940,15 @@ class BatchEngine final : public Engine {
   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).
-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, const std::vector<MediaSpan> &media_spans,
+                      bool save_idx = true);
   // The record pc_find chose (c.rec, found again by its id: place() may have written other records since, which moves
   // the index's positions) comes back onto dst (its pages reserved by the caller): the position it resumes from, always
   // inside T. A record that left the index meanwhile is replaced by another one that continues T (spill_idx_.match), if
   // any. false = none, or the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path
   // is taken.
-  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
+  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
+                   int tier, int64_t &start);
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before
   // its drafter pass, a prompt's first token before its first drafts and the other requests' step. Only events that do

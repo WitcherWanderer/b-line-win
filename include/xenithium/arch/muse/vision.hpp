@@ -135,6 +135,7 @@ class MuseMediaHook final : public server::MediaHook {
   int32_t image_end() const override { return store_.config().image_end_id; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
   int32_t pad_token(int64_t) const override { return store_.config().image_token_id; }
+  std::string media_tag() const override { return "muse"; }
 
  private:
   MuseVisionStore &store_;

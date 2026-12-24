@@ -1,6 +1,7 @@
 // Xenithium · muse arch: Muse-Glimmer-1.5-30B Vision Encoder (GPU + zero-VRAM CPU offload),
 // host-RAM VisionStore, and OpenAI / Anthropic MediaHook.
 #include "xenithium/arch/muse/vision.hpp"
+#include "xenithium/core/media_span.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -1079,6 +1080,11 @@ bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels,
 // ---- MuseVisionStore (Host-RAM ring, 0.00 GiB GPU VRAM) -------------------------------------------------------------
 
 struct MuseVisionStore::AllocState {
+  struct CachedEmb {
+    std::vector<uint16_t> emb;
+    int n_merged = 0;
+  };
+  core::MediaEmbLruCache<CachedEmb> emb_cache;
   std::mutex mu;
   std::condition_variable cv;
   int64_t cap = 0;
@@ -1146,13 +1152,27 @@ MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t
 MuseVisionStore::~MuseVisionStore() = default;
 
 bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner) {
-  std::vector<uint16_t> emb;
-  int n_merged = 0;
+  const core::MediaHash128 h = core::media_image_hash_128(
+      img.rgb.data(), img.rgb.size(), img.w, img.h, "muse-emb-v1", max_pixels_);
+  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
+  const bool cache_hit = (cached != nullptr);
   double ms = 0.0;
-  if (!enc_->encode_image(img, max_pixels_, emb, n_merged, ms, err)) {
-    status = 400;
-    return false;
+  if (!cached) {
+    auto fresh = std::make_shared<AllocState::CachedEmb>();
+    if (!enc_->encode_image(img, max_pixels_, fresh->emb, fresh->n_merged, ms, err)) {
+      status = 400;
+      return false;
+    }
+    if (fresh->n_merged <= 0 || fresh->n_merged > cap_rows_) {
+      status = 400;
+      err = "image produces " + std::to_string(fresh->n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
+      return false;
+    }
+    const size_t entry_bytes = fresh->emb.size() * sizeof(uint16_t);
+    alloc_->emb_cache.put(h, fresh, entry_bytes);
+    cached = std::move(fresh);
   }
+  const int n_merged = cached->n_merged;
   if (n_merged <= 0 || n_merged > cap_rows_) {
     status = 400;
     err = "image produces " + std::to_string(n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
@@ -1177,15 +1197,20 @@ bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Token
     return false;
   }
 
-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
+  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
+              cached->emb.size() * sizeof(uint16_t));
   auto st = alloc_;
   out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
     st->release(base_row, n_merged, owner);
   });
   out.base = vocab_ + base_row;
   out.count = n_merged;
-  std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
-               enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
+  if (cache_hit) {
+    std::fprintf(stderr, "muse vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", img.w, img.h, n_merged);
+  } else {
+    std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
+                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
+  }
   return true;
 }
 

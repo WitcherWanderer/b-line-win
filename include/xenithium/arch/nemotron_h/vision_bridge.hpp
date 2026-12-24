@@ -253,6 +253,7 @@ class Cascade3MediaHook final : public server::MediaHook {
   int32_t image_token() const override { return store_.graft_config().image_token_id; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
   int32_t pad_token(int64_t) const override { return store_.graft_config().image_token_id; }
+  std::string media_tag() const override { return "cascade3"; }
 
  private:
   Cascade3VisionStore &store_;

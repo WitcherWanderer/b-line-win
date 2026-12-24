@@ -2,6 +2,7 @@
 // B-Line shared Inkling2 Vision Tower (23-layer ViT, 20x20 patch, 2x2 merger, 4096->2304 MLP).
 // Supports --vision 1 (GPU Q8-g128, ~0.35 GiB VRAM) and --vision-cpu 1 (CPU offload, 0.000 GiB VRAM).
 #include "xenithium/arch/inkling2/vision.hpp"
+#include "xenithium/core/media_span.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -1122,6 +1123,12 @@ bool Inkling2VisionEncoder::encode_embeddings(const util::Image &img, int64_t ma
 // ---- Host-RAM Embedding Ring Store (0.000 GiB GPU VRAM) -------------------------------------------------------------
 
 struct Inkling2VisionStore::AllocState {
+  struct CachedEmb {
+    std::vector<uint16_t> emb;
+    int ht = 0;
+    int wt = 0;
+  };
+  core::MediaEmbLruCache<CachedEmb> emb_cache;
   std::mutex mu;
   std::condition_variable cv;
   int64_t cap = 0;
@@ -1187,13 +1194,28 @@ Inkling2VisionStore::~Inkling2VisionStore() = default;
 
 bool Inkling2VisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status,
                                     std::string &err, uint64_t owner) {
-  std::vector<uint16_t> emb;
-  int ht = 0, wt = 0;
+  const core::MediaHash128 h = core::media_image_hash_128(
+      img.rgb.data(), img.rgb.size(), img.w, img.h, "inkling2-emb-v1", max_pixels_);
+  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
+  const bool cache_hit = (cached != nullptr);
   double enc_ms = 0.0;
-  if (!enc_->encode_embeddings(img, max_pixels_, emb, ht, wt, enc_ms, err)) {
-    status = 400;
-    return false;
+  if (!cached) {
+    auto fresh = std::make_shared<AllocState::CachedEmb>();
+    if (!enc_->encode_embeddings(img, max_pixels_, fresh->emb, fresh->ht, fresh->wt, enc_ms, err)) {
+      status = 400;
+      return false;
+    }
+    const int64_t nt = static_cast<int64_t>(fresh->ht) * fresh->wt;
+    if (nt <= 0 || nt > cap_rows_) {
+      status = 400;
+      err = "image requires " + std::to_string(nt) + " visual tokens, exceeding vision pool capacity " +
+            std::to_string(cap_rows_);
+      return false;
+    }
+    alloc_->emb_cache.put(h, fresh, fresh->emb.size() * sizeof(uint16_t));
+    cached = std::move(fresh);
   }
+  const int ht = cached->ht, wt = cached->wt;
   const int64_t n_tokens = static_cast<int64_t>(ht) * wt;
   if (n_tokens <= 0 || n_tokens > cap_rows_) {
     status = 400;
@@ -1216,8 +1238,8 @@ bool Inkling2VisionStore::add_image(const util::Image &img, server::MediaHook::T
     return false;
   }
 
-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(),
-              emb.size() * sizeof(uint16_t));
+  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
+              cached->emb.size() * sizeof(uint16_t));
 
   out.base = vocab_ + base_row;
   out.count = static_cast<int>(n_tokens);
@@ -1227,9 +1249,14 @@ bool Inkling2VisionStore::add_image(const util::Image &img, server::MediaHook::T
     st->release(base_row, n_tokens, owner);
   });
 
-  std::fprintf(stderr, "inkling2 vision: encoded %dx%d -> %dx%d (%lld tokens) in %.1f ms (%s)\n",
-               img.w, img.h, wt, ht, static_cast<long long>(n_tokens), enc_ms,
-               enc_->stats().cpu_offload ? "CPU" : "GPU");
+  if (cache_hit) {
+    std::fprintf(stderr, "inkling2 vision: cache hit %dx%d -> %dx%d (%lld tokens, 0.0 ms, ViT skipped)\n",
+                 img.w, img.h, wt, ht, static_cast<long long>(n_tokens));
+  } else {
+    std::fprintf(stderr, "inkling2 vision: encoded %dx%d -> %dx%d (%lld tokens) in %.1f ms (%s)\n",
+                 img.w, img.h, wt, ht, static_cast<long long>(n_tokens), enc_ms,
+                 enc_->stats().cpu_offload ? "CPU" : "GPU");
+  }
   return true;
 }
 

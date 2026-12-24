@@ -4017,6 +4017,7 @@ struct RecEngine final : core::Engine {
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   std::vector<bool> reasoning;  // the SamplingParams::reasoning_open of each submit (the thinking budget arms on it)
+  std::vector<std::vector<core::MediaSpan>> spans;  // SamplingParams::media_spans of each submit
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
@@ -4024,6 +4025,7 @@ struct RecEngine final : core::Engine {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
       reasoning.push_back(p.reasoning_open);
+      spans.push_back(p.media_spans);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -4255,9 +4257,11 @@ void test_images(const std::string &tokdir) {
   const auto v2 = post(r.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Compare\"}," + img_obj + "," + img_in), &st);
   if (st != 200) std::printf("  two images: %s\n", json::dump(v2).c_str());
   std::vector<int32_t> got;
+  std::vector<core::MediaSpan> got_spans;
   {
     std::lock_guard<std::mutex> lk(rec.mu);
     if (!rec.got.empty()) got = rec.got.back().first;
+    if (!rec.spans.empty()) got_spans = rec.spans.back();
   }
   // expect <|vision_start|> 300000..300005 <|vision_end|> <|vision_start|> 301000..301006 <|vision_end|>, no pad left
   bool ok = st == 200 && media.pad >= 0 && media.sizes.size() == 2 && media.sizes[0].first > 0 && std::count(got.begin(), got.end(), media.pad) == 0;
@@ -4272,6 +4276,12 @@ void test_images(const std::string &tokdir) {
   }
   expect(ok && found == 2, "server: two image parts (image_url object, input_image string) -> each image's ids between its vision markers, in order (" +
                                std::to_string(st) + ", " + std::to_string(found) + " found, " + std::to_string(media.sizes.size()) + " decoded)");
+  const bool spans_ok = got_spans.size() == 2 && got_spans[0].count == 6 && got_spans[1].count == 7 &&
+                        got[static_cast<size_t>(got_spans[0].pos)] == 300000 &&
+                        got[static_cast<size_t>(got_spans[1].pos)] == 301000 &&
+                        (got_spans[0].hash_lo != 0 || got_spans[0].hash_hi != 0) &&
+                        got_spans[0].hash_lo == got_spans[1].hash_lo && got_spans[0].hash_hi == got_spans[1].hash_hi;
+  expect(spans_ok, "server: image parts populate identical 128-bit SHA-256 MediaSpans at exact expanded offsets");
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"), &s2);
