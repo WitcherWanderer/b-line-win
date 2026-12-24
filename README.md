@@ -239,6 +239,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | [bench-guide.md](docs/bench-guide.md) | Running reproducible `bline-bench` (`xenithium-bench`) suites &amp; comparing servers |
 | [drafting.md](docs/drafting.md) | DFlash-2 &amp; DBlaze speculative decoding details |
 | [engram-graft.md](docs/engram-graft.md) | **v1.5.0 Stable (Opt-In):** Clean-room Apache-2.0 cross-model DeepSeek Engram grafting (`--engram-graft`, Muse / NemoChonk / B-Line Mini) + `scripts/make-engram-json.py` |
+| [hy41-flash.md](docs/hy41-flash.md) | **v1.5.4:** Tencent Hy4.1-flash (`1×/2×/3×/4×` Arc Pro B70/B60, lossless `INT4-Main`, `0`-VRAM `Engram-FP8`, `DFly2.1`, `SigLIP2` Vision) |
 | [troubleshooting.md](docs/troubleshooting.md) | PCIe topology, chipset slots (`XEN_P2P_MODE=host`), kernels, RAM &amp; containers |
 | [upstream-reference.md](docs/upstream-reference.md) | Archived upstream reference tables, kernel map &amp; architecture overview |
 

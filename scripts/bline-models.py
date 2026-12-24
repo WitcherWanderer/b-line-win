@@ -315,9 +315,16 @@ def _tier_viable_tps(tier, hw):
     """Sorted list of TP values supported by `tier` that the detected cards can run."""
     cards = hw.get("cards") or []
     min_vram = int(tier.get("min_vram_per_card_gib", 0) or 0)
-    eligible = [c for c in cards if _card_vram_gib(c) >= min_vram]
+    vram_by_tp = tier.get("min_vram_per_card_gib_by_tp") or {}
     supported = sorted({int(t) for t in (tier.get("cards_supported") or [1]) if int(t) > 0})
-    return [t for t in supported if len(eligible) >= t], len(eligible), min_vram, supported
+    viable = []
+    for t in supported:
+        need_v = int(vram_by_tp.get(str(t), min_vram) or min_vram)
+        elig_t = [c for c in cards if _card_vram_gib(c) >= need_v]
+        if len(elig_t) >= t:
+            viable.append(t)
+    eligible = [c for c in cards if _card_vram_gib(c) >= min_vram]
+    return viable, len(eligible), min_vram, supported
 
 
 def _validate_subfolder(name, label):

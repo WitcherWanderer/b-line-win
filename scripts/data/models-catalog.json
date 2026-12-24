@@ -20,12 +20,21 @@
       "download_gib": 45,
       "download_gib_approx": false,
       "disk_need_gib": 61,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": true,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 24, "2": 24},
-      "ram_gib_by_tp": {"1": 29, "2": 29},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 24,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 29,
+        "2": 29
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "439-443 tok/s (1u), 1,122 tok/s (16u), 1M ctx",
@@ -38,20 +47,53 @@
       "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
       "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). The DFlash2 drafter is RadixArk's (Apache-2.0, checked 8 Dec 2026; docs/drafting.md): scripts/install.sh downloads it to your disk and never re-hosts it.",
       "install_mode": "bline_install_sh",
-      "install_args": ["--bits", "4"],
+      "install_args": [
+        "--bits",
+        "4"
+      ],
       "install_cmd": "scripts/bline-ctl.sh models install qwen4-35b-a3b-int4",
       "note": "Multi-copy: 1-8 cards as copies of 2 (default) or of 1 (--copies-of 1); docs/install.md measures 2 x 1-card copies through the router.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "439-443 tok/s"},
-        {"file": "README.md", "text": "334 tok/s"},
-        {"file": "README.md", "text": "1,122 tok/s"},
-        {"file": "README.md", "text": "773 tok/s"},
-        {"file": "README.md", "text": "1M tokens"},
-        {"file": "docs/install.md", "text": "about 45 GB"},
-        {"file": "docs/install.md", "text": "about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter"},
-        {"file": "docs/install.md", "text": "each server copy holds a 21 GB table in RAM and wants 8 GiB spare"},
-        {"file": "scripts/install.sh", "text": "BAKED_DL_GIB=45 BAKED_NEED_GIB=60"},
-        {"file": "docs/install.md", "text": "24 GB B60 cards are accepted with a plain note about the smaller KV pool"}
+        {
+          "file": "README.md",
+          "text": "439-443 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "334 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "1,122 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "773 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "1M tokens"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "about 45 GB"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "about 60 GB for the pre-baked model (45 GB download, spare room for the rename) plus 1 GB for the drafter"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "each server copy holds a 21 GB table in RAM and wants 8 GiB spare"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "BAKED_DL_GIB=45 BAKED_NEED_GIB=60"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "24 GB B60 cards are accepted with a plain note about the smaller KV pool"
+        }
       ]
     },
     {
@@ -70,12 +112,21 @@
       "download_gib": 60,
       "download_gib_approx": false,
       "disk_need_gib": 66,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": true,
       "min_vram_per_card_gib": 32,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 32},
-      "ram_gib_by_tp": {"1": 59, "2": 29},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 32
+      },
+      "ram_gib_by_tp": {
+        "1": 59,
+        "2": 29
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "364 tok/s (1u), 801 tok/s (16u, shared host)",
@@ -87,20 +138,53 @@
       "vram_source": "32 GB Arc Pro B70 / B65. docs/server-env.md XEN_W8_ONE_CARD: 'the int8 experts alone take 30.1 GiB of a 31.3 GiB card'; on one card the copy runs with XEN_W8_ONE_CARD=1 and vision off.",
       "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0); the int8 experts are nxtlvltech's own round-to-nearest bake of the originals (docs/qwen4-quant.md). Drafter as the 4-bit entry: RadixArk's DFlash2 (Apache-2.0, checked 8 Dec 2026).",
       "install_mode": "bline_install_sh",
-      "install_args": ["--bits", "8"],
+      "install_args": [
+        "--bits",
+        "8"
+      ],
       "install_cmd": "scripts/bline-ctl.sh models install qwen4-35b-a3b-int8",
       "note": "The served model name is qwen4-35b-a3b-w8. Not run end to end through the installer on real cards: the card numbers come from hand-started servers (docs/install.md 'Status').",
       "verbatim_cites": [
-        {"file": "README.md", "text": "364 tok/s"},
-        {"file": "README.md", "text": "801 tok/s"},
-        {"file": "README.md", "text": "about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334)"},
-        {"file": "docs/install.md", "text": "about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter"},
-        {"file": "docs/install.md", "text": "the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one"},
-        {"file": "scripts/install.sh", "text": "W8_ONE_CARD_EXPERTS_GIB=30"},
-        {"file": "scripts/install.sh", "text": "ENGRAM_GIB=21"},
-        {"file": "scripts/install.sh", "text": "RAM_MARGIN_GIB=8"},
-        {"file": "scripts/install.sh", "text": "BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65"},
-        {"file": "docs/server-env.md", "text": "the int8 experts alone take 30.1 GiB of a 31.3 GiB card"}
+        {
+          "file": "README.md",
+          "text": "364 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "801 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334)"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "about 60 GB; disk wanted about 65 GB plus 1 GB for the drafter"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "the installer wants 59 GiB free for the first 1-card copy and 51 GiB more for each further one"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "W8_ONE_CARD_EXPERTS_GIB=30"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "ENGRAM_GIB=21"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "RAM_MARGIN_GIB=8"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "BAKED8_DL_GIB=60 BAKED8_NEED_GIB=65"
+        },
+        {
+          "file": "docs/server-env.md",
+          "text": "the int8 experts alone take 30.1 GiB of a 31.3 GiB card"
+        }
       ]
     },
     {
@@ -119,12 +203,21 @@
       "download_gib": 106,
       "download_gib_approx": false,
       "disk_need_gib": 190,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": true,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 24, "2": 24},
-      "ram_gib_by_tp": {"1": 29, "2": 29},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 24,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 29,
+        "2": 29
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "439-443 tok/s (1u), 1,122 tok/s (16u), 1M ctx",
@@ -136,16 +229,36 @@
       "vram_source": "24 GB or more per card: 32 GB Arc Pro B70 / B65 (PCI e223 / e222) run it at full size; a 24 GB Arc Pro B60 (e211) is accepted since rc2 with a smaller preset (XEN_CONTEXT=131072 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0, written by scripts/install.sh into copies.env; docs/install.md: 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; README Replications rows 2x B60 332 tok/s and 1x B60 201 tok/s)",
       "license_note": "Qwen4-35B-A3B is Qwen's (Apache-2.0). scripts/b70/bake.sh re-bakes the originals locally (round-to-nearest, no calibration data); nothing is re-hosted. Drafter as the 4-bit entry: RadixArk's DFlash2 (Apache-2.0, checked 8 Dec 2026).",
       "install_mode": "bline_install_sh",
-      "install_args": ["--from-source"],
+      "install_args": [
+        "--from-source"
+      ],
       "install_cmd": "scripts/bline-ctl.sh models install qwen4-35b-a3b-bf16",
       "note": "The download lands in <models-dir>/src and the bake writes <models-dir>/qwen4-35b-a3b-w4 (docs/install.md --models-dir). About 4 minutes of CPU baking, about 80 GB of disk for the 4-bit bake (docs/install.md step 5).",
       "verbatim_cites": [
-        {"file": "docs/install.md", "text": "about 106 GB"},
-        {"file": "docs/install.md", "text": "about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder"},
-        {"file": "docs/install.md", "text": "pre-baked files were built from Qwen's originals with that script"},
-        {"file": "README.md", "text": "439-443 tok/s"},
-        {"file": "README.md", "text": "1,122 tok/s"},
-        {"file": "docs/install.md", "text": "the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk"}
+        {
+          "file": "docs/install.md",
+          "text": "about 106 GB"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "about 190 GB when starting from nothing (106 GB source, 58 GB baked model, 21 GB work folder"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "pre-baked files were built from Qwen's originals with that script"
+        },
+        {
+          "file": "README.md",
+          "text": "439-443 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "1,122 tok/s"
+        },
+        {
+          "file": "docs/install.md",
+          "text": "the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk"
+        }
       ]
     },
     {
@@ -164,12 +277,24 @@
       "download_gib": 181,
       "download_gib_approx": false,
       "disk_need_gib": 175,
-      "cards_supported": [1, 2, 4],
+      "cards_supported": [
+        1,
+        2,
+        4
+      ],
       "cards_recommended": 4,
       "multi_copy_supported": true,
       "min_vram_per_card_gib": 32,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 32, "4": 32},
-      "ram_gib_by_tp": {"1": 64, "2": 48, "4": 32},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 32,
+        "4": 32
+      },
+      "ram_gib_by_tp": {
+        "1": 64,
+        "2": 48,
+        "4": 32
+      },
       "measured": true,
       "measured_speeds": {
         "4_cards": "353 tok/s decode (1 stream); 319 / 592 / 693 / 757 tok/s at 1 / 4 / 8 / 16 streams",
@@ -181,20 +306,53 @@
       "vram_source": "32 GB Arc Pro B70 / B65. Every published qwen38 row was measured on Arc Pro B70 (32 GB) cards.",
       "license_note": "Third-party download with its own licence, shown on the page it is downloaded from (README.md 'Model licences', docs/models.md 'Getting a model'): Intel's W4A16 AutoRound export and incoai's DFlash2 drafter (Apache-2.0). Neither is re-hosted by B-Line.",
       "install_mode": "bline_install_sh",
-      "install_args": ["--model", "qwen38"],
+      "install_args": [
+        "--model",
+        "qwen38"
+      ],
       "install_cmd": "scripts/bline-ctl.sh models install qwen38-flash-next-w4a16",
       "note": "Installed and served by scripts/install.sh --model qwen38 (4-card preset default; checks PCIe root-complex layout and auto-selects XEN_P2P_MODE=host across root complexes). On 1 or 2 cards it gets fits-slower because cold experts stay in host RAM.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "**353**"},
-        {"file": "README.md", "text": "319 / 592 / 693 / **757**"},
-        {"file": "README.md", "text": "**145**"},
-        {"file": "README.md", "text": "120 / 183 / 205 / **214**"},
-        {"file": "README.md", "text": "| `qwen38` | 4 / 2 / 1 |"},
-        {"file": "scripts/install.sh", "text": "Q38_DL_GIB=181 Q38_NEED_GIB=175"},
-        {"file": "scripts/install.sh", "text": "Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64"},
-        {"file": "scripts/data/qwen38-model.sha256", "text": "total size: 181.2 GB (181240433939 bytes"},
-        {"file": "models/presets/qwen38-flash-next.tp1.env", "text": "XEN_MOE_CPU=auto"},
-        {"file": "models/presets/qwen38-flash-next.tp4.env", "text": "XEN_MOE_CPU=off"}
+        {
+          "file": "README.md",
+          "text": "**353**"
+        },
+        {
+          "file": "README.md",
+          "text": "319 / 592 / 693 / **757**"
+        },
+        {
+          "file": "README.md",
+          "text": "**145**"
+        },
+        {
+          "file": "README.md",
+          "text": "120 / 183 / 205 / **214**"
+        },
+        {
+          "file": "README.md",
+          "text": "| `qwen38` | 4 / 2 / 1 |"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "Q38_DL_GIB=181 Q38_NEED_GIB=175"
+        },
+        {
+          "file": "scripts/install.sh",
+          "text": "Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64"
+        },
+        {
+          "file": "scripts/data/qwen38-model.sha256",
+          "text": "total size: 181.2 GB (181240433939 bytes"
+        },
+        {
+          "file": "models/presets/qwen38-flash-next.tp1.env",
+          "text": "XEN_MOE_CPU=auto"
+        },
+        {
+          "file": "models/presets/qwen38-flash-next.tp4.env",
+          "text": "XEN_MOE_CPU=off"
+        }
       ]
     },
     {
@@ -213,12 +371,21 @@
       "download_gib": 15,
       "download_gib_approx": true,
       "disk_need_gib": 20,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": false,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 24},
-      "ram_gib_by_tp": {"1": 16, "2": 16},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 16,
+        "2": 16
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "272 tok/s decode (1 stream); 227 / 461 / 687 / 769 tok/s at 1 / 4 / 8 / 16 streams (DSpine b16)",
@@ -235,12 +402,30 @@
       "launch_cmd": "XEN_MODEL_ENV=qwen38-27b scripts/start-server.sh",
       "note": "The 1-card easy-mode row ran with no drafter (README.md's Drafter column says 'none'), so its 94 tok/s is the number to quote for a single card.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "**272**"},
-        {"file": "README.md", "text": "227 / 461 / 687 / **769**"},
-        {"file": "README.md", "text": "**94**"},
-        {"file": "README.md", "text": "88 / 250 / **314**"},
-        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B)"},
-        {"file": "docs/qwen38-27b/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"}
+        {
+          "file": "README.md",
+          "text": "**272**"
+        },
+        {
+          "file": "README.md",
+          "text": "227 / 461 / 687 / **769**"
+        },
+        {
+          "file": "README.md",
+          "text": "**94**"
+        },
+        {
+          "file": "README.md",
+          "text": "88 / 250 / **314**"
+        },
+        {
+          "file": "README.md",
+          "text": "~6.5 GiB (Qwen 27B)"
+        },
+        {
+          "file": "docs/qwen38-27b/recommended-settings.md",
+          "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"
+        }
       ]
     },
     {
@@ -259,12 +444,21 @@
       "download_gib": 15,
       "download_gib_approx": true,
       "disk_need_gib": 20,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": false,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 24},
-      "ram_gib_by_tp": {"1": 16, "2": 16},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 16,
+        "2": 16
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "273 tok/s decode (1 stream); 224 / 448 / 652 / 783 tok/s at 1 / 4 / 8 / 16 streams (DSpine b16)",
@@ -281,11 +475,26 @@
       "launch_cmd": "XEN_MODEL_ENV=qwen38-27b-intel scripts/start-server.sh",
       "note": "models/presets/qwen38-27b-intel.env is the preset that starts this checkpoint (XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound); qwen38-27b.env starts the Swift-1.5 export instead.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "**273**"},
-        {"file": "README.md", "text": "224 / 448 / 652 / **783**"},
-        {"file": "README.md", "text": "**155**"},
-        {"file": "README.md", "text": "132 / 266 / **389**"},
-        {"file": "models/presets/qwen38-27b-intel.env", "text": "XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound"}
+        {
+          "file": "README.md",
+          "text": "**273**"
+        },
+        {
+          "file": "README.md",
+          "text": "224 / 448 / 652 / **783**"
+        },
+        {
+          "file": "README.md",
+          "text": "**155**"
+        },
+        {
+          "file": "README.md",
+          "text": "132 / 266 / **389**"
+        },
+        {
+          "file": "models/presets/qwen38-27b-intel.env",
+          "text": "XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound"
+        }
       ]
     },
     {
@@ -304,12 +513,21 @@
       "download_gib": 15,
       "download_gib_approx": true,
       "disk_need_gib": 20,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": false,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 24, "2": 24},
-      "ram_gib_by_tp": {"1": 16, "2": 16},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 24,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 16,
+        "2": 16
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "140 / 211 / 316 / 379 tok/s total at 1 / 2 / 4 / 6 streams; 255-261 tok/s for 4 users at ~90k context; decode deep in a document 107 (32k) / 108 (109k) tok/s; prefill 3,315 tok/s shallow and ~2,700 deep (two Arc Pro B60s, DSpine b16, 6 slots, trained QSA bank)",
@@ -325,12 +543,30 @@
       "launch_cmd": "XEN_MODEL_ENV=swift15-27b-int4-baked-qsa scripts/start-server.sh",
       "note": "The preset must be named (XEN_PRESET_EXPLICIT=1): without the trained bank it refuses to load (models/presets/swift15-27b-int4-baked-qsa.env header, docs/qwen38-27b/recommended-settings.md). README.md's supported-models row says its drafter is `qwen38-27b-dflash2-int4-gptq` or `dflash2` '(DSpine requires bf16 ...)', while docs/server-env.md and the shipped preset both use DSpine b16 with this int4 head ('an int4-only GPTQ head (swift15-27b-int4-baked)'); the catalog follows the shipped preset and records the contradiction.",
       "verbatim_cites": [
-        {"file": "docs/trained-k8v4-qsa.md", "text": "Two Arc Pro B60s, Swift-1.5 27B GPTQ int4 baked, DSpine b16 drafter, 6 slots. Results: 1 / 2 / 4 / 6 streams at 140 / 211 / 316 / 379 tok/s total"},
-        {"file": "docs/trained-k8v4-qsa.md", "text": "decode deep in a document 107 (32k) / 108 (109k) tok/s, prefill 3,315 tok/s shallow and ~2,700 deep"},
-        {"file": "docs/qwen38-27b/recommended-settings.md", "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"},
-        {"file": "models/presets/swift15-27b-int4-baked-qsa.env", "text": "the most that fit next to the trained summaries and the prefix cache on 24 GB cards"},
-        {"file": "docs/server-env.md", "text": "an int4-only GPTQ head (`swift15-27b-int4-baked`)"},
-        {"file": "README.md", "text": "*(DSpine requires bf16"}
+        {
+          "file": "docs/trained-k8v4-qsa.md",
+          "text": "Two Arc Pro B60s, Swift-1.5 27B GPTQ int4 baked, DSpine b16 drafter, 6 slots. Results: 1 / 2 / 4 / 6 streams at 140 / 211 / 316 / 379 tok/s total"
+        },
+        {
+          "file": "docs/trained-k8v4-qsa.md",
+          "text": "decode deep in a document 107 (32k) / 108 (109k) tok/s, prefill 3,315 tok/s shallow and ~2,700 deep"
+        },
+        {
+          "file": "docs/qwen38-27b/recommended-settings.md",
+          "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"
+        },
+        {
+          "file": "models/presets/swift15-27b-int4-baked-qsa.env",
+          "text": "the most that fit next to the trained summaries and the prefix cache on 24 GB cards"
+        },
+        {
+          "file": "docs/server-env.md",
+          "text": "an int4-only GPTQ head (`swift15-27b-int4-baked`)"
+        },
+        {
+          "file": "README.md",
+          "text": "*(DSpine requires bf16"
+        }
       ]
     },
     {
@@ -349,12 +585,21 @@
       "download_gib": 18,
       "download_gib_approx": true,
       "disk_need_gib": 24,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": false,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 24},
-      "ram_gib_by_tp": {"1": 16, "2": 16},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 16,
+        "2": 16
+      },
       "measured": false,
       "measured_speeds": {
         "note": "No measured speed is published for this checkpoint anywhere in this repository. It is absent from the README easy-mode table, from docs/models.md (which publishes no speeds at all). Nothing here may be quoted as a speed; measure it with xenithium-bench and add the row.",
@@ -370,9 +615,18 @@
       "launch_cmd": "XEN_MODEL_ENV=nanbeige43-33b scripts/start-server.sh",
       "note": "measured false on purpose: the UI and CLI must show 'no published measurement' rather than a number. models/presets/nanbeige43-33b.env runs TP2 with 8 slots and a 262,144-token context; .tp1.env drops to 4 slots.",
       "verbatim_cites": [
-        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"},
-        {"file": "README.md", "text": "(https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |"},
-        {"file": "models/presets/nanbeige43-33b.env", "text": "XEN_MODEL=~/models/nanbeige43-33b-int4"}
+        {
+          "file": "README.md",
+          "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"
+        },
+        {
+          "file": "README.md",
+          "text": "(https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |"
+        },
+        {
+          "file": "models/presets/nanbeige43-33b.env",
+          "text": "XEN_MODEL=~/models/nanbeige43-33b-int4"
+        }
       ]
     },
     {
@@ -391,12 +645,21 @@
       "download_gib": 22,
       "download_gib_approx": true,
       "disk_need_gib": 28,
-      "cards_supported": [1, 2],
+      "cards_supported": [
+        1,
+        2
+      ],
       "cards_recommended": 2,
       "multi_copy_supported": false,
       "min_vram_per_card_gib": 24,
-      "min_vram_per_card_gib_by_tp": {"1": 32, "2": 24},
-      "ram_gib_by_tp": {"1": 16, "2": 16},
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 16,
+        "2": 16
+      },
       "measured": true,
       "measured_speeds": {
         "2_cards": "502 tok/s decode (1 stream); 466 / 704 / 829 tok/s at 1 / 4 / 8 streams (DFlash 2, 8 slots)",
@@ -413,12 +676,30 @@
       "launch_cmd": "XEN_MODEL_ENV=flint-int4 scripts/start-server.sh",
       "note": "drafter_local_name flint-dflash2 is the folder name the docs use; the download repository is not published, so the CLI must say so instead of inventing a repo id. models/presets/flint-int4.tp1.env is the one-card preset (4 slots, 262,144 context).",
       "verbatim_cites": [
-        {"file": "README.md", "text": "**502**"},
-        {"file": "README.md", "text": "466 / 704 / **829**"},
-        {"file": "README.md", "text": "**334**"},
-        {"file": "README.md", "text": "312 / 456 / **534**"},
-        {"file": "README.md", "text": "full 262K context on a single card"},
-        {"file": "README.md", "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"}
+        {
+          "file": "README.md",
+          "text": "**502**"
+        },
+        {
+          "file": "README.md",
+          "text": "466 / 704 / **829**"
+        },
+        {
+          "file": "README.md",
+          "text": "**334**"
+        },
+        {
+          "file": "README.md",
+          "text": "312 / 456 / **534**"
+        },
+        {
+          "file": "README.md",
+          "text": "full 262K context on a single card"
+        },
+        {
+          "file": "README.md",
+          "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"
+        }
       ]
     },
     {
@@ -480,7 +761,7 @@
     },
     {
       "id": "bline-mini",
-      "name": "B-Line Mini (Inkling-2-Mini \u2014 Unified Hub)",
+      "name": "B-Line Mini (Inkling-2-Mini — Unified Hub)",
       "family": "Inkling-2-Mini",
       "variant": "Unified HF hub: pick your GPU tier (12-32 GB) + optional Drafter / KVQSA / SelfSpec / Engram / Vision",
       "tier": "bline",
@@ -522,7 +803,7 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-MXFP8-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) \u2014 Lossless NVFP4+MXFP8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) — Lossless NVFP4+MXFP8",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1
@@ -536,7 +817,7 @@
         {
           "id": "b50",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) \u2014 imatrix IQ3_S",
+          "label": "Arc Pro B50 (16 GB) — imatrix IQ3_S",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -550,7 +831,7 @@
         {
           "id": "b580-mix",
           "subfolder": "B580-12GB-IQ2_S-Mix",
-          "label": "Arc B580 (12 GB) \u2014 Quality IQ2_S Mix",
+          "label": "Arc B580 (12 GB) — Quality IQ2_S Mix",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -564,7 +845,7 @@
         {
           "id": "b580-128k",
           "subfolder": "B580-12GB-IQ2_S-128K",
-          "label": "Arc B580 (12 GB) \u2014 128K Long-Context IQ2_S",
+          "label": "Arc B580 (12 GB) — 128K Long-Context IQ2_S",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -623,7 +904,7 @@
     },
     {
       "id": "cascade3",
-      "name": "B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B \u2014 Unified Hub)",
+      "name": "B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B — Unified Hub)",
       "family": "Nemotron-Labs-Cascade-3-30B-A3B",
       "variant": "Unified HF hub: 5 imatrix GPU tiers (12-32 GB / 2x TP2) + optional DBlaze-V2 / Engram / Vision",
       "tier": "bline",
@@ -669,7 +950,7 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 \u2014 NVFP4-Q8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 — NVFP4-Q8",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -684,7 +965,7 @@
         {
           "id": "b50-iq3s",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) \u2014 Flagship imatrix IQ3_S (256K)",
+          "label": "Arc Pro B50 (16 GB) — Flagship imatrix IQ3_S (256K)",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -700,7 +981,7 @@
         {
           "id": "b50-1m",
           "subfolder": "B50-16GB-1M-Mix",
-          "label": "Arc Pro B50 (16 GB) \u2014 1M Context Mix",
+          "label": "Arc Pro B50 (16 GB) — 1M Context Mix",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -716,7 +997,7 @@
         {
           "id": "b580-iq2s",
           "subfolder": "B580-12GB-IQ2_S",
-          "label": "Arc B580 (12 GB) \u2014 Quality imatrix IQ2_S (64K)",
+          "label": "Arc B580 (12 GB) — Quality imatrix IQ2_S (64K)",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -732,7 +1013,7 @@
         {
           "id": "b580-iq2xs",
           "subfolder": "B580-12GB-IQ2_XS",
-          "label": "Arc B580 (12 GB) \u2014 128K + Drafter IQ2_XS",
+          "label": "Arc B580 (12 GB) — 128K + Drafter IQ2_XS",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -827,7 +1108,7 @@
         {
           "id": "qat-g256",
           "subfolder": "QAT-g256",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 QAT-g256 Flagship",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP — QAT-g256 Flagship",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -843,7 +1124,7 @@
         {
           "id": "w4-g32",
           "subfolder": "W4-g32",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 W4-g32",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP — W4-g32",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -859,7 +1140,7 @@
         {
           "id": "iq4-xs",
           "subfolder": "IQ4-XS",
-          "label": "Arc Pro B60 (24 GB) \u2014 IQ4-XS",
+          "label": "Arc Pro B60 (24 GB) — IQ4-XS",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -874,7 +1155,7 @@
         {
           "id": "mix-b22",
           "subfolder": "Mix-B22",
-          "label": "Arc Pro B50 (16 GB) \u2014 Mix-B22",
+          "label": "Arc Pro B50 (16 GB) — Mix-B22",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -888,7 +1169,7 @@
         {
           "id": "mix-a18",
           "subfolder": "Mix-A18",
-          "label": "Arc B580 (12 GB) \u2014 Mix-A18",
+          "label": "Arc B580 (12 GB) — Mix-A18",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -993,7 +1274,7 @@
         {
           "id": "mxfp4-q8",
           "subfolder": "MXFP4-Q8",
-          "label": "2x / 4x Arc Pro B70 (32 GB) \u2014 Native MXFP4-Q8",
+          "label": "2x / 4x Arc Pro B70 (32 GB) — Native MXFP4-Q8",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             2,
@@ -1008,7 +1289,7 @@
         {
           "id": "2xb60-mixed",
           "subfolder": "2xB60-Mixed",
-          "label": "2x Arc Pro B60 (24 GB) \u2014 Mixed IQ3_S + Q6_K",
+          "label": "2x Arc Pro B60 (24 GB) — Mixed IQ3_S + Q6_K",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             2,
@@ -1095,7 +1376,7 @@
         {
           "id": "q8_0",
           "subfolder": "Q8_0",
-          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 (12-32 GB) \u2014 Near-Lossless Q8_0 (4.07 GiB, KL 0.00078)",
+          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 (12-32 GB) — Near-Lossless Q8_0 (4.07 GiB, KL 0.00078)",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1109,7 +1390,7 @@
         {
           "id": "w4_g32-q8",
           "subfolder": "W4_G32-Q8",
-          "label": "Compact 8-12 GB GPUs & Thin Laptops \u2014 W4_G32-Q8 (2.69 GiB, KL 0.04371)",
+          "label": "Compact 8-12 GB GPUs & Thin Laptops — W4_G32-Q8 (2.69 GiB, KL 0.04371)",
           "min_vram_per_card_gib": 8,
           "cards_supported": [
             1
@@ -1132,6 +1413,108 @@
         }
       ],
       "note": "Unified B-Line hub (nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line): Q8_0 flagship (KL 0.00078) and W4_G32-Q8 speed tier (KL 0.04371) with optional Engram-L1 graft (--engram-graft). Optional zero-extra-weight self-speculation is enabled by passing --dory-loop-draft 1 (K=1 -> K=4) to bline-server.",
+      "verbatim_cites": []
+    },
+    {
+      "id": "hy41-flash",
+      "name": "Tencent Hy4.1-flash (Unified Hub)",
+      "family": "Hy4.1-flash",
+      "variant": "Unified HF hub: Official Lossless INT4-Main (80.53 GiB, 1x-4x B70 / 2x-4x B60) + Engram-FP8 (61.47 GiB, 0 VRAM) + DFly2.1 + SigLIP2 Vision",
+      "tier": "bline",
+      "arch": "hy41",
+      "preset": "hy41-flash",
+      "local_dir_name": "hy41-flash",
+      "repo": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line",
+      "drafter_repo": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line",
+      "drafter_local_name": "DFly2.1",
+      "manifest": null,
+      "download_gib": 81,
+      "download_gib_approx": false,
+      "disk_need_gib": 86,
+      "cards_supported": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "cards_recommended": 4,
+      "multi_copy_supported": true,
+      "min_vram_per_card_gib": 24,
+      "min_vram_per_card_gib_by_tp": {
+        "1": 32,
+        "2": 24,
+        "3": 32,
+        "4": 24
+      },
+      "ram_gib_by_tp": {
+        "1": 96,
+        "2": 64,
+        "3": 32,
+        "4": 16
+      },
+      "measured": false,
+      "measured_speeds": {
+        "note": "[TBD-SILICON] Live 1x/2x/3x/4x Intel Arc Pro B70/B60 speeds will be populated after Wave 1 bare-metal verification."
+      },
+      "size_source": "Verified Wave 1 unified HF subfolders: INT4-Main (80.53 GiB, 51/51 SHA256), Engram-FP8 (61.47 GiB, 9/9 SHA256), DFly2.1 (1.19 GiB, 2/2 SHA256), Vision-SigLIP2-Q8 (0.62 GiB, 2/2 SHA256).",
+      "ram_source": "Base host RAM floor using NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 4 cards (pure VRAM), 32 GiB on 3 cards, 64 GiB on 2 cards (Hot/Cold MoE offload), 96 GiB on 1 card (Hot/Cold MoE offload). Add +64 GiB RAM for <5 us/tok Host-RAM mmap Engram-FP8.",
+      "vram_source": "4x Intel Arc Pro B70 (32 GB) runs 100% pure VRAM (~23.0 GiB/card); 3x Arc Pro B70 (32 GB) runs native uneven EP3 {171,171,170}; 2x Arc Pro B70/B60 (24-32 GB) and 1x Arc Pro B70 (32 GB) run the exact same lossless INT4-Main pack via pinned Host-RAM hot/cold MoE offload.",
+      "license_note": "Tencent Hy4.1-flash-INT4 is distributed under the Tencent Hy License, Version 1.0 (derived from Apache-2.0 with Section 10 MaaS commercial terms).",
+      "install_mode": "unified_hf",
+      "install_args": [],
+      "install_cmd": "scripts/bline-ctl.sh models install hy41-flash --tier auto --with engram,drafter,vision",
+      "tiers": [
+        {
+          "id": "int4-main",
+          "subfolder": "INT4-Main",
+          "label": "1x-4x Arc Pro B70 (32 GB) / 2x-4x Arc Pro B60 (24 GB) — Official Lossless INT4-Main (80.53 GiB; pure VRAM on 3x/4x B70, Hot/Cold RAM MoE offload on 1x/2x)",
+          "min_vram_per_card_gib": 24,
+          "min_vram_per_card_gib_by_tp": {
+            "1": 32,
+            "2": 24,
+            "3": 32,
+            "4": 24
+          },
+          "cards_supported": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "download_gib": 81,
+          "disk_need_gib": 86,
+          "kv": "int4",
+          "context": 262144,
+          "extra_env": {}
+        }
+      ],
+      "addons": [
+        {
+          "id": "engram",
+          "subfolder": "Engram-FP8",
+          "label": "REQUIRED for full quality: Engram-FP8 zero-VRAM tables (61.47 GiB, HY41ENG1 bit-exact, RAM mmap / NVMe pread)",
+          "download_gib": 61.5,
+          "server_flag": "--engram-tables",
+          "needs_engram_tables": false
+        },
+        {
+          "id": "drafter",
+          "subfolder": "DFly2.1",
+          "label": "DFly2.1 5-layer KV/Index-shared speculative drafter (1.19 GiB)",
+          "download_gib": 1.2,
+          "server_flag": "--drafter-model",
+          "needs_engram_tables": false
+        },
+        {
+          "id": "vision",
+          "subfolder": "Vision-SigLIP2-Q8",
+          "label": "SigLIP2 Q8-g128 vision tower (0.62 GiB, up to 2048x2048, GPU or 0-VRAM CPU)",
+          "download_gib": 0.6,
+          "server_flag": "--vision-model",
+          "needs_engram_tables": false
+        }
+      ],
+      "note": "Unified B-Line hub (nxtlvltech/Tencent-Hy4.1-Flash-B-Line): one lossless INT4-Main pack scales across 1x, 2x, 3x, and 4x Intel Arc Pro B70/B60 GPUs. Always include --with engram for full model quality (0 VRAM via Host RAM mmap or NVMe pread), plus optional drafter (DFly2.1) and vision (SigLIP2 Q8).",
       "verbatim_cites": []
     }
   ]
