@@ -38,6 +38,20 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
+<summary><b>B-Line Dory 2.0 (NVIDIA-Nemotron-Labs-Dory2.0-4B)</b> · NVIDIA — <code>78.5–80.3 tok/s</code> (<code>K=4 loop_draft</code>) / <code>150.7 tok/s</code> (<code>K=1</code>) / <code>300.8 tok/s</code> (<code>C=16</code>) on 1× B70 (<code>90.1%</code> read floor), <code>48.3%</code> Tech OCR Vision (<code>v1.5.3</code>)</summary>
+<br>
+
+New native C++20/SYCL/ESIMD looped hybrid **Householder-3 Gated DeltaNet + Pure-NoPE GQA (`24Q/8KV`)** engine (`src/arch/dory2/`, 14 Prelude + 24×`K` Loop + 14 Coda) with Battlemage DPAS VNNI-2 `W4_G32`/`Q8_0` kernels (`544 GB/s` = `90.1%` B70 read floor), graphed zero-extra-weight `K=1 -> K=4` self-speculation (`--dory-loop-draft 1`, `τ = 3.66–3.75`), `256K` `last_loop` `int4` KV in `6.07 GiB` (`11K` NIAH PASS), opt-in **MIT `DeepSeek-Vision-Q8` (`405.8 MiB`) + Apache-2.0 `Vision-Graft V3` (`40.15 MB`)** (`48.33%` unseen technical OCR — `82.0%` code, `76.0%` terminal, `0.45–0.78 s` GPU / `0.000 GiB` CPU, `1/6` OOD real diagrams, `0%` text degradation), and opt-in Prelude Layer-1 DeepSeek Engram pilot (`72.05 MiB`, OFF by default):
+
+| Pack / Hardware (`1× Arc Pro B70`, `--kv int4`) | Disk &amp; Live KL | `K=4` `loop_draft` (`T=1.0 / Greedy`) | `K=1` Elastic / `C=16` | `4K` Prefill (`K=4 / K=1`) | Unified HF Hub |
+|---|---|---|---|---|---|
+| **Flagship Near-Lossless (`Q8_0`)** (B70/B60/B50/B580/B390) | `4.07 GiB` · `KL 0.00078` | **`59.5` / `63.1 tok/s`** (`49.1` plain) | **`113.0`** / **`251.5 tok/s`** | **`1,027` / `2,503 tok/s`** | [`Q8_0`](https://huggingface.co/nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line/tree/main/Q8_0) |
+| **Ultra-Compact (`W4_G32-Q8`)** (8–12 GB GPUs / 16 GB laptops) | `2.69 GiB` · `KL 0.04371` | **`78.5` / `80.3 tok/s`** (`66.1` plain) | **`150.7`** / **`300.8 tok/s`** | **`1,043` / `2,547 tok/s`** | [`W4_G32-Q8`](https://huggingface.co/nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line/tree/main/W4_G32-Q8) |
+| **Opt-In Add-Ons (`Vision-Graft` · `DeepSeek-Vision-Q8` · `Engram-L1`)** | `40.15 MB` + `405.8 MiB` · `72.05 MiB` (OFF by default) | `0.45–0.78 s` GPU OCR (`+0.41 GiB`) / `0.000 GiB` CPU | `48.33%` tech OCR (`82%` code / `76%` term) | `0.0000%` text delta | [`NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line`](https://huggingface.co/nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line) |
+
+</details>
+
+<details open>
 <summary><b>B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B)</b> · NVIDIA — <code>157.0 tok/s</code> (<code>T=1.0</code>) / <code>160.1 tok/s</code> (Greedy, <code>195.2</code> p90) w/ <code>DBlaze-V2</code> on 1× B70, <code>704 tok/s</code> 2× B70 <code>C=16</code>, <code>+12.5 pp</code> DeepSeek Engram (<code>v1.5.2</code>)</summary>
 <br>
 
@@ -235,4 +249,4 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 **B-Line** is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
 B-Line is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`); upstream copyright and modification notices are preserved in [NOTICE](NOTICE). Not endorsed by Niluthon or any model creator.
 
-Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, Thinking Machines, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@glorysdj`, `@nicois`, `@kemnitzs`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).
+Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, Thinking Machines, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@glorysdj`, `@nicois`, `@kemnitzs`, `@higumalu`, `@jaredgibb`, `@hnws`, `@fogliaye91-cmd`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).
