@@ -1452,9 +1452,16 @@
         "3": 16,
         "4": 16
       },
-      "measured": false,
+      "measured": true,
       "measured_speeds": {
-        "note": "[TBD-SILICON] Live 1x/2x/3x/4x Intel Arc Pro B70/B60 end-to-end speeds and [TBD-KL-W2] Wave 2 KL scores will be populated after bare-metal verification. Verified Battlemage XMX ESIMD MoE microbench (1x B70): 0.038-0.054 ms/layer (1.5-2.2 ms across 41 layers for k=1..8 DFly2.1 tokens)."
+        "4x_b70_int4_main": "29.8-30.3 tok/s plain (T=1.0), 37.0 tok/s DFly2.1 (exact_match=True), 471.9 tok/s 4K PF, 88.5 tok/s C=4; 1M ctx in 24.41 GiB/card (81K NIAH exact)",
+        "3x_b70_iq3s_flagship": "34.8 tok/s plain (T=1.0), 44.1 tok/s T=1.0 / 44.4 tok/s greedy DFly2.1 (exact_match=True), 312.0 tok/s 4K PF; KL=0.02085 (95.62% top-1), 23.99 GiB weights + 3.81 GiB 1M KV",
+        "3x_b70_int4_main": "30.2-30.7 tok/s plain (T=1.0), 38.3 tok/s DFly2.1 (exact_match=True), 100% pure VRAM (27.12 GiB/card)",
+        "2x_b70_iq2s_mix": "32.3 tok/s plain (T=1.0), 40.6 tok/s T=1.0 / 42.6 tok/s greedy DFly2.1 (exact_match=True), 391.3 tok/s 4K PF; KL=0.06291 (91.25% top-1), 28.39 GiB weights, 0 cold RAM",
+        "2x_b60_iq2xxs_mix": "32.4 tok/s plain (T=1.0), 391.2 tok/s 4K PF; KL=0.11192 (89.69% top-1), 22.60 GiB weights + 0.14 GiB KV = 22.74 GiB/card, 0 cold RAM",
+        "2x_b70_int4_hybrid": "22.1-24.1 tok/s plain (T=1.0), 26.7 tok/s DFly2.1 (exact_match=True), 92.4% VRAM hit via hy41.xrc",
+        "1x_b70_int4_hybrid": "16.6-19.1 tok/s plain (T=1.0), 19.4 tok/s DFly2.1 (exact_match=True), 64.4% VRAM hit + 64T AVX2 cold MoE",
+        "source": "B-Line v1.5.4 live Intel Arc Pro B70 runs (NEO 26.44.40734.8, SYCL_UR_USE_LEVEL_ZERO_V2=1, FAULT_DELTA=0)."
       },
       "size_source": "Wave 1 verified SHA256SUMS: INT4-Main (80.53 GiB, 51/51), Engram-FP8 (61.47 GiB, 9/9), DFly2.1 (1.19 GiB, 2/2), Vision-SigLIP2-Q8 (0.62 GiB, 2/2). Wave 2 imatrix pure-VRAM packs: 3xB70-96GB-IQ3S-Flagship (71.14 GiB), 2xB70-64GB-IQ2S-Mix (57.56 GiB), 2xB60-48GB-IQ2XXS-Mix (45.97 GiB).",
       "ram_source": "Base host RAM floor using NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 4x/3x/2x cards (100% pure-VRAM Wave 1/Wave 2 packs), 96 GiB on 1x B70 (lossless INT4-Main + AVX2 Hot/Cold MoE offload). Add +64 GiB RAM for <5 us/tok Host-RAM mmap Engram-FP8.",
@@ -1481,7 +1488,7 @@
         {
           "id": "3xb70-iq3s",
           "subfolder": "3xB70-96GB-IQ3S-Flagship",
-          "label": "3x Arc Pro B70 (96 GB) / 4x Arc Pro B60 (96 GB) \u2014 imatrix Pure-VRAM IQ3_S+INT4 Flagship (71.14 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "label": "3x Arc Pro B70 (96 GB) / 4x Arc Pro B60 (96 GB) \u2014 imatrix Pure-VRAM IQ3_S+INT4 Flagship (71.14 GiB, KL 0.02085, 95.62% top-1, 44.1 tok/s DFly2.1)",
           "min_vram_per_card_gib": 24,
           "min_vram_per_card_gib_by_tp": {
             "3": 32,
@@ -1500,7 +1507,7 @@
         {
           "id": "2xb70-iq2s",
           "subfolder": "2xB70-64GB-IQ2S-Mix",
-          "label": "2x Arc Pro B70 (64 GB) \u2014 imatrix Pure-VRAM IQ2_S+IQ3_S Mix (57.56 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "label": "2x Arc Pro B70 (64 GB) \u2014 imatrix Pure-VRAM IQ2_S+IQ3_S Mix (57.56 GiB, KL 0.06291, 91.25% top-1, 40.6 tok/s DFly2.1)",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             2
@@ -1514,7 +1521,7 @@
         {
           "id": "2xb60-iq2xxs",
           "subfolder": "2xB60-48GB-IQ2XXS-Mix",
-          "label": "2x Arc Pro B60 (48 GB) \u2014 imatrix Pure-VRAM IQ2_XXS+IQ2_S Mix (45.97 GiB, 100% pure VRAM, KL [TBD-KL-W2])",
+          "label": "2x Arc Pro B60 (48 GB) \u2014 imatrix Pure-VRAM IQ2_XXS+IQ2_S Mix (45.97 GiB, KL 0.11192, 89.69% top-1, 32.4 tok/s plain in 22.74 GiB/card)",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             2

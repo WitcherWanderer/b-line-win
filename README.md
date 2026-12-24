@@ -38,6 +38,23 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
+<summary><b>Tencent Hy4.1-flash</b> · Tencent — <code>44.1 / 44.4 tok/s</code> on 3× B70 (<code>IQ3_S</code>), <code>40.6 / 42.6 tok/s</code> on 2× B70 (<code>IQ2_S</code>), <code>37.0 tok/s</code> on 4× B70 (<code>INT4</code>), <code>32.4 tok/s</code> on 2× B60 (<code>22.74 GiB/card</code>), <code>1M</code> ctx + Native Engram + <code>DFly2.1</code> + <code>SigLIP2</code> Vision (<code>v1.5.4</code>)</summary>
+<br>
+
+New native C++20/SYCL/ESIMD architecture (`src/arch/hy41/`, `42` layers, `512` routed experts, hybrid `12× DSA MLA + 30× SWA`, `4`-stream IHC, native 4-layer `HY41ENG1` `FP8` Engram at `0.000 GiB` VRAM) with Wave 1E roofline optimizations (`Q8_G32` VNNI-2 XMX dense `-4.20 GiB/card`, `WIRE_I8` P2P AllReduce, persistent `L0-42L-single` SYCL graphs) and Wave 2 5-domain `imatrix` pure-VRAM `IQ3_S / IQ2_S / IQ2_XXS` Xe2 XMX DPAS MoE kernels (`0.038–0.054 ms/L`, `0` spills) — scaling from **`1× B70` Hybrid** to **`2× B60 / 2× B70 / 3× B70 / 4× B70` 100% pure VRAM** with **`1M` context (`24.41 GiB/card` on `4× B70`, `81K` NIAH exact)** and lossless `DFly2.1` speculative decoding (`exact_match=True`):
+
+| Pack / Hardware (`--kv int4 --graphs 1`) | Disk &amp; V2 KL | Plain (`T=1.0`) | `DFly2.1` (`T=1.0` / Greedy) | `4K` Prefill &amp; VRAM | Unified HF Hub |
+|---|---|---|---|---|---|
+| **4× Arc Pro B70 (`INT4-Main`)** | `80.53 GiB` · **`KL 0.00000`** (`100%`) | **`30.3 tok/s`** | **`37.0 tok/s`** (`exact_match`) | **`471.9 tok/s`** · `20.60 GiB` (`24.41 GiB` @ `1M` KV, `C=4` `88.5`) | [`INT4-Main`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/INT4-Main) |
+| **3× Arc Pro B70 (`IQ3_S Flagship`)** | `71.14 GiB` · **`KL 0.02085`** (`95.62%`) | **`34.8 tok/s`** | **`44.1` / `44.4 tok/s`** (`exact_match`) | **`312.0 tok/s`** · `23.99 GiB` (`27.80 GiB` @ `1M` KV) | [`3xB70-96GB-IQ3S-Flagship`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/3xB70-96GB-IQ3S-Flagship) |
+| **2× Arc Pro B70 (`IQ2_S Mix`)** | `57.56 GiB` · **`KL 0.06291`** (`91.25%`) | **`32.3 tok/s`** | **`40.6` / `42.6 tok/s`** (`exact_match`) | **`391.3 tok/s`** · `28.39 GiB` (`0` cold RAM) | [`2xB70-64GB-IQ2S-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB70-64GB-IQ2S-Mix) |
+| **2× Arc Pro B60 (`IQ2_XXS Mix`)** | `45.97 GiB` · **`KL 0.11192`** (`89.69%`) | **`32.4 tok/s`** | — | **`391.2 tok/s`** · **`22.74 GiB/card`** (`0` cold RAM) | [`2xB60-48GB-IQ2XXS-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB60-48GB-IQ2XXS-Mix) |
+| **1×–3× Arc Pro B70 (`INT4-Main` Lossless)** | `80.53 GiB` · `KL 0.00000` | `16.6–30.7 tok/s` | `19.4 / 26.7 / 38.3 tok/s` | `3× B70` `100%` VRAM (`27.12 GiB`); `1×/2×` 64T AVX2 cold MoE | [`Tencent-Hy4.1-Flash-B-Line`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line) |
+| **Required / Optional Add-Ons** | `Engram-FP8` (`61.47 GiB`, `0` VRAM) · `DFly2.1` (`1.19 GiB`) · `SigLIP2-Q8` (`0.62 GiB`) | `HY41ENG1` bit-exact `mmap`/`pread` | `exact_match=True` | `SigLIP2` `2048×2048` (`cos 0.999943`, GPU or `0` VRAM CPU) | [Setup Guide](docs/hy41-flash.md) |
+
+</details>
+
+<details>
 <summary><b>B-Line Dory 2.0 (NVIDIA-Nemotron-Labs-Dory2.0-4B)</b> · NVIDIA — <code>78.5–80.3 tok/s</code> (<code>K=4 loop_draft</code>) / <code>150.7 tok/s</code> (<code>K=1</code>) / <code>300.8 tok/s</code> (<code>C=16</code>) on 1× B70 (<code>90.1%</code> read floor), <code>48.3%</code> Tech OCR Vision (<code>v1.5.3</code>)</summary>
 <br>
 
