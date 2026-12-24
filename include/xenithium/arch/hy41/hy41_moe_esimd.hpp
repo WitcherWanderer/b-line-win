@@ -128,4 +128,70 @@ void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int
                                  float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                  float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
 
+
+// ---------------------------------------------------------------------------
+// 3) Unified Mixed-Matrix (gu_fmt, dn_fmt) Wave 1 + Wave 2 Dispatch
+//    Supports every Team 1 Wave 1 & Wave 2 per-layer mix with 0 extra user flags:
+//      (int4, int4), (iq3s, int4), (iq3s, iq3s), (iq2s, iq3s), (iq2s, iq2s),
+//      (iq2xxs, iq2s), (iq2xxs, iq2xxs).
+// ---------------------------------------------------------------------------
+enum class Hy41MatrixFmt : uint8_t {
+  int4 = 0,    // Wave 1 official INT4-g128 offset-8 (132 B / 256 weights incl. BF16 scales)
+  iq2xxs = 1,  // GGML IQ2_XXS (66 B / 256)
+  iq2s = 3,    // GGML IQ2_S   (82 B / 256)
+  iq3s = 4,    // GGML IQ3_S   (110 B / 256)
+};
+
+inline constexpr bool hy41_fmt_is_iq(Hy41MatrixFmt f) { return f != Hy41MatrixFmt::int4; }
+
+inline constexpr Hy41IqFmt hy41_to_iq_fmt(Hy41MatrixFmt f) {
+  switch (f) {
+    case Hy41MatrixFmt::iq2xxs: return Hy41IqFmt::iq2xxs;
+    case Hy41MatrixFmt::iq2s: return Hy41IqFmt::iq2s;
+    case Hy41MatrixFmt::iq3s: return Hy41IqFmt::iq3s;
+    default: return Hy41IqFmt::iq3s;
+  }
+}
+
+inline constexpr const char *hy41_matrix_fmt_name(Hy41MatrixFmt f) {
+  switch (f) {
+    case Hy41MatrixFmt::int4: return "int4";
+    case Hy41MatrixFmt::iq3s: return "iq3_s";
+    case Hy41MatrixFmt::iq2s: return "iq2_s";
+    case Hy41MatrixFmt::iq2xxs: return "iq2_xxs";
+  }
+  return "unknown";
+}
+
+// Host golden oracle for any mixed (gu_fmt, dn_fmt) layer (raw GGML bytes for IQ, u32+bf16 for INT4).
+struct Hy41MixedHostJob {
+  const uint32_t *gu_int4_packed = nullptr;
+  const uint16_t *gu_int4_scale = nullptr;
+  const uint8_t *gu_iq_raw = nullptr;
+  const uint32_t *dn_int4_packed = nullptr;
+  const uint16_t *dn_int4_scale = nullptr;
+  const uint8_t *dn_iq_raw = nullptr;
+  const int32_t *tok_pos = nullptr;
+  const float *tok_w = nullptr;
+  int n_tok = 0;
+};
+
+void hy41_moe_mixed_host_ref(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,
+                             Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,
+                             const uint16_t *lat_in_bf16,
+                             const Hy41MixedHostJob *jobs, int n_jobs,
+                             float *lat_out_f32, bool zero_out = true);
+
+// Unified device dispatcher for ANY (gu_fmt, dn_fmt) layer combination!
+// Caller populates int4_jobs_dev if either gu_fmt or dn_fmt is int4, and iq_jobs_dev if either is IQ.
+// Reuses the exact 0-spill <=124 B BMG ESIMD/XMX kernels with explicit sycl::event chaining.
+void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
+                                    Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,
+                                    const Hy41IqTablesDev *tables,
+                                    const bf16 *lat_in,
+                                    const Hy41Int4BatchedJob *int4_jobs_dev,
+                                    const Hy41IqBatchedJob *iq_jobs_dev,
+                                    float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                    float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
+
 }  // namespace xenithium::arch::hy41
