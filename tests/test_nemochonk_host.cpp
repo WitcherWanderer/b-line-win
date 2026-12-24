@@ -1071,6 +1071,23 @@ int main() try {
     p[17] ^= 0x01;
     check(!arch::nemochonk::verify_upload_health_pattern(p.data(), p.size(), 1), "health pattern catches flip");
   }
+  {
+    // Issue #115: opt-in XEN_NEMO_RAM_TAPE mode parsing & rank gating
+    using arch::nemochonk::nemo_rank_uses_host_tape;
+    using arch::nemochonk::parse_nemo_ram_tape_mode;
+    check(parse_nemo_ram_tape_mode(nullptr) == 0, "ram_tape unset -> off");
+    check(parse_nemo_ram_tape_mode("") == 0, "ram_tape empty -> off");
+    check(parse_nemo_ram_tape_mode("0") == 0 && parse_nemo_ram_tape_mode("off") == 0 &&
+              parse_nemo_ram_tape_mode("bogus") == 0,
+          "ram_tape 0/off/unknown -> off");
+    check(parse_nemo_ram_tape_mode("1") == 1 && parse_nemo_ram_tape_mode("rank0") == 1 &&
+              parse_nemo_ram_tape_mode("TRUE") == 1,
+          "ram_tape 1/rank0/TRUE -> rank0");
+    check(parse_nemo_ram_tape_mode("all") == 2 && parse_nemo_ram_tape_mode("ALL") == 2, "ram_tape all/ALL -> all");
+    check(!nemo_rank_uses_host_tape(0, 0) && !nemo_rank_uses_host_tape(0, 1), "mode 0 uses device on all ranks");
+    check(nemo_rank_uses_host_tape(1, 0) && !nemo_rank_uses_host_tape(1, 1), "mode 1 uses host only on rank 0");
+    check(nemo_rank_uses_host_tape(2, 0) && nemo_rank_uses_host_tape(2, 1), "mode 2 uses host on all ranks");
+  }
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';
