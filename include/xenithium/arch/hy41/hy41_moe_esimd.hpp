@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+//
+// Deliverable B:
+//   1. Multi-row (k=1..8) vectorized BMG ESIMD INT4-g128 LatentMoE kernels (single-expert &
+//      2-launch batched multi-expert worklist dispatch, reading every 1536x1536 weight ONCE across
+//      all k drafted tokens, <= 128 B ESIMD payload, 0 [bmg] register spills).
+//   2. Wave 2 SOA-16 multi-row (k=1..8) BMG ESIMD IQ3_S (110 B/256), IQ2_S (82 B/256), and
+//      IQ2_XXS (66 B/256) LatentMoE kernels + repacker + host reference oracle.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <sycl/sycl.hpp>
+
+namespace xenithium::arch::hy41 {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// ---------------------------------------------------------------------------
+// 1) Multi-Row (k=1..8) & Batched Multi-Expert INT4-g128 ESIMD Kernels
+// ---------------------------------------------------------------------------
+
+// Device-readable worklist entry for batched 2-launch dispatch of all active hot experts in a layer.
+// Keep k <= 8 (experts with > 8 routed tokens are split into multiple <= 8-token jobs by the host).
+struct Hy41Int4BatchedJob {
+  const uint32_t *gu_packed;  // [2 * moe_inter, moe_hidden / 8]
+  const bf16 *gu_scale;       // [2 * moe_inter, moe_hidden / 128]
+  const uint32_t *dn_packed;  // [moe_hidden, moe_inter / 8]
+  const bf16 *dn_scale;       // [moe_hidden, moe_inter / 128]
+  int32_t tok_pos[8];         // token row indices into lat_in [total_rows, moe_hidden]
+  float tok_w[8];             // routing weights
+  int32_t n_tok;              // 1..8
+  int32_t pad;
+};
+static_assert(sizeof(Hy41Int4BatchedJob) == 104, "compact POD job descriptor");
+
+// Single-expert multi-row (k=1..8) INT4-g128 ESIMD kernel.
+// Reads gate_up & down weights ONCE across all n_tok rows (up to 8x less weight traffic vs 1-row!).
+// act_scratch: [n_tok, moe_inter] BF16. Accumulates into pre-zeroed lat_out_f32; caller must pass distinct tok_pos[0..n_tok-1].
+void k_hy41_moe_int4_multirow_esimd(sycl::queue &q, int n_tok, int moe_hidden, int moe_inter,
+                                    const bf16 *lat_in, const int32_t *tok_pos, const float *tok_w,
+                                    const uint32_t *gu_packed, const bf16 *gu_scale,
+                                    const uint32_t *dn_packed, const bf16 *dn_scale,
+                                    float swiglu_limit, bf16 *act_scratch, float *lat_out_f32);
+
+// 2-launch (+ deterministic reduce) batched multi-expert INT4-g128 ESIMD dispatch for an entire layer!
+// jobs_dev: device-readable array of n_jobs Hy41Int4BatchedJob entries.
+// act_scratch: [n_jobs * 8, moe_inter] BF16.
+// part_scratch: [n_jobs * 8, moe_hidden] F32 (deterministic zero-atomic reduction into lat_out_f32).
+void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
+                                   const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
+                                   float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                   float *lat_out_f32, bool zero_out = true);
+
+// ---------------------------------------------------------------------------
+// 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
+// ---------------------------------------------------------------------------
+enum class Hy41IqFmt : uint8_t {
+  iq2xxs = 1,  // 66 B / 256 weights
+  iq2s = 3,    // 82 B / 256 weights
+  iq3s = 4,    // 110 B / 256 weights
+};
+
+inline constexpr size_t hy41_iq_block_bytes(Hy41IqFmt fmt) {
+  switch (fmt) {
+    case Hy41IqFmt::iq2xxs: return 66;
+    case Hy41IqFmt::iq2s: return 82;
+    case Hy41IqFmt::iq3s: return 110;
+  }
+  return 0;
+}
+
+// Lossless in-memory SOA-16 tile repack (+0 bytes VRAM, 32-byte aligned per 16-lane slice):
+// Input : [n_exp, out_dim, nb, blk_bytes] row-major GGML IQ3_S / IQ2_S / IQ2_XXS blocks (out_dim % 16 == 0).
+// Output: [n_exp, out_dim/16, nb, blk_bytes/2, 16] uint16_t.
+void repack_hy41_iq_soa16(const uint8_t *src, uint8_t *dst,
+                          int n_exp, int out_dim, int cols, Hy41IqFmt fmt);
+
+// Exact GGML host row dequantizers (for host parity tests & CPU fallback; cols % 256 == 0).
+void dequant_hy41_iq_row_host(const uint8_t *src_row, float *dst_f32, int cols, Hy41IqFmt fmt);
+
+// Exact host reference oracle for Wave 2 IQ3_S / IQ2_S / IQ2_XXS LatentMoE (row-major GGML weights).
+struct Hy41IqHostJob {
+  const uint8_t *gu_raw = nullptr;  // [2 * moe_inter, (moe_hidden/256) * blk_bytes]
+  const uint8_t *dn_raw = nullptr;  // [moe_hidden, (moe_inter/256) * blk_bytes]
+  const int32_t *tok_pos = nullptr;
+  const float *tok_w = nullptr;
+  int n_tok = 0;
+};
+
+void hy41_moe_iq_host_ref(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,
+                          Hy41IqFmt fmt, const uint16_t *lat_in_bf16,
+                          const Hy41IqHostJob *jobs, int n_jobs,
+                          float *lat_out_f32, bool zero_out = true);
+
+// Device lookup tables uploaded once per card (10.6 KB total across all 3 formats!).
+struct Hy41IqTablesDev {
+  uint32_t *iq3s_grid = nullptr;    // [512]   (2 KB)
+  uint64_t *iq2s_grid = nullptr;    // [1024]  (8 KB)
+  uint64_t *iq2xxs_grid = nullptr;  // [256]   (2 KB)
+  uint8_t *ksigns_128 = nullptr;    // [128]   (128 B)
+};
+
+Hy41IqTablesDev upload_hy41_iq_tables(sycl::queue &q);
+void free_hy41_iq_tables(sycl::queue &q, Hy41IqTablesDev &tab);
+
+// Device-readable worklist entry for batched Wave 2 IQ3_S / IQ2_S / IQ2_XXS dispatch (SOA-16 layout).
+struct Hy41IqBatchedJob {
+  const uint16_t *gu_soa16;  // [(2 * moe_inter)/16, moe_hidden/256, blk_bytes/2, 16]
+  const uint16_t *dn_soa16;  // [moe_hidden/16, moe_inter/256, blk_bytes/2, 16]
+  int32_t tok_pos[8];
+  float tok_w[8];
+  int32_t n_tok;             // 1..8
+  int32_t pad;
+};
+static_assert(sizeof(Hy41IqBatchedJob) == 88, "compact POD IQ job descriptor");
+
+// Batched multi-row (k=1..8) SOA-16 BMG ESIMD Wave 2 LatentMoE kernel for IQ3_S, IQ2_S, and IQ2_XXS!
+// Strict <= 128 B ESIMD payload, 0 [bmg] register spills, deterministic zero-atomic reduction.
+void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
+                                 Hy41IqFmt fmt, const Hy41IqTablesDev &tables,
+                                 const bf16 *lat_in, const Hy41IqBatchedJob *jobs_dev,
+                                 float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                 float *lat_out_f32, bool zero_out = true);
+
+}  // namespace xenithium::arch::hy41
