@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "xenithium/util/transport.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
 
 namespace fs = std::filesystem;
 namespace u = xenithium::util;
@@ -861,6 +862,11 @@ int main() {
   test_peer_residency_failure();
   test_mode_parse();
   test_spin_backoff_parse();
+  // PR #116: wire_pause() must strip kWireLocalSlots (bit 31) so LOCAL_POLL + STEP_ROWS=32 never spins 2^31 cycles.
+  expect(xenithium::kernels::wire_pause(0u, 64u) == 64u, "wire_pause: 0 -> default");
+  expect(xenithium::kernels::wire_pause(xenithium::kernels::kWireLocalSlots, 64u) == 64u, "wire_pause: flag only -> default");
+  expect(xenithium::kernels::wire_pause(xenithium::kernels::kWireLocalSlots | 256u, 64u) == 256u, "wire_pause: flag+256 -> 256");
+  expect(xenithium::kernels::wire_pause(512u, 64u) == 512u, "wire_pause: 512 -> 512");
   test_path_parser();
   test_fake_sysfs_octo();
   test_fake_sysfs_shared_switch();
