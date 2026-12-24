@@ -85,6 +85,16 @@ xenithium_sycl(xenithium_ds41_vision)
 target_include_directories(xenithium_ds41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_ds41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
 
+add_library(xenithium_hy41_vision STATIC vision/hy41_vision.cpp)
+xenithium_sycl(xenithium_hy41_vision)
+target_include_directories(xenithium_hy41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_hy41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
+
+add_library(xenithium_hy41_dfly21 STATIC arch/hy41/hy41_dfly21.cpp)
+xenithium_sycl(xenithium_hy41_dfly21)
+target_include_directories(xenithium_hy41_dfly21 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(xenithium_hy41_dfly21 PUBLIC xenithium_rt xenithium_model xenithium_util Threads::Threads)
+
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
 target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu xenithium_ds41_vision)
