@@ -142,6 +142,10 @@ inline constexpr uint32_t wire_pause(uint32_t spin_backoff, uint32_t none) {
   const uint32_t p = spin_backoff & ~kWireLocalSlots;
   return p ? p : none;
 }
+static_assert(wire_pause(0u, 64u) == 64u);
+static_assert(wire_pause(kWireLocalSlots, 64u) == 64u);
+static_assert(wire_pause(kWireLocalSlots | 256u, 64u) == 256u);
+static_assert(wire_pause(512u, 64u) == 512u);
 
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
