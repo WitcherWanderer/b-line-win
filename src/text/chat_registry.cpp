@@ -106,7 +106,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id, const std
   // a developer role the template knows is kept, else it is renamed to system
   const bool developer = tpl.find("'developer'") != std::string::npos || tpl.find("\"developer\"") != std::string::npos;
   say("Jinja renderer over " + from + (t->iterates_content() ? " (content as parts)" : " (content as one string)"));
-  std::string img_ph = (arch_id == "nemotron_h") ? std::string("<SPECIAL_998>") : std::string();
+  std::string img_ph = (arch_id == "nemotron_h" || arch_id == "dory2") ? std::string("<SPECIAL_998>") : std::string();
   return make_jinja_chat_format(std::move(base), std::move(t), std::move(globals), developer, std::move(img_ph));
 }
 
