@@ -236,6 +236,13 @@ int server_main(int argc, char **argv) {
   const xenithium::util::WslProbe wsl_probe = xenithium::util::wsl_probe();
   const bool wsl = xenithium::util::wsl_mode_of(o.wsl);
   setenv("XEN_WSL", wsl ? "1" : "0", 1);
+#ifndef _WIN32  // a Linux driver workaround; the Windows build keeps the runtime's default
+  if (o.vision != 0 && o.vision_cpu == 0) {
+    // oneAPI 2026.2 UR Level Zero v2 + NEO 26.44 + oneDNN v3.13.2 segfaults in libze_intel_gpu.so.1
+    // on back-to-back GPU matmul calls; default to Level Zero v1 when GPU vision is active (user env wins).
+    setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+  }
+#endif
   const int wsl_keepalive_s = o.wsl_keepalive_s >= 0 ? o.wsl_keepalive_s : wsl ? xenithium::util::kWslKeepaliveS : 0;
   if (wsl)
     std::fprintf(stderr, "server: WSL2 mode %s (%s): free VRAM is estimated from the card's total less a %.2f GiB margin "

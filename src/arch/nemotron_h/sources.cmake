@@ -1,0 +1,13 @@
+xenithium_arch_sources(nemotron_h
+  HOST
+    config.cpp
+    arch.cpp
+    vision_bridge.cpp
+  DEVICE
+    mamba2_kernels.cpp
+    attn_kernels.cpp
+    moe_kernels.cpp
+    model.cpp
+  SERVE
+    serve.cpp
+)

@@ -35,6 +35,7 @@ std::unique_ptr<ChatFormat> make_inkling_chat_format();
 // thinking, the options) from `base. keep_developer: the template has a developer role of its own (else it is
 // renamed / merged into system).
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl,
-                                                         json::Value globals, bool keep_developer);
+                                                         json::Value globals, bool keep_developer,
+                                                         std::string image_placeholder = {});
 
 }  // namespace xenithium:text

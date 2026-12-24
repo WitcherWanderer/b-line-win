@@ -689,6 +689,33 @@ void test_cli_options_and_engram_json_resolve(const fs::path &tmp) {
         "resolve_layer1_engram_json prefers engram-L1.json when both exist");
   check(EG::resolve_layer1_engram_json((d1 / "engram.json").string()) == (d1 / "engram.json").string(),
         "resolve_layer1_engram_json accepts direct JSON file path");
+
+  // 5. Fallback next to --engram-graft when manifest is absent from --engram-tables
+  const fs::path d_empty = tmp / "tab_empty";
+  const fs::path d_ad = tmp / "adapter_dir";
+  const fs::path d_ad_empty = tmp / "adapter_empty";
+  fs::create_directories(d_empty);
+  fs::create_directories(d_ad);
+  fs::create_directories(d_ad_empty);
+  const fs::path ad_file = d_ad / "graft.safetensors";
+  { std::ofstream(ad_file) << "x"; }
+  { std::ofstream(d_ad / "engram.json") << "{}"; }
+  check(EG::resolve_layer1_engram_json(d_empty.string(), ad_file.string()) == (d_ad / "engram.json").string(),
+        "resolve_layer1_engram_json falls back to engram.json next to --engram-graft");
+  { std::ofstream(d_ad / "engram-L1.json") << "{}"; }
+  check(EG::resolve_layer1_engram_json(d_empty.string(), ad_file.string()) == (d_ad / "engram-L1.json").string(),
+        "resolve_layer1_engram_json prefers engram-L1.json in --engram-graft fallback dir");
+  check(EG::resolve_layer1_engram_json(d1.string(), ad_file.string()) == (d1 / "engram.json").string(),
+        "resolve_layer1_engram_json keeps --engram-tables primary over --engram-graft fallback");
+  bool threw_both = false;
+  try {
+    (void)EG::resolve_layer1_engram_json(d_empty.string(), (d_ad_empty / "graft.safetensors").string());
+  } catch (const std::exception &e) {
+    const std::string msg = e.what();
+    threw_both = (msg.find(d_empty.string()) != std::string::npos) &&
+                 (msg.find(d_ad_empty.string()) != std::string::npos);
+  }
+  check(threw_both, "resolve_layer1_engram_json error names both --engram-tables and --engram-graft dirs");
 }
 
 void test_clean_room_ip_gate() {

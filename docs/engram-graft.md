@@ -46,8 +46,12 @@ python3 scripts/make-engram-json.py \
 | Flag | Default | Description |
 |---|---|---|
 | `--engram-graft <path>` | *(off)* | Path to clean-room Apache-2.0 Layer-1 graft adapter (`.safetensors`). |
-| `--engram-tables <dir>` | *(none)* | Directory containing the user's local Layer-1 Engram table + `engram.json` + donor `tokenizer.json`. |
+| `--engram-tables <dir>` | *(none)* | Directory containing the user's local Layer-1 Engram table + `engram-L1.json` (or `engram.json`) + donor `tokenizer.json`. In `v1.5.2+`, if no manifest is found in `<dir>`, B-Line also checks the directory next to `--engram-graft`. |
 | `--engram-graft-alpha <float>` | `1.0` | Residual injection scale (`0.0` = bit-exact off-switch; `1.0` = calibrated full strength). |
+
+**Manifest placement:** Place `engram-L1.json` (or `engram.json`) inside `--engram-tables <dir>` alongside your Layer-1 shard and donor `tokenizer.json`; starting in `v1.5.2`, B-Line also checks next to `--engram-graft <path>` as a fallback if the manifest is not in `--engram-tables`.
+
+> **24 GB Intel Arc Pro B60 tip:** If running Muse + Vision + Engram on `24 GB` Arc Pro B60 cards, pass `--vision-cpu 1` to free `~1.94 GiB` VRAM on Card 0, or set `XEN_MUSE_KV_HOST=1` with `--qsa-model` to cut multi-slot global KV to `~10.6 GiB/card`.
 
 ## Quick Start (`2× Intel Arc Pro B70`, Muse-Glimmer-1.5-30B + DBlaze-P8 + Engram V3)
 

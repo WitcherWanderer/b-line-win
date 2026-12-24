@@ -1,4 +1,5 @@
 #include "xenithium/arch/inkling2/model.hpp"
+#include "xenithium/arch/inkling2/vision.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 
 #include "attn_kernels.hpp"
@@ -406,6 +407,7 @@ struct Model::Impl {
   std::unique_ptr<DFlare> dflare;
   std::unique_ptr<InklingKvQsa> kvqsa;
   std::unique_ptr<SelfSpecLoRA> selfspec_lora;
+  const Inkling2VisionStore *vision_store = nullptr;
   bool selfspec_prelude_reuse = true;
   bf16 *d_pre_stack0 = nullptr;  // [max_rows_cap, H] cached Prelude d_stack[0]
   bf16 *d_pre_stack1 = nullptr;  // [max_rows_cap, H] cached Prelude d_stack[1]
@@ -1069,7 +1071,7 @@ struct Model::Impl {
   void forward_slot_body(int slot, int rows, int pos0, const int32_t *pos0_dev,
                          const int32_t *parent_dev, bool save_ver_sconv, bool capture_taps,
                          float *logits_dst, int compute_logits_rows, int loc_sp, int glob_sp,
-                         int phase = 0, bool graft_on = false) {
+                         int phase = 0, bool graft_on = false, const int32_t *vis_host_tokens = nullptr) {
     const int H = cfg.hidden;
     const int QD = cfg.heads * cfg.head_dim;
     const int KVD = cfg.kv_heads * cfg.head_dim;
@@ -1096,7 +1098,26 @@ struct Model::Impl {
     const int v_end = (phase == 1) ? coda_visit_idx : static_cast<int>(visits.size());
 
     if (phase != 2) {
-      mark(t_embed, [&] { k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, rows, H, cfg.rms_eps); });
+      mark(t_embed, [&] {
+        k_embed_q8_norm(q, d_ids, emb_q8, embed_norm, d_stack, rows, H, cfg.rms_eps);
+        if (vis_host_tokens && vision_store) {
+          const int32_t V = cfg.vocab;
+          int r = 0;
+          while (r < rows) {
+            if (vis_host_tokens[r] < V) { ++r; continue; }
+            const int r0 = r;
+            const int64_t base_row = static_cast<int64_t>(vis_host_tokens[r0]) - V;
+            while (r < rows && vis_host_tokens[r] >= V &&
+                   static_cast<int64_t>(vis_host_tokens[r]) - V == base_row + (r - r0)) {
+              ++r;
+            }
+            const int span = r - r0;
+            q.memcpy(d_stack + static_cast<size_t>(r0) * H,
+                     vision_store->row_ptr(base_row),
+                     static_cast<size_t>(span) * H * sizeof(bf16));
+          }
+        }
+      });
     } else {
       v_begin = coda_visit_idx;
       num_blocks = coda_num_blocks;
@@ -1365,7 +1386,21 @@ struct Model::Impl {
   void forward_slot(int slot, const int32_t *host_tokens, int rows, int pos0,
                     const int32_t *parent_dev, bool save_ver_sconv, bool capture_taps,
                     float *logits_dst, int compute_logits_rows) {
-    h_ids.assign(host_tokens, host_tokens + rows);
+    bool has_vis = false;
+    h_ids.resize(static_cast<size_t>(rows));
+    if (vision_store) {
+      const int32_t V = cfg.vocab;
+      for (int r = 0; r < rows; ++r) {
+        if (host_tokens[r] >= V) {
+          has_vis = true;
+          h_ids[static_cast<size_t>(r)] = 0;
+        } else {
+          h_ids[static_cast<size_t>(r)] = host_tokens[r];
+        }
+      }
+    } else {
+      std::memcpy(h_ids.data(), host_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
+    }
     q.memcpy(d_ids, h_ids.data(), static_cast<size_t>(rows) * sizeof(int32_t));
 
     const int loc_sp = bucket_splits(std::min(pos0 + rows, cfg.sliding_window), true, max_splits, rows, cfg.heads);
@@ -1375,7 +1410,7 @@ struct Model::Impl {
     const int glob_sp = bucket_splits(eff_glob_len, false, max_splits, rows, cfg.heads);
     const bool graft_on = (graft != nullptr && graft->alpha() != 0.0f);
 
-    if (graphs_on && rows <= max_rows_cap && (logits_dst == nullptr || logits_dst == d_logits)) {
+    if (!has_vis && graphs_on && rows <= max_rows_cap && (logits_dst == nullptr || logits_dst == d_logits)) {
       q.fill<int32_t>(d_pos0, pos0, 1);
       const GKey key{slot, rows, save_ver_sconv ? 1 : 0, capture_taps ? 1 : 0,
                      compute_logits_rows, parent_dev ? 1 : 0, loc_sp, glob_sp};
@@ -1438,7 +1473,8 @@ struct Model::Impl {
       eager_pos_d = d_pos0;
     }
     forward_slot_body(slot, rows, pos0, eager_pos_d, parent_dev, save_ver_sconv, capture_taps,
-                      logits_dst, compute_logits_rows, loc_sp, glob_sp, 0, graft_on);
+                      logits_dst, compute_logits_rows, loc_sp, glob_sp, 0, graft_on,
+                      has_vis ? host_tokens : nullptr);
   }
 
   void forward_multi_slot_body(const std::vector<int> &slots_v, bool capture_taps, int loc_sp, int glob_sp,
@@ -2431,6 +2467,10 @@ std::string Model::drafter_name() const {
 }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 sycl::queue &Model::queue() { return m_->q; }
+void Model::set_vision_store(const Inkling2VisionStore *store) {
+  m_->vision_store = store;
+}
+
 void Model::set_engram_graft(engram_graft::GraftLayer *graft) {
   if (m_->graft != graft) {
     m_->q.wait();
@@ -2489,7 +2529,17 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   while (off < n) {
     const int chunk = std::min(m_->max_b, n - off);
     const bool is_last = (off + chunk == n);
-    if (m_->graft) m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
+    if (m_->graft) {
+      if (m_->vision_store) {
+        std::vector<int32_t> sg(static_cast<size_t>(chunk));
+        const int32_t V = m_->cfg.vocab;
+        const int32_t img_tok = m_->vision_store->config().image_token_id;
+        for (int k = 0; k < chunk; ++k) sg[static_cast<size_t>(k)] = (tokens[off + k] >= V) ? img_tok : tokens[off + k];
+        m_->graft->begin_prefill_chunk(slot, sg.data(), chunk);
+      } else {
+        m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
+      }
+    }
     m_->forward_slot(slot, tokens + off, chunk, ss.pos, nullptr, false, want_taps,
                      is_last ? m_->d_logits : nullptr, is_last ? 1 : 0);
     if (want_taps) m_->dflare->ingest_context(slot, m_->d_taps, ss.pos, chunk);
@@ -2513,7 +2563,17 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
   int off = 0;
   while (off < n) {
     const int chunk = std::min(m_->max_b, n - off);
-    if (m_->graft) m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
+    if (m_->graft) {
+      if (m_->vision_store) {
+        std::vector<int32_t> sg(static_cast<size_t>(chunk));
+        const int32_t V = m_->cfg.vocab;
+        const int32_t img_tok = m_->vision_store->config().image_token_id;
+        for (int k = 0; k < chunk; ++k) sg[static_cast<size_t>(k)] = (tokens[off + k] >= V) ? img_tok : tokens[off + k];
+        m_->graft->begin_prefill_chunk(slot, sg.data(), chunk);
+      } else {
+        m_->graft->begin_prefill_chunk(slot, tokens + off, chunk);
+      }
+    }
     m_->forward_slot(slot, tokens + off, chunk, ss.pos, nullptr, false, want_taps, nullptr, 0);
     if (want_taps) m_->dflare->ingest_context(slot, m_->d_taps, ss.pos, chunk);
     // Project d_final_h[0..chunk-1] in tiles of max_rows_cap into d_logits and emit via on_rows

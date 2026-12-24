@@ -117,6 +117,11 @@ void argmax_val_rows(sycl::queue &q, const float *logits, int rows, int n, int32
 // h = bf16(silu(bf16(g)) * bf16(u)) from the fp32 [rows][2 inter] gate | up projection.
 void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
 void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16);
+// The same with the QAT g256 correction of the gate | up matmul added first (XEN_MUSE_QAT_CORR_FUSE): gu holds the main
+// s8 x s4 product only; g, u += sum_i rs_in[r][i] corr[i][col] (fp32, i ascending over ng_in_pad), rs_in [rows][ng_in_pad],
+// corr [ng_in_pad][2 inter] (onednn_qat_g256_repack's). rs_in must not alias rs_bf16.
+void swiglu_qat_prequant_corr(sycl::queue &q, const float *gu, int inter, int rows, const bf16 *rs_in, int ng_in_pad, const bf16 *corr,
+                              int8_t *aq, float *sa, bf16 *rs_bf16);
 
 // dst[i] = float(src[i]): the two-card sum's bf16 output back to fp32 for post_norm_add (TP2).
 void bf16_to_f32(sycl::queue &q, const bf16 *src, float *dst, size_t n);

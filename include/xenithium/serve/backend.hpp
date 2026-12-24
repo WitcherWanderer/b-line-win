@@ -185,6 +185,9 @@ void log_warm_up_wire_errors(uint32_t bits);
 
 // The tighter card's free VRAM (sysman) in GiB, -1 when unknown.
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab);
+// Card-0 (rank 0) free VRAM in GiB, -1 when unknown (non-throwing; used for vision auto-fallback).
+double card0_vram_free_gib(const l0::Loader &loader, const Fabric &fab);
+double card0_vram_free_gib(int card_index);
 
 // The cards of the deployment checked against the visible devices; throws OptionError. tp1_ok: the arch runs TP1 too
 // (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38).

@@ -41,4 +41,29 @@ struct Config {
   static Config parse(const std::string &json_text);
 };
 
+// v1.5.2 UX policy helpers (host-testable, shared across serve.cpp, engine_model.cpp, and arch.cpp).
+struct Tp2RowPolicy {
+  bool row_split = false;
+  bool conflict = false;  // true only when user explicitly set XEN_MUSE_TP2_ROW=1 with incompatible features
+};
+
+bool muse_kv_host_env_on(const char *env_kv_host);
+Tp2RowPolicy resolve_muse_tp2_row_policy(int tp, bool need_col_split, const char *tp2_row_env);
+
+struct QatPolicy {
+  std::string qdir;
+  bool qat_on = false;
+  bool qat_full = false;
+  bool qat_onednn = false;
+  bool qat_head = false;
+  bool auto_discovered_sibling = false;
+};
+
+QatPolicy resolve_muse_qat_policy(const std::string &model_dir, bool mix_on,
+                                  const char *env_qat_dir, const char *env_qat,
+                                  const char *env_qat_full, const char *env_qat_onednn,
+                                  const char *env_qat_head);
+
+std::string muse_kv_host_tip(bool kv_host_global, bool has_qsa_model);
+
 }  // namespace xenithium::arch::muse

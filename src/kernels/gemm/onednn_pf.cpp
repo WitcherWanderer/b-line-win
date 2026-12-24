@@ -521,6 +521,9 @@ dnnl::matmul &prim_qat_main(Dev &d, int m, int n, int k, int ldc) {
   auto it = d.prims.find(kk);
   if (it != d.prims.end()) return it->second;
   dnnl::primitive_attr attr;
+  // run-to-run identical results: without it oneDNN may pick a gemm with a non-deterministic reduction (BMG: greedy
+  // replies differed between server launches, issue #105); same speed on B70, same bits on Arc B390
+  attr.set_deterministic(true);
   attr.set_scales(DNNL_ARG_SRC, 3, {1, 256}, dt::f32);
   attr.set_scales(DNNL_ARG_WEIGHTS, 3, {256, 1}, dt::f16);
   const dnnl::memory::desc smd({m, k}, dt::s8, tag::ab);
@@ -546,6 +549,7 @@ dnnl::matmul &prim_qat_corr(Dev &d, int m, int n, int ng, int ldc) {
   auto it = d.prims.find(kk);
   if (it != d.prims.end()) return it->second;
   dnnl::primitive_attr attr;
+  attr.set_deterministic(true);  // see prim_qat_main
   dnnl::post_ops po;
   po.append_sum(1.0f);
   attr.set_post_ops(po);
@@ -644,7 +648,7 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, i
 }
 
 sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs_bf16,
-                                 const uint8_t *w_ba_s4, const sycl::half *s256, const bf16 *corr_bf16, float *out, int ldc) {
+                                 const uint8_t *w_ba_s4, const sycl::half *s256, const bf16 *corr_bf16, float *out, int ldc, bool with_corr) {
   if (n % 16 || k % 256) throw std::invalid_argument("onednn_qat_g256_gemm: n % 16, k % 256");
   const int ng = k / 256;
   const int ng_pad = qat_ng_pad(k);
@@ -665,6 +669,15 @@ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8
   if (p.on) {
     q.wait();
     t0 = std::chrono::steady_clock::now();
+  }
+  if (!with_corr) {
+    auto ev = dnnl::sycl_interop::execute(mm_main, d.st, args_main);
+    if (p.on) {
+      q.wait();
+      p.main_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      p.gemm_calls += 1;
+    }
+    return ev;
   }
   dnnl::sycl_interop::execute(mm_main, d.st, args_main);
   if (p.on) {

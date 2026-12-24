@@ -89,6 +89,12 @@ xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 
 target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-in test-time MoE top-k + token_alpha (Eq. 4): the routing math vs a full-softmax reference, the lane algorithm, default identity, bounds / refusals, Config
 target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(inkling2-vision-host TIMEOUT 120 LIBS xenithium_arch xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+if(XENITHIUM_NEMOCHONK)
+  target_compile_definitions(xenithium-test-inkling2-vision-host PRIVATE XENITHIUM_HAS_NEMOCHONK=1)
+endif()
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(XENITHIUM_NEMOCHONK)
@@ -317,3 +323,6 @@ target_compile_options(xenithium-test-ds41-core-xmx-card PRIVATE -ffp-contract=o
 # c840: one-card gate + bench for the XMX indexer score (idx_xmx.cpp, XEN_DS41_IDX_XMX=1) vs the scalar fast kernel (GPU label)
 xenithium_test(ds41-idx-xmx-card GPU TIMEOUT 1800 SOURCE ds41_idx_xmx_card_test.cpp LIBS xenithium_ds41)
 target_compile_options(xenithium-test-ds41-idx-xmx-card PRIVATE -ffp-contract=off -fno-fast-math)
+
+xenithium_test(nemotron-h-host SOURCE nemotron_h_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-nemotron-h-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

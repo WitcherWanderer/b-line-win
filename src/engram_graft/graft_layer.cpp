@@ -238,7 +238,7 @@ GraftLayer::GraftLayer(sycl::queue &q,
 
 std::unique_ptr<GraftLayer> GraftLayer::open(const std::vector<sycl::queue *> &queues, const GraftLayerConfig &cfg) {
   const GraftAdapter adapter = GraftAdapter::load(cfg.adapter_path);
-  const std::string l1_json = resolve_layer1_engram_json(cfg.tables_dir);
+  const std::string l1_json = resolve_layer1_engram_json(cfg.tables_dir, cfg.adapter_path);
   const ds41::engram::Plan plan = load_layer1_plan(l1_json);
   auto store = std::make_shared<GraftRowStore>(plan, cfg.cache_cfg);
   auto hasher = std::make_shared<Layer1Hasher>(plan);

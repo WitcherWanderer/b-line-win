@@ -67,6 +67,30 @@ Upstream main with #84-#86, then with #87 too. Each leg is a fresh server; legs 
 
 MTP accepts 2.2 tokens per step on this mix. TTFT for the short category prompts is 114-162 ms.
 
+## Muse-Glimmer-1.5-30B
+
+The W4-g32 pack with Meta's INT4 QAT g256 overlay on oneDNN (`XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1
+XEN_MUSE_QAT_ONEDNN=1 XEN_MUSE_QAT_DIR=...`), `--tp 1 --slots 1 --kv int8 --draft-vocab 0`, uses about 25 GiB.
+Decode is 7.9 tok/s without a drafter (129 ms per step against 120 ms for the 13.7 GB the step reads). With the
+DBlaze-P8 drafter, `--drafter-int4 1 --drafter-wide 15 --drafter-tree 7 --drafter-tree-wide 31` was the fastest of
+the tree widths 7 / 15 / 23 / 31 (33-58 tok/s greedy on four chat prompts). `--draft-vocab 98304` / `32768` and
+`--copy-lookup 1` were slower.
+
+- **`XEN_MUSE_QAT_CORR_FUSE=1`** (numerics switch, off by default, TP1): the gate | up projection runs its QAT main
+  matmul alone and the swiglu prequant adds the g256 correction (rs . corr, fp32) itself, instead of a second oneDNN
+  matmul that reads and writes the whole fp32 [rows][2 x 19968] output again. That pass is bandwidth-bound and costs
+  about 10 % of a B390 prefill; on B70 (5x the bandwidth) it is cheap and the switch is slightly slower (4K TTFT 1.33 -> 1.38 s), so keep it off there.
+
+  | B390, `bline-server`, 256 out, legs A B B A | 4K TTFT | 32K TTFT | decode |
+  | --- | --- | --- | --- |
+  | off (temp 0 / 0.7) | 4.26 / 4.26 s, 4.27 / 4.26 s | 36.17 / 36.13 s, 36.10 / 36.06 s | 7.4-7.8 tok/s |
+  | on (temp 0 / 0.7) | 3.87 / 3.86 s, 3.87 / 3.87 s | 33.35 / 33.51 s, 33.65 / 33.69 s | 7.5-7.7 tok/s |
+
+  The correction's sum runs in another order, so logits move: teacher-forced on the ten
+  `tools/muse-forward/prompts.tsv` prompts (748 rows, full vocabulary), KL(main || switch) is 1.45e-3 mean, 1.6e-2
+  p99, top-1 739/748. Against the CPU reference (`xenithium-muse-forward`, the INT4 checkpoint) it is 3.64e-3 with the
+  switch and 3.36e-3 without, top-1 733 and 734 of 748.
+
 ## Not supported yet
 
 - More than one slot has not been measured on B390.

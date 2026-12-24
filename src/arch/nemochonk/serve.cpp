@@ -1,4 +1,5 @@
 #include "xenithium/arch/nemochonk/serve.hpp"
+#include "xenithium/serve/vision_headroom.hpp"
 #include "serve_options.hpp"
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/util/cards.hpp"
@@ -60,7 +61,7 @@ void check(const serve::Options &o) {
   if (!o.engram_graft.empty()) {
     try {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       (void)engram_graft::load_layer1_plan(l1_json);
       if (ad.meta.insertion_layer != 1)
         throw serve::OptionError("NemoChonk --engram-graft requires insertion_layer == 1 (got " +
@@ -126,7 +127,7 @@ public:
                std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o)) {
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
-      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
       const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
       auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
       const std::string store_desc = store->describe();
@@ -166,7 +167,10 @@ public:
                    double(model_.spill_record_bytes(o.context)) / 1048576.);
     }
     if (o.vision != 0 || o.vision_cpu != 0) {
-      const bool cpu_offload = (o.vision_cpu != 0);
+      const auto vdec = serve::decide_vision_cpu_fallback(
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 1.9);
+      serve::log_vision_cpu_fallback(vdec);
+      const bool cpu_offload = vdec.use_cpu;
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
       auto enc = std::make_unique<PixtralVisionEncoder>(cpu_offload ? nullptr : model_.card0_queue(), pack_dir,
                                                         cpu_offload, o.threads);

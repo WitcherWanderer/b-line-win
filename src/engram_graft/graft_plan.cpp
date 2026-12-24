@@ -11,17 +11,38 @@
 
 namespace xenithium::engram_graft {
 
-std::string resolve_layer1_engram_json(const std::string &tables_dir) {
+std::string resolve_layer1_engram_json(const std::string &tables_dir, const std::string &graft_path) {
   namespace fs = std::filesystem;
   if (tables_dir.empty())
     throw std::runtime_error("engram_graft: --engram-tables directory is empty");
   const fs::path p(tables_dir);
   std::error_code ec;
   if (fs::is_regular_file(p, ec)) return p.string();
-  const fs::path l1 = p / "engram-L1.json";
-  if (fs::is_regular_file(l1, ec)) return l1.string();
-  const fs::path full = p / "engram.json";
-  if (fs::is_regular_file(full, ec)) return full.string();
+  auto check_dir = [&](const fs::path &dir, std::string &found) -> bool {
+    std::error_code dec;
+    const fs::path l1 = dir / "engram-L1.json";
+    if (fs::is_regular_file(l1, dec)) { found = l1.string(); return true; }
+    const fs::path full = dir / "engram.json";
+    if (fs::is_regular_file(full, dec)) { found = full.string(); return true; }
+    return false;
+  };
+  std::string found;
+  if (check_dir(p, found)) return found;
+
+  fs::path adapter_dir;
+  if (!graft_path.empty()) {
+    const fs::path gp(graft_path);
+    std::error_code gec;
+    adapter_dir = fs::is_directory(gp, gec) ? gp : gp.parent_path();
+    if (!adapter_dir.empty() && adapter_dir != p) {
+      if (check_dir(adapter_dir, found)) return found;
+    }
+  }
+  if (!adapter_dir.empty() && adapter_dir != p) {
+    throw std::runtime_error(
+        "engram_graft: neither engram-L1.json nor engram.json found in --engram-tables (" + tables_dir +
+        ") or next to --engram-graft (" + adapter_dir.string() + ")");
+  }
   throw std::runtime_error("engram_graft: neither engram-L1.json nor engram.json found in " + tables_dir);
 }
 

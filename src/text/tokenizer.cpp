@@ -145,13 +145,16 @@ bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 // (tokenizer.json stores the CR / LF as the regex escapes \r \n, unlike Flint's file.)
 constexpr std::string_view kTekkenWords =
     R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+constexpr std::string_view kNemotronWords =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 // End of kTekkenWords' match at c[i] in c[0, n) (alternatives in order, each with the backtracking its
 // quantifiers imply; every code point starts some alternative, so the pieces tile the text).
-size_t match_tekken(const char32_t *c, size_t n, size_t i) {
+size_t match_tekken(const char32_t *c, size_t n, size_t i, bool with_contractions = true, size_t max_digits = 3) {
   auto A = [&](size_t k) { return k < n && uni::is_case_lead(c[k]); };  // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
   auto B = [&](size_t k) { return k < n && uni::is_case_tail(c[k]); };  // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
   auto contraction = [&](size_t e) -> size_t {
+    if (!with_contractions) return e;
     if (e + 1 < n && c[e] == U'\'') {
       const char32_t y = c[e + 1];
       if (uni::folds_to(y, 's') || uni::folds_to(y, 't') || uni::folds_to(y, 'm') || uni::folds_to(y, 'd')) return e + 2;
@@ -192,7 +195,7 @@ size_t match_tekken(const char32_t *c, size_t n, size_t i) {
   // \p{N}{1,3}
   if (uni::is_number(x)) {
     size_t e = i + 1;
-    while (e < n && e - i < 3 && uni::is_number(c[e])) ++e;
+    while (e < n && e - i < max_digits && uni::is_number(c[e])) ++e;
     return e;
   }
   // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
@@ -543,6 +546,7 @@ struct Tokenizer::Impl {
   bool tekken = false;  // Tekken v15 byte ranks and case-sensitive split, without NFC
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
   bool o200k = false;   // the pre-tokenizer is the GPT-4o / o200k word pattern (Muse-Glimmer-1.5, "inkling2")
+  bool nemotron_tok = false;  // Nemotron-H / Cascade-3 o200k variant (no contractions, single-digit \p{N})
   bool dsv41 = false;  // ... or DeepSeek-V4.1's (same, with match_dsv41 as its third Split)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
@@ -639,6 +643,7 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
   if (!flint) {
     if (rx && *rx == kTekkenWords) o200k = true;
+    else if (rx && *rx == kNemotronWords) { o200k = true; nemotron_tok = true; }
     else if (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM)) return fail("pre_tokenizer: split pattern not implemented");
   }
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
@@ -1116,7 +1121,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   if (o200k) {
     size_t i = 0;
     while (i < cps.size()) {
-      const size_t j = match_tekken(cps.data(), cps.size(), i);
+      const size_t j = match_tekken(cps.data(), cps.size(), i, !nemotron_tok, nemotron_tok ? 1 : 3);
       if (ascii) {
         bpe(text.substr(i, j - i), out);
       } else {

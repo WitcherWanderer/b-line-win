@@ -154,6 +154,13 @@ struct EngineModel::Impl {
     return cut;
   }
   static size_t lane_flag_off(int hop, int par, int lane) { return static_cast<size_t>(((hop * 2 + par) * 8 + lane) * 4); }
+  // the reduce-scatter exchange's flags follow: one per source card
+  static size_t rs_flag_off(int hop, int par, int lane, int src) { return 128 + static_cast<size_t>((((hop * 2 + par) * 8 + lane) * 4 + src) * 4); }
+  static constexpr size_t kLaneFlagWords = 128 + 2 * 2 * 8 * 4 * 4;
+  static bool env_on(const char *name) {
+    const char *e = std::getenv(name);
+    return e && std::string(e) == "1";
+  }
   std::array<int, 4> mlp_il = {0, 0, 0, 0};     // per-card intermediate width (256-aligned; TP4: 5120,5120,4864,4864)
   std::array<int, 4> mlp_i_off = {0, 0, 0, 0};  // per-card intermediate offset into [0, cfg.intermediate)
   int mlp_il_max = 0, mlp_il_min = 0;
@@ -178,6 +185,9 @@ struct EngineModel::Impl {
   bool qat_on = false;
   bool qat_full = false;
   bool qat_onednn = false;
+  // XEN_MUSE_QAT_CORR_FUSE=1 (numerics switch, off by default; TP1): the gate | up matmul's g256 correction rs . corr is
+  // added inside the swiglu prequant instead of by a second oneDNN matmul over the fp32 output (one read + write less)
+  bool qat_corr_fuse = [] { const char *v = std::getenv("XEN_MUSE_QAT_CORR_FUSE"); return v && std::string(v) == "1"; }();
   bool qat_head = false;
   struct LayerW {
     W4E q, k, v, gate, o, mlp_gu, mlp_down;                 // this card's g32 slice
@@ -232,6 +242,7 @@ struct EngineModel::Impl {
     int8_t *qat_aq = nullptr;
     float *qat_sa = nullptr;
     bf16 *qat_rs = nullptr;
+    bf16 *qat_rs_in = nullptr;  // XEN_MUSE_QAT_CORR_FUSE: the gate | up matmul's input row sums (swiglu reads them while it writes qat_rs)
     char *spill_bounce = nullptr;
     size_t spill_bounce_bytes = 0;
   };
@@ -433,6 +444,10 @@ struct EngineModel::Impl {
       fn(reinterpret_cast<char *>(S.kv_k[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
       fn(reinterpret_cast<char *>(S.kv_v[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
     }
+    if (kvqsa && cfg.local[static_cast<size_t>(l)] == 0) {
+      const int gi = kvqsa->global_index(l);
+      if (gi >= 0) fn(kvqsa->block_keys(c, gi, slot), static_cast<size_t>(n_pages) * MuseKvQsa::kKeyBytesPerPage);
+    }
   }
 
   bool ensure_bounce(int c) {
@@ -536,6 +551,16 @@ struct EngineModel::Impl {
         off += len;
       });
     }
+    if (kvqsa) {
+      for (int l = 0; l < cfg.layers; ++l) {
+        if (cfg.local[static_cast<size_t>(l)] != 0) continue;
+        const int gi = kvqsa->global_index(l);
+        if (gi >= 0) {
+          out.push_back(DevSpan{kvqsa->raw_ring(c, gi, slot), host_base + off, MuseKvQsa::kRawRingBytesPerLayer});
+          off += MuseKvQsa::kRawRingBytesPerLayer;
+        }
+      }
+    }
   }
 
   void collect_glob_spans(int c, int slot, int n_pages, char *host_base, std::vector<DevSpan> &out) const {
@@ -584,8 +609,11 @@ struct EngineModel::Impl {
         loc_rp = cs[0].ring_pages[static_cast<size_t>(l)];
         loc_shard_bytes += static_cast<size_t>(loc_rp) * bpp;
       } else {
-        glob_page_shard_bytes += bpp;
+        glob_page_shard_bytes += bpp + (kvqsa && kvqsa->global_index(l) >= 0 ? MuseKvQsa::kKeyBytesPerPage : 0);
       }
+    }
+    if (kvqsa) {
+      loc_shard_bytes += static_cast<size_t>(kvqsa->n_global()) * MuseKvQsa::kRawRingBytesPerLayer;
     }
     df_card_bytes.assign(static_cast<size_t>(C), 0);
     if (dflash) {
@@ -636,7 +664,11 @@ struct EngineModel::Impl {
       mix_str(opts.drafter_dir);
     }
     mix_u64(kvqsa ? 1ULL : 0ULL);
-    if (kvqsa) { mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks())); mix_str(opts.qsa_model); }
+    if (kvqsa) {
+      mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks()));
+      mix_str(opts.qsa_model);
+      mix_muse_qsa_spill_tag(true, mix_u64);
+    }
     mix_str(model_dir);
     uint64_t base_tag = h ? h : 1ULL;
     spill_tag = engram_graft::combine_spill_tag(
@@ -746,6 +778,13 @@ struct EngineModel::Impl {
           cp(S.kv_v[static_cast<size_t>(l)] + elem0, n * sizeof(bf16));
         }
       }
+      if (kvqsa) {
+        for (int l = 0; l < cfg.layers; ++l) {
+          if (cfg.local[static_cast<size_t>(l)] != 0) continue;
+          const int gi = kvqsa->global_index(l);
+          if (gi >= 0) cp(kvqsa->raw_ring(c, gi, slot), MuseKvQsa::kRawRingBytesPerLayer);
+        }
+      }
       if (dflash) {
         const size_t db = dflash->ring_slot_bytes(c);
         dflash->ring_copy(c, q, slot, h + at, save);
@@ -850,11 +889,13 @@ struct EngineModel::Impl {
     kv_i8 = opts.kv == "int8";
     kv_i4 = opts.kv == "int4";
     {
-      const char *e = std::getenv("XEN_MUSE_TP2_ROW");
-      const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() || !opts.engram_graft_path.empty();
-      row_split = C == 2 && (e && *e ? std::string(e) != "0" : !need_col);
-      if (row_split && need_col)
-        fail("--kv int8/int4, --slots > 1, --engram-graft, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0)");
+      const bool kv_host_env = muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"));
+      const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() ||
+                            !opts.engram_graft_path.empty() || !opts.qsa_model.empty() || kv_host_env;
+      const Tp2RowPolicy tp2_pol = resolve_muse_tp2_row_policy(C, need_col, std::getenv("XEN_MUSE_TP2_ROW"));
+      row_split = tp2_pol.row_split;
+      if (tp2_pol.conflict)
+        fail("--kv int8/int4, --slots > 1, --engram-graft, --qsa-model, XEN_MUSE_KV_HOST=1, and the DFlash-2 drafter require TP1 or TP2/TP4 weight split (unset XEN_MUSE_TP2_ROW or set XEN_MUSE_TP2_ROW=0)");
       if (row_split && cfg.heads % 2) fail("TP2 row split needs an even q head count");
       if (C > 1 && !row_split) {
         const int hkv_l = kv_heads_local();
@@ -941,6 +982,8 @@ struct EngineModel::Impl {
       }
     } else if (kv_host_global && !opts.quiet) {
       std::fprintf(stderr, "muse: global KV allocated in USM host-RAM (XEN_MUSE_KV_HOST=1, dense attention)\n");
+      const std::string tip = muse_kv_host_tip(kv_host_global, !opts.qsa_model.empty());
+      if (!tip.empty()) std::fprintf(stderr, "%s\n", tip.c_str());
     }
     if (!row_split) {
       const int hkv_l = kv_heads_local();
@@ -956,6 +999,7 @@ struct EngineModel::Impl {
           else if (kv_i8) b += 2 * n + 2 * sn * sizeof(float);
           else b += 2 * n * sizeof(bf16);
         }
+        if (kvqsa) b += static_cast<size_t>(kvqsa->n_global()) * MuseKvQsa::kRawRingBytesPerLayer;
         if (dflash) b += dflash->ring_slot_bytes(c);
         snap_card_bytes[static_cast<size_t>(c)] = b;
       }
@@ -994,7 +1038,7 @@ struct EngineModel::Impl {
         if (w.qkvg4.corr) {
           q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
           qat_prequant(c, S.xn, m, D);
-          kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
         } else {
           if (w.q4.corr) {
             q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
@@ -1006,7 +1050,7 @@ struct EngineModel::Impl {
           }
         }
         if (w.mlp_gu4.corr && w.mlp_gu4.k == D) {
-          kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
         }
         if (S.head4.corr && S.head4.k == D && m <= head_rows) {
           kernels::onednn_qat_g256_gemm(q, m, S.head4.n, S.head4.k, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, S.head4.n);
@@ -1014,17 +1058,19 @@ struct EngineModel::Impl {
         if (w.o4.corr) {
           q.memset(S.attn_b, 0, static_cast<size_t>(m) * QDl * sizeof(bf16));
           qat_prequant(c, S.attn_b, m, QDl);
-          kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
         }
         if (w.down4.corr) {
           q.memset(S.ffn_b, 0, static_cast<size_t>(m) * Il * sizeof(bf16));
           qat_prequant(c, S.ffn_b, m, Il);
-          kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(m), w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
         }
         q.wait();
       };
       for (int c = 0; c < C; ++c) {
         if (qat_full || m_warm > 32) warm_m(c, m_warm);
+        if (gemm_grid() && C == 4)
+          for (int wm = kGemmGrid; wm <= std::min(m_warm - 1, 512); wm += kGemmGrid) warm_m(c, wm);  // the prompt lanes' sizes
         if (qat_full) {
           const int w_max = std::min(m_warm, (dflash && num_slots > 1) ? step_rows : num_slots);
           for (int wm = 1; wm <= w_max; ++wm) warm_m(c, wm);
@@ -1115,27 +1161,21 @@ struct EngineModel::Impl {
     if (mix_on && C > 1 && !row_split)
       fail("kind=mix packs on TP2/TP4 require TP2 row_split (not supported on TP4 or TP2 weight split)");
     std::string qdir = ck.dir() + "/qat";
-    if (const char *d = std::getenv("XEN_MUSE_QAT_DIR")) qdir = d;
     {
-      const char *e = std::getenv("XEN_MUSE_QAT");
-      const char *f = std::getenv("XEN_MUSE_QAT_FULL");
-      char probe[1024];
-      std::snprintf(probe, sizeof(probe), "%s/layer-000.bin", qdir.c_str());
-      std::FILE *pf = (e && std::string(e) == "0") ? nullptr : std::fopen(probe, "rb");
-      if (!mix_on && pf) {  // TP1, TP2 row split (replicated), or TP2/TP4 weight split (sharded)
-        std::fclose(pf);
-        qat_on = true;
-        qat_full = f && std::string(f) == "1";
-        const char *od = std::getenv("XEN_MUSE_QAT_ONEDNN");
-        qat_onednn = !od || std::string(od) != "0";
-        const char *qh = std::getenv("XEN_MUSE_QAT_HEAD");
-        if (qat_onednn && qh && std::string(qh) == "1") {
-          char hprobe[1024];
-          std::snprintf(hprobe, sizeof(hprobe), "%s/head.bin", qdir.c_str());
-          if (std::FILE *hf = std::fopen(hprobe, "rb")) {
-            std::fclose(hf);
-            qat_head = true;
-          }
+      const QatPolicy qp = resolve_muse_qat_policy(
+          ck.dir(), mix_on,
+          std::getenv("XEN_MUSE_QAT_DIR"), std::getenv("XEN_MUSE_QAT"),
+          std::getenv("XEN_MUSE_QAT_FULL"), std::getenv("XEN_MUSE_QAT_ONEDNN"),
+          std::getenv("XEN_MUSE_QAT_HEAD"));
+      if (qp.qat_on) {
+        qdir = qp.qdir;
+        qat_on = qp.qat_on;
+        qat_full = qp.qat_full;
+        qat_onednn = qp.qat_onednn;
+        qat_head = qp.qat_head;
+        if (!opts.quiet) {
+          std::fprintf(stderr, "muse: QAT g256 pack active (%s, full=%d, head=%d, onednn=%d; set XEN_MUSE_QAT=0 to disable)\n",
+                       qdir.c_str(), static_cast<int>(qat_full), static_cast<int>(qat_head), static_cast<int>(qat_onednn));
         }
       }
     }
@@ -1636,6 +1676,8 @@ struct EngineModel::Impl {
     }
     dop.wide = 1;    // the 16-row block of the Muse assistant (kStepRows16)
     dop.tree_wide = std::clamp(opts.drafter_tree_wide, 1, wide_tree_rows - 1);
+    dop.rs_wire = env_on("XEN_MUSE_RS");
+    dop.local_poll = env_on("XEN_MUSE_LOCAL_POLL");
     dop.profile = (std::getenv("XEN_DFLASH_PROF") != nullptr);
     arch::DFlashTarget tg;
     tg.hidden = cfg.hidden;
@@ -1838,6 +1880,7 @@ struct EngineModel::Impl {
         S.qat_aq = alloc<int8_t>(c, R * maxK);
         S.qat_sa = alloc<float>(c, R * maxNg);
         S.qat_rs = alloc<bf16>(c, R * maxNgPad);
+        if (qat_corr_fuse) S.qat_rs_in = alloc<bf16>(c, R * maxNgPad);
       }
       if (mix_on) {
         const size_t maxK = static_cast<size_t>(std::max({D, QD, I}));
@@ -1856,13 +1899,14 @@ struct EngineModel::Impl {
   }
 
   void lane_init() {
-    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0;
+    // (host-staged: the lanes' flags would be polled in host RAM: the wait timed out there on 4x B60)
+    const bool lane_elig = (C == 2 || C == 4) && !row_split && cs[0].wire.i8 && qat_on && qat_onednn && !mix_on && cfg.hidden % 256 == 0 && !fab.host_staged();
     const char *e = std::getenv("XEN_MUSE_PF_LANES");
     lane_n = (e && *e) ? std::atoi(e) : (lane_elig ? (C == 2 ? 2 : 4) : 0);
     if (lane_n < 1) { lane_n = 0; return; }
     if (!lane_elig) {
       if (e && *e)
-        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN)\n");
+        std::fprintf(stderr, "muse: XEN_MUSE_PF_LANES ignored (needs TP2/TP4 column split, int8 wire, QAT oneDNN, direct-peer cards)\n");
       lane_n = 0;
       return;
     }
@@ -1887,12 +1931,12 @@ struct EngineModel::Impl {
         L.recv1[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
         if (C == 4) L.recv2[p] = static_cast<uint8_t *>(fab.alloc_mailbox(static_cast<size_t>(c), R * B));
       }
-      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 2 * 2 * 8 * 4 * 4));
+      L.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kLaneFlagWords * 4));
       L.tab = alloc<uint32_t>(c, tab.size());
       L.pos = alloc<int32_t>(c, 8);
       sycl::queue &qc = fab.compute(static_cast<size_t>(c));
       qc.memcpy(L.tab, tab.data(), tab.size() * 4).wait();
-      qc.memset(L.flags, 0, 2 * 2 * 8 * 4 * 4).wait();
+      qc.memset(L.flags, 0, kLaneFlagWords * 4).wait();
       L.side = std::make_unique<sycl::queue>(fab.card_context(static_cast<size_t>(c)), fab.device(static_cast<size_t>(c)), Fabric::queue_props(false));
     }
     std::fprintf(stderr, "muse: TP%d prefill lane exchange on: %d lanes, blob %zu B/row (XEN_MUSE_PF_LANES=0 disables)\n", C, lane_n, B);
@@ -2018,8 +2062,9 @@ struct EngineModel::Impl {
       S.wire.error = S.error;
       S.wire.rows_max = rows_max;
       S.wire.n_max = wn;
-      S.wire.spin_backoff = fab.spin_backoff();
+      S.wire.spin_backoff = fab.spin_backoff() | (env_on("XEN_MUSE_LOCAL_POLL") && !fab.host_staged() ? kernels::kWireLocalSlots : 0u);
       S.wire.i8 = i8_on;
+      S.wire.rs = C == 4 && i8_on && env_on("XEN_MUSE_RS") && !fab.host_staged();
       S.wire.bf16 = bf16_on;
       kernels::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), rows_max, wn, S.inbox, C).wait();
       if (S.hop1_inbox) kernels::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), rows_max, wn, S.hop1_inbox, 2).wait();
@@ -2074,6 +2119,19 @@ struct EngineModel::Impl {
   // One projection on card c: the QAT g256 body on prefill (rows > 32, or everywhere with XEN_MUSE_QAT_FULL) while the
   // g32 W4A16 GEMMs serve decode / the A/B. A is contiguous [rows][k]; the output is written with row stride ldc.
   bool qat_used(int rows) const { return qat_on && (qat_full || rows > 32); }
+  // XEN_MUSE_GEMM_GRID=1: the QAT GEMMs' row grid. oneDNN compiles a kernel per row count (tens of ms each, at the first prompt chunk of that
+  // size), so a call past the decode sizes runs on the next multiple of 64 (warmed at load). The rows past `m` are scratch of the same buffers.
+  static constexpr int kGemmGrid = 64;
+  static bool gemm_grid() {
+    static const bool on = [] { const char *e = std::getenv("XEN_MUSE_GEMM_GRID"); return e && std::string(e) == "1"; }();
+    return on;
+  }
+  // r0: the call's first row in the buffers. They hold rows_max rows (half on a row split), so the padding stops there.
+  int gemm_rows(int m, int r0 = 0) const {
+    if (!gemm_grid() || m <= 32) return m;
+    const int cap = (row_split ? (rows_max + 1) / 2 : rows_max) - r0;
+    return std::min(cap, (m + kGemmGrid - 1) / kGemmGrid * kGemmGrid);
+  }
   void qat_prequant(int c, const bf16 *a, int rows, int k) {
     if (!qat_onednn || !qat_used(rows)) return;
     CardState &S = cs[static_cast<size_t>(c)];
@@ -2088,7 +2146,7 @@ struct EngineModel::Impl {
     if (qat_used(rows) && q4 && q4->w) {
       if (qat_onednn && q4->corr) {
         CardState &S = cs[static_cast<size_t>(c)];
-        kernels::onednn_qat_g256_gemm(q, rows, q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
+        kernels::onednn_qat_g256_gemm(q, gemm_rows(rows), q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
         return;
       }
       kernels::w4a8_qat_pf(q, rows, a, q4->k, q4->w, q4->s, q4->o, cout, q4->n, q4->k, -1);
@@ -2327,7 +2385,8 @@ struct EngineModel::Impl {
           return true; }();
     if (parted && !wave_ok) fail("run: a split call needs the wave prefill path (XEN_MUSE_PF_LANES/WAVE, TP4 QAT, >= 256 rows)");
     if (wave_ok) {
-      static const int walign = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
+      static const int walign_env = [] { const char *e = std::getenv("XEN_MUSE_PF_ALIGN"); const int v = e ? std::atoi(e) : 16; return v >= 16 ? v : 16; }();
+      const int walign = gemm_grid() ? (walign_env + kGemmGrid - 1) / kGemmGrid * kGemmGrid : walign_env;  // (only the last lane may pad)
       const std::vector<int> cut = lane_cuts(rows, std::max(1, std::min(wave_n, rows / 128)), walign);
       const int N = static_cast<int>(cut.size()) - 1;
       lanes_ran = true;
@@ -2353,8 +2412,31 @@ struct EngineModel::Impl {
       auto aqp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_aq + static_cast<size_t>(r0) * maxK(c); };
       auto sap = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_sa + static_cast<size_t>(r0) * (maxK(c) / 256); };
       auto rsp = [&](int c, int r0) { return cs[static_cast<size_t>(c)].qat_rs + static_cast<size_t>(r0) * (((maxK(c) / 256) + 15) & ~static_cast<size_t>(15)); };
+      // XEN_MUSE_PF_RS=1: the lanes' all-reduce as reduce-scatter + all-gather over the four cards (default: two full pair hops)
+      static const bool rs_on = env_on("XEN_MUSE_PF_RS");
+      const bool rs_x = rs_on && C == 4 && D % 512 == 0 && !fab.host_staged();
+      auto rs_send = [&](int c, int hop, int i, int r0, int m, uint32_t use, const uint8_t *src, sycl::event e) {
+        LaneCard &L = lx[static_cast<size_t>(c)];
+        const int par = static_cast<int>(use & 1u);
+        const size_t qb = static_cast<size_t>(m) * (B / 4), at = static_cast<size_t>(r0) * B;
+        for (int k = 1; k < 4; ++k) {  // c ^ 1, c ^ 2, c ^ 3: at any time the four cards' copies go to four different cards
+          const int p = c ^ k;
+          LaneCard &P = lx[static_cast<size_t>(p)];
+          e = L.side->memcpy((hop ? P.recv2[par] : P.recv1[par]) + at + static_cast<size_t>(c) * qb, src + at + static_cast<size_t>(hop ? c : p) * qb, qb, e);
+          L.side->memcpy(P.flags + rs_flag_off(hop, par, i, c), L.tab + static_cast<size_t>(use % 4094u + 1u) * 4, 16);
+        }
+        return e;
+      };
       auto send1 = [&](int c, int i, int r0, int m, uint32_t use) {
         CardState &S = cs[static_cast<size_t>(c)];
+        if (rs_x) {
+          LaneCard &L = lx[static_cast<size_t>(c)];
+          sycl::event e = kernels::muse_rs_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D, c,
+                                                 L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr);
+          L.ev1[i] = rs_send(c, 0, i, r0, m, use, L.send1, e);
+          L.have1[i] = true;
+          return;
+        }
         LaneCard &L = lx[static_cast<size_t>(c)], &P = lx[static_cast<size_t>(c ^ 1)];
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
@@ -2365,10 +2447,19 @@ struct EngineModel::Impl {
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
+        CardState &S = cs[static_cast<size_t>(c)];
         LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
+        if (rs_x) {
+          kernels::muse_lane_wait3(q, L.flags + rs_flag_off(0, par, i, 0), c, val, lane_err(c));
+          sycl::event e = kernels::muse_rs_sum(q, S.o_f + static_cast<size_t>(r0) * D, m, D, c, L.recv1[par] + static_cast<size_t>(r0) * B,
+                                               L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
+          L.ev2[i] = rs_send(c, 1, i, r0, m, use, L.send2, e);
+          L.have2[i] = true;
+          return;
+        }
         kernels::muse_lane_wait(q, L.flags + lane_flag_off(0, par, i), val, lane_err(c));
         sycl::event e2 = kernels::muse_lane_pair_requant(q, m, D, L.send1 + static_cast<size_t>(r0) * B, L.recv1[par] + static_cast<size_t>(r0) * B,
                                                          L.send2 + static_cast<size_t>(r0) * B, L.have2[i] ? &L.ev2[i] : nullptr);
@@ -2382,6 +2473,14 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
+        if (rs_x) {
+          kernels::muse_lane_wait3(q, L.flags + rs_flag_off(1, par, i, 0), c, val, lane_err(c));
+          kernels::muse_rs_post_norm_rmsnorm_qat(
+              q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, c, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
+              cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
+              tl.qat ? aqp(c, r0) : nullptr, tl.qat ? sap(c, r0) : nullptr, tl.qat ? rsp(c, r0) : nullptr, ng_pad_D);
+          return;
+        }
         kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
         kernels::muse_lane_post_norm_rmsnorm_qat(
             q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
@@ -2412,7 +2511,7 @@ struct EngineModel::Impl {
                 const int gi = kvqsa->global_index(l);
                 if (gi >= 0) kvqsa->prefill_keys(c, q, gi, sp.slot0, pos0_single + r0, m, S.xn + static_cast<size_t>(r0) * D);
               }
-              kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
                                             S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
               break;
             }
@@ -2464,19 +2563,19 @@ struct EngineModel::Impl {
               break;
             }
             case 2:
-              kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
             case 3: mid(c, i, r0, m, use); break;
             case 4: tail(c, i, r0, m, use, LaneTail{w.post_attn, w.pre_ffn, true, true, false}); break;
             case 5:
-              kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
                                             S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, 2 * Il_c);
               gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             case 6:
-              kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
+              kernels::onednn_qat_g256_gemm(q, gemm_rows(m, r0), w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
                                             S.o_f + static_cast<size_t>(r0) * D, D);
               send1(c, i, r0, m, use);
               break;
@@ -2565,7 +2664,7 @@ struct EngineModel::Impl {
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const bool fused_qkvg = can_qat_qkvg(c, l);
         if (fused_qkvg) {
-          kernels::onednn_qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
+          kernels::onednn_qat_g256_gemm(q, gemm_rows(cnt), w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
                                         w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
         } else {
           gemm(c, w.q, &w.q4, &w.q_m, S.xn, S.q_f, cnt, QDl);
@@ -2807,9 +2906,22 @@ struct EngineModel::Impl {
         for (int c = 0; c < C; ++c) qat_prequant(c, cs[static_cast<size_t>(c)].xn, cs[static_cast<size_t>(c)].rows_c, D);
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
+      auto corr_fused_gu = [&](int c) -> bool {
+        const CardState &S = cs[static_cast<size_t>(c)];
+        const LayerW &w = S.layers[static_cast<size_t>(l)];
+        return qat_corr_fuse && C == 1 && qat_used(S.rows_c) && qat_onednn && w.mlp_gu4.w && w.mlp_gu4.corr && w.mlp_gu4.k == D &&
+               !w.mlp_gu_m.valid() && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq && S.qat_sa && S.qat_rs && S.qat_rs_in;
+      };
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
         LayerW &w = S.layers[static_cast<size_t>(l)];
+        if (corr_fused_gu(c)) {
+          sycl::queue &q = fab.compute(static_cast<size_t>(c));
+          q.memcpy(S.qat_rs_in, S.qat_rs, static_cast<size_t>(S.rows_c) * ng_pad_D * sizeof(bf16));
+          kernels::onednn_qat_g256_gemm(q, S.rows_c, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s,
+                                        w.mlp_gu4.corr, S.gu_f, 2 * mlp_il[static_cast<size_t>(c)], false);
+          continue;
+        }
         gemm(c, w.mlp_gu, qat_used(S.rows_c) ? &w.mlp_gu4 : nullptr, &w.mlp_gu_m, S.xn, S.gu_f, S.rows_c, 2 * mlp_il[static_cast<size_t>(c)]);
       }
       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.mlp_gu_ms += ms(t0, t1); t0 = t1; }
@@ -2820,7 +2932,9 @@ struct EngineModel::Impl {
         const int Il_c = mlp_il[static_cast<size_t>(c)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
         const bool fused_swiglu_q = qat_used(cnt) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
-        if (fused_swiglu_q) {
+        if (corr_fused_gu(c)) {
+          gpu::swiglu_qat_prequant_corr(q, S.gu_f, Il_c, cnt, S.qat_rs_in, ng_pad_D, w.mlp_gu4.corr, S.qat_aq, S.qat_sa, S.qat_rs);
+        } else if (fused_swiglu_q) {
           gpu::swiglu_qat_prequant(q, S.gu_f, Il_c, cnt, S.qat_aq, S.qat_sa, S.qat_rs);
         } else {
           gpu::swiglu(q, S.gu_f, Il_c, cnt, S.ffn_b);

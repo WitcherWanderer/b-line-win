@@ -1131,14 +1131,35 @@ const uint16_t *MuseVisionStore::row_ptr(int64_t id, std::shared_ptr<void> &pin)
 
 std::string resolve_vision_pack_dir(const std::string &vision_model_opt, const std::string &model_dir) {
   auto has_pack = [](const fs::path &d) {
-    return fs::exists(d / "muse_vision_q8g128.safetensors") && fs::exists(d / "vision_config.json");
+    std::error_code ec;
+    return fs::is_regular_file(d / "muse_vision_q8g128.safetensors", ec) &&
+           fs::is_regular_file(d / "vision_config.json", ec);
+  };
+  auto normalize_dir = [](const fs::path &p) -> fs::path {
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec) || (!fs::is_directory(p, ec) && p.extension() == ".safetensors")) {
+      const fs::path par = p.parent_path();
+      return par.empty() ? fs::path(".") : par;
+    }
+    return p;
   };
   if (!vision_model_opt.empty()) {
-    if (has_pack(fs::path(vision_model_opt))) return vision_model_opt;
+    const fs::path dir = normalize_dir(fs::path(vision_model_opt));
+    if (has_pack(dir)) return dir.string();
     vfail("--vision-model " + vision_model_opt + " does not contain muse_vision_q8g128.safetensors and vision_config.json");
   }
-  if (has_pack(fs::path(model_dir) / "vision-pack")) return (fs::path(model_dir) / "vision-pack").string();
-  if (has_pack(fs::path(model_dir))) return model_dir;
+  std::string md_clean = model_dir;
+  while (md_clean.size() > 1 && (md_clean.back() == '/' || md_clean.back() == '\\')) md_clean.pop_back();
+  fs::path md(md_clean);
+  if (md.parent_path().empty()) {
+    std::error_code ec;
+    const fs::path abs_md = fs::absolute(md, ec);
+    if (!ec && !abs_md.empty()) md = abs_md;
+  }
+  for (const fs::path &cand : {md / "vision-pack", md / "Vision-Q8", md,
+                               md.parent_path() / "Vision-Q8", md.parent_path() / "vision-pack"}) {
+    if (has_pack(cand)) return cand.string();
+  }
   vfail("no Muse vision pack found; pass --vision-model DIR (or XEN_MUSE_VISION_MODEL) containing muse_vision_q8g128.safetensors");
 }
 

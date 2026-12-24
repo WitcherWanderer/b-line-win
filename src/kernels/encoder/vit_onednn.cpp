@@ -8,8 +8,13 @@
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <list>
 #include <map>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -165,46 +170,144 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }
 
+namespace {
+
+void vit_linear_cpu_fallback(int m, int n, int k, const float *a, int lda, const float *w, const float *bias,
+                             VitAct act, const float *res, float *out, int ldo) {
+  constexpr float kInvSqrt2 = 0.7071067811865475244f;
+  constexpr float kSqrt2OverPi = 0.7978845608028654f;
+  const size_t a_span = static_cast<size_t>(m - 1) * static_cast<size_t>(lda) + static_cast<size_t>(k);
+  const size_t o_span = static_cast<size_t>(m - 1) * static_cast<size_t>(ldo) + static_cast<size_t>(n);
+  std::vector<float> a_copy;
+  const float *a_src = a;
+  if (out < a + a_span && a < out + o_span) {
+    a_copy.assign(a, a + a_span);
+    a_src = a_copy.data();
+  }
+  const int nblocks = (n + 7) / 8;
+  const int hw = static_cast<int>(std::thread::hardware_concurrency());
+  const int n_threads = std::min(m, std::max(1, std::min(16, hw > 0 ? hw : 4)));
+  std::atomic<int> next_row{0};
+  auto worker = [&]() {
+    for (;;) {
+      const int r = next_row.fetch_add(1, std::memory_order_relaxed);
+      if (r >= m) break;
+      const float *ar = a_src + static_cast<size_t>(r) * static_cast<size_t>(lda);
+      const float *rrow = res ? (res + static_cast<size_t>(r) * static_cast<size_t>(ldo)) : nullptr;
+      float *orow = out + static_cast<size_t>(r) * static_cast<size_t>(ldo);
+      for (int nb = 0; nb < nblocks; ++nb) {
+        const int c0 = nb * 8;
+        const int cmax = std::min(8, n - c0);
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (cmax == 8) {
+          const float *w0 = w + static_cast<size_t>(c0 + 0) * static_cast<size_t>(k);
+          const float *w1 = w + static_cast<size_t>(c0 + 1) * static_cast<size_t>(k);
+          const float *w2 = w + static_cast<size_t>(c0 + 2) * static_cast<size_t>(k);
+          const float *w3 = w + static_cast<size_t>(c0 + 3) * static_cast<size_t>(k);
+          const float *w4 = w + static_cast<size_t>(c0 + 4) * static_cast<size_t>(k);
+          const float *w5 = w + static_cast<size_t>(c0 + 5) * static_cast<size_t>(k);
+          const float *w6 = w + static_cast<size_t>(c0 + 6) * static_cast<size_t>(k);
+          const float *w7 = w + static_cast<size_t>(c0 + 7) * static_cast<size_t>(k);
+          for (int j = 0; j < k; ++j) {
+            const float av = ar[j];
+            acc[0] += av * w0[j];
+            acc[1] += av * w1[j];
+            acc[2] += av * w2[j];
+            acc[3] += av * w3[j];
+            acc[4] += av * w4[j];
+            acc[5] += av * w5[j];
+            acc[6] += av * w6[j];
+            acc[7] += av * w7[j];
+          }
+        } else {
+          for (int c = 0; c < cmax; ++c) {
+            const float *wc = w + static_cast<size_t>(c0 + c) * static_cast<size_t>(k);
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) sum += ar[j] * wc[j];
+            acc[c] = sum;
+          }
+        }
+        for (int c = 0; c < cmax; ++c) {
+          float v = acc[c] + (bias ? bias[c0 + c] : 0.0f);
+          if (act == VitAct::gelu_erf) {
+            v = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
+          } else if (act == VitAct::gelu_tanh) {
+            v = 0.5f * v * (1.0f + std::tanhf(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
+          }
+          if (rrow) v += rrow[c0 + c];
+          orow[c0 + c] = v;
+        }
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.reserve(static_cast<size_t>(n_threads - 1));
+  for (int t = 1; t < n_threads; ++t) threads.emplace_back(worker);
+  worker();
+  for (auto &th : threads) th.join();
+}
+
+}  // namespace
+
 void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w, const float *bias, VitAct act,
                     const float *res, float *out, int ldo) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
   static std::mutex cpu_mu;
+  static std::atomic<bool> onednn_cpu_disabled{false};
   struct CpuCtx {
     dnnl::engine eng;
     dnnl::stream st;
     std::map<std::tuple<int, int, int, int, int, int, int>, dnnl::matmul> mm;
     CpuCtx() : eng(dnnl::engine::kind::cpu, 0), st(eng) {}
   };
-  std::lock_guard<std::mutex> lk(cpu_mu);
-  static CpuCtx ctx;
-  const md amd({m, k}, dt::f32, dnnl::memory::dims{lda, 1});
-  const md wmd({k, n}, dt::f32, tag::ba);
-  const md bmd({1, n}, dt::f32, tag::ab);
-  const md omd({m, n}, dt::f32, dnnl::memory::dims{ldo, 1});
-  const auto key = std::make_tuple(m, n, k, lda, ldo, static_cast<int>(act) | (bias ? 8 : 0), res ? 1 : 0);
-  auto it = ctx.mm.find(key);
-  if (it == ctx.mm.end()) {
-    if (ctx.mm.size() >= 128) ctx.mm.clear();
-    dnnl::primitive_attr attr;
-    dnnl::post_ops po;
-    if (act == VitAct::gelu_tanh) po.append_eltwise(dnnl::algorithm::eltwise_gelu_tanh, 0.f, 0.f);
-    if (act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
-    if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
-    attr.set_post_ops(po);
-    const dnnl::matmul::primitive_desc pd =
-        bias ? dnnl::matmul::primitive_desc(ctx.eng, amd, wmd, bmd, omd, attr)
-             : dnnl::matmul::primitive_desc(ctx.eng, amd, wmd, omd, attr);
-    it = ctx.mm.emplace(key, dnnl::matmul(pd)).first;
+  if (!onednn_cpu_disabled.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(cpu_mu);
+    if (!onednn_cpu_disabled.load(std::memory_order_relaxed)) {
+      static std::unique_ptr<CpuCtx> ctx;
+      try {
+        if (!ctx) ctx = std::make_unique<CpuCtx>();
+        const md amd({m, k}, dt::f32, dnnl::memory::dims{lda, 1});
+        const md wmd({k, n}, dt::f32, tag::ba);
+        const md bmd({1, n}, dt::f32, tag::ab);
+        const md omd({m, n}, dt::f32, dnnl::memory::dims{ldo, 1});
+        const auto key = std::make_tuple(m, n, k, lda, ldo, static_cast<int>(act) | (bias ? 8 : 0), res ? 1 : 0);
+        auto it = ctx->mm.find(key);
+        if (it == ctx->mm.end()) {
+          if (ctx->mm.size() >= 128) ctx->mm.clear();
+          dnnl::primitive_attr attr;
+          dnnl::post_ops po;
+          if (act == VitAct::gelu_tanh) po.append_eltwise(dnnl::algorithm::eltwise_gelu_tanh, 0.f, 0.f);
+          if (act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
+          if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
+          attr.set_post_ops(po);
+          const dnnl::matmul::primitive_desc pd =
+              bias ? dnnl::matmul::primitive_desc(ctx->eng, amd, wmd, bmd, omd, attr)
+                   : dnnl::matmul::primitive_desc(ctx->eng, amd, wmd, omd, attr);
+          it = ctx->mm.emplace(key, dnnl::matmul(pd)).first;
+        }
+        std::unordered_map<int, dnnl::memory> args = {
+            {DNNL_ARG_SRC, dnnl::memory(amd, ctx->eng, const_cast<float *>(a))},
+            {DNNL_ARG_WEIGHTS, dnnl::memory(wmd, ctx->eng, const_cast<float *>(w))},
+            {DNNL_ARG_DST, dnnl::memory(omd, ctx->eng, out)},
+        };
+        if (bias) args[DNNL_ARG_BIAS] = dnnl::memory(bmd, ctx->eng, const_cast<float *>(bias));
+        if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] =
+            dnnl::memory(omd, ctx->eng, const_cast<float *>(res));
+        it->second.execute(ctx->st, args);
+        ctx->st.wait();
+        return;
+      } catch (const std::exception &ex) {
+        ctx.reset();
+        onednn_cpu_disabled.store(true, std::memory_order_release);
+        std::fprintf(stderr, "vit_linear_cpu: oneDNN CPU engine unavailable (%s); using pure-C++ CPU fallback\n", ex.what());
+      } catch (...) {
+        ctx.reset();
+        onednn_cpu_disabled.store(true, std::memory_order_release);
+        std::fprintf(stderr, "vit_linear_cpu: oneDNN CPU engine unavailable; using pure-C++ CPU fallback\n");
+      }
+    }
   }
-  std::unordered_map<int, dnnl::memory> args = {
-      {DNNL_ARG_SRC, dnnl::memory(amd, ctx.eng, const_cast<float *>(a))},
-      {DNNL_ARG_WEIGHTS, dnnl::memory(wmd, ctx.eng, const_cast<float *>(w))},
-      {DNNL_ARG_DST, dnnl::memory(omd, ctx.eng, out)},
-  };
-  if (bias) args[DNNL_ARG_BIAS] = dnnl::memory(bmd, ctx.eng, const_cast<float *>(bias));
-  if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] =
-      dnnl::memory(omd, ctx.eng, const_cast<float *>(res));
-  it->second.execute(ctx.st, args);
-  ctx.st.wait();
+  vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, act, res, out, ldo);
 }
 
 }  // namespace xenithium::kernels

@@ -465,6 +465,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-model", "DIR", str(o.vision_model)},
+      {"--vision-bridge", "PATH", str(o.vision_bridge)},
       {"--vision-cpu", "0|1", i32(o.vision_cpu)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
       {"--vision-min-pixels", "N", i64(o.vision_min_pixels)},
@@ -854,12 +855,33 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_SELFSPEC_LORA"); v && v[0] != '\0') o.selfspec_lora = v;
     if (!given("--qsa-topk"))
       if (const char *v = std::getenv("XEN_MUSE_QSA_TOPK"); v && v[0] != '\0') o.qsa_topk = std::atoi(v);
+    o.drafter_explicit = given("--drafter");
+    o.vision_explicit = given("--vision");
+    o.vision_cpu_explicit = given("--vision-cpu");
     if (!given("--vision"))
-      if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') o.vision = bit(v);
-    if (!given("--vision-cpu"))
-      if (const char *v = std::getenv("XEN_MUSE_VISION_CPU"); v && v[0] != '\0') o.vision_cpu = bit(v);
-    if (!given("--vision-model") && o.vision_model.empty())
-      if (const char *v = std::getenv("XEN_MUSE_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
+      if (const char *v = std::getenv("XEN_VISION"); v && v[0] != '\0') {
+        const int b = bit(v);
+        o.vision = b;
+        if (b >= 0) o.vision_explicit = true;
+      }
+    if (!given("--vision-cpu")) {
+      const char *v = std::getenv("XEN_VISION_CPU");
+      if (!v || v[0] == '\0') v = std::getenv("XEN_MUSE_VISION_CPU");
+      if (v && v[0] != '\0') {
+        const int b = bit(v);
+        o.vision_cpu = b;
+        if (b >= 0) o.vision_cpu_explicit = true;
+      }
+    }
+    if (!given("--vision-model") && o.vision_model.empty()) {
+      if (const char *v = std::getenv("XEN_VISION_MODEL"); v && v[0] != '\0') o.vision_model = v;
+      else if (const char *v2 = std::getenv("XEN_MUSE_VISION_MODEL"); v2 && v2[0] != '\0') o.vision_model = v2;
+    }
+    // v1.5.2 UX: passing --vision-model or --drafter-model auto-enables the feature unless explicitly disabled.
+    if (!o.vision_model.empty() && !o.vision_explicit && o.vision == 0) o.vision = 1;
+    if (!o.drafter_model.empty() && !o.drafter_explicit && o.drafter == 0) o.drafter = 1;
+    if (!given("--vision-bridge") && o.vision_bridge.empty())
+      if (const char *v = std::getenv("XEN_VISION_BRIDGE"); v && v[0] != '\0') o.vision_bridge = v;
     if (!given("--prefix-live"))
       if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
     if (!given("--prefill-graphs"))

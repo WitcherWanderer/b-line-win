@@ -31,6 +31,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   // reads the recipient of each message (parser_muse.cpp)
   if (arch_id == "muse") return make_muse_chat_format();
   if (arch_id == "inkling2") return make_inkling_chat_format();
+  if (arch_id == "nemotron_h") return make_chat_format();
   // DeepSeek-V4.1-Flash: DSML tool calls, numeric reasoning effort (c360 ds41-ready)
   if (arch_id == "deepseek41") return make_chat_format(ChatTemplate::dsv41);
   return nullptr;
@@ -104,7 +105,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id, const std
   // a developer role the template knows is kept, else it is renamed to system
   const bool developer = tpl.find("'developer'") != std::string::npos || tpl.find("\"developer\"") != std::string::npos;
   say("Jinja renderer over " + from + (t->iterates_content() ? " (content as parts)" : " (content as one string)"));
-  return make_jinja_chat_format(std::move(base), std::move(t), std::move(globals), developer);
+  std::string img_ph = (arch_id == "nemotron_h") ? std::string("<SPECIAL_998>") : std::string();
+  return make_jinja_chat_format(std::move(base), std::move(t), std::move(globals), developer, std::move(img_ph));
 }
 
 }  // namespace xenithium:text

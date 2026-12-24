@@ -62,6 +62,7 @@ size_t onednn_dense_scratch_bytes(size_t max_matrix_bytes);
 size_t onednn_words_differ(sycl::queue &q, const void *x, const void *y, int parts, int rows, size_t row_bytes, size_t ld_bytes, size_t part_bytes);
 
 // Muse QAT g256 algebraic-split prefill on oneDNN: w = (q + off) * s = (q - 8) * s + (off + 8) * s.
+// with_corr = false runs the main s8 x s4 matmul only; the caller adds rs . corr itself (a consumer kernel's input).
 // corr_bf16 is [ng_pad][n] and rs_bf16 is [m][ng_pad] where ng_pad = ((k / 256) + 15) & ~15 (16-aligned for Xe2 DPAS).
 sycl::event onednn_qat_g256_repack(sycl::queue &q, const uint8_t *w_blocks, const sycl::half *s, const sycl::half *o,
                                    int n, int k, uint8_t *w_ba_s4, sycl::ext::oneapi::bfloat16 *corr_bf16);
@@ -70,7 +71,7 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const sycl::ext::oneapi
 sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa,
                                  const sycl::ext::oneapi::bfloat16 *rs_bf16, const uint8_t *w_ba_s4,
                                  const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
-                                 float *out, int ldc);
+                                 float *out, int ldc, bool with_corr = true);
 void onednn_qat_g256_prof_dump();
 
 // BF16 x BF16 -> F32 GEMM on oneDNN XMX: A[m, k] row-major, B[n, k] row-major (tag::ba), out[m, ldc] f32.

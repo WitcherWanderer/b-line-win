@@ -10,6 +10,7 @@ xenithium_arch_sources(inkling2
     dflare.cpp
     kvqsa.cpp
     selfspec_lora.cpp
+    vision.cpp
     model.cpp
   SERVE
     serve.cpp

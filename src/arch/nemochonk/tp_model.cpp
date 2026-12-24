@@ -4,6 +4,7 @@
 // + Full-Model SYCL Step Graphs + HeadCands T=64 + Dual INT4-g128 / Native MXFP4).
 
 #include "tp_model.hpp"
+#include "xenithium/arch/nemochonk/upload_serializer.hpp"
 #include "engram_graft/graft_adapter.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "gpu_sample.hpp"
@@ -5193,7 +5194,10 @@ struct CardState {
   bool dense_stream = true;
   int dense_min_items = 2048;
   sycl::queue *q = nullptr;
-  std::mutex upload_mtx;
+  arch::nemochonk::CardUploadSerializer uploader;
+  uint8_t *upload_stage = nullptr;
+  size_t upload_stage_bytes = 0;
+  bool upload_stage_failed = false;
   std::vector<void *> owned;
 
   uint32_t *inbox = nullptr;
@@ -5341,12 +5345,66 @@ struct CardState {
       counted += (n * sizeof(T) + 65535) / 65536 * 65536;
       return nullptr;
     }
-    auto *p = sycl::aligned_alloc_device<T>(4096, n, *q);
-    if (!p)
-      throw std::bad_alloc();
-    std::lock_guard<std::mutex> lk(upload_mtx);
-    owned.push_back(p);
-    return p;
+    // Issue #108: serialize zeMemAllocDevice (VM_BIND) with copy-engine (bcs) uploads on the same card.
+    return uploader.run_locked([&]() -> T * {
+      auto *p = sycl::aligned_alloc_device<T>(4096, n, *q);
+      if (!p)
+        throw std::bad_alloc();
+      owned.push_back(p);
+      return p;
+    });
+  }
+
+  uint8_t *ensure_upload_stage_locked(size_t want_bytes, size_t &out_bytes) {
+    if (upload_stage) {
+      out_bytes = upload_stage_bytes;
+      return upload_stage;
+    }
+    out_bytes = 0;
+    if (upload_stage_failed || !q || want_bytes == 0) return nullptr;
+    for (size_t sz : {want_bytes, size_t{4ULL << 20}}) {
+      try {
+        upload_stage = sycl::malloc_host<uint8_t>(sz, *q);
+      } catch (...) {
+        upload_stage = nullptr;
+      }
+      if (upload_stage) {
+        upload_stage_bytes = sz;
+        out_bytes = sz;
+        return upload_stage;
+      }
+    }
+    upload_stage_failed = true;
+    return nullptr;
+  }
+
+  void upload_bytes(void *dev_dst, const void *host_src, size_t nbytes) {
+    if (nbytes == 0) return;
+    uploader.upload_staged(
+        dev_dst, host_src, nbytes, arch::nemochonk::CardUploadSerializer::kDefaultStageBytes,
+        [this](size_t want, size_t &got) { return ensure_upload_stage_locked(want, got); },
+        [this](void *d, const void *s, size_t len) { q->memcpy(d, s, len).wait_and_throw(); });
+  }
+
+  void upload_bytes_2(void *d1, const void *s1, size_t n1, void *d2, const void *s2, size_t n2) {
+    uploader.run_locked([&]() {
+      constexpr size_t kCap = arch::nemochonk::CardUploadSerializer::kDefaultStageBytes;
+      auto ens = [this](size_t want, size_t &got) { return ensure_upload_stage_locked(want, got); };
+      auto cp = [this](void *d, const void *s, size_t len) { q->memcpy(d, s, len).wait_and_throw(); };
+      uploader.upload_staged_locked(d1, s1, n1, kCap, ens, cp);
+      uploader.upload_staged_locked(d2, s2, n2, kCap, ens, cp);
+    });
+  }
+
+  void release_upload_stage() {
+    if (!q) return;
+    uploader.run_locked([&]() {
+      if (upload_stage) {
+        sycl::free(upload_stage, *q);
+        upload_stage = nullptr;
+        upload_stage_bytes = 0;
+      }
+    });
   }
 
   void free_tapes() {
@@ -5369,6 +5427,7 @@ struct CardState {
     if (!q)
       return;
     q->wait();
+    release_upload_stage();
     free_tapes();
     for (void *p : owned)
       sycl::free(p, *q);
@@ -5405,17 +5464,14 @@ void pack_and_upload_mat(CardState &cs, const uint16_t *src_bf16, int n, int k, 
     kernels::pack_dense_i8(raw.data(), n, k, packed.data());
     out.data = cs.alloc<int8_t>(packed.size());
     out.scale = cs.alloc<float>(scales.size());
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(out.data, packed.data(), packed.size());
-    cs.q->memcpy(out.scale, scales.data(), scales.size() * sizeof(float)).wait_and_throw();
+    cs.upload_bytes_2(out.data, packed.data(), packed.size(), out.scale, scales.data(), scales.size() * sizeof(float));
   } else {
     std::vector<uint16_t> padded(static_cast<size_t>(out.np) * k, 0);
     std::memcpy(padded.data(), src_bf16, size_t(n) * k * sizeof(uint16_t));
     std::vector<uint16_t> packed(padded.size());
     kernels::pack_dense_bf16(padded.data(), out.np, k, packed.data());
     out.data = cs.alloc<uint16_t>(packed.size());
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(out.data, packed.data(), packed.size() * sizeof(uint16_t)).wait_and_throw();
+    cs.upload_bytes(out.data, packed.data(), packed.size() * sizeof(uint16_t));
   }
 }
 
@@ -5485,9 +5541,8 @@ void load_ep_experts_i4(std::deque<CardState> &cards, int block_id, bool is_up, 
     }
     auto &cs = cards[static_cast<size_t>(owner)];
     auto &ew = is_up ? cs.blocks[static_cast<size_t>(block_id)].exp_up : cs.blocks[static_cast<size_t>(block_id)].exp_down;
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-    cs.q->memcpy(ew.scales_f16 + size_t(local_base) * kW4Scales, scales.data(), scales.size() * 2).wait_and_throw();
+    cs.upload_bytes_2(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size(),
+                      ew.scales_f16 + size_t(local_base) * kW4Scales, scales.data(), scales.size() * 2);
   }
   std::array<uint8_t, 32> digest{};
   unsigned dlen = 0;
@@ -5544,9 +5599,8 @@ void load_ep_experts_mxfp4(std::deque<CardState> &cards, int block_id, bool is_u
     }
     auto &cs = cards[static_cast<size_t>(owner)];
     auto &ew = is_up ? cs.blocks[static_cast<size_t>(block_id)].exp_up : cs.blocks[static_cast<size_t>(block_id)].exp_down;
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-    cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
+    cs.upload_bytes_2(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size(),
+                      ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size());
   }
 }
 
@@ -7517,8 +7571,7 @@ class TpModel final : public TpStepModel {
     const int lh_dsa = kDsaHeadsTotal / C_;
     auto upload_f32 = [](CardState &S, const void *src, size_t count) -> float * {
       float *dst = S.alloc<float>(count);
-      std::lock_guard<std::mutex> lk(S.upload_mtx);
-      S.q->memcpy(dst, src, count * sizeof(float)).wait_and_throw();
+      S.upload_bytes(dst, src, count * sizeof(float));
       return dst;
     };
 
@@ -7655,9 +7708,8 @@ class TpModel final : public TpStepModel {
           }
           auto &cs = cs_[static_cast<size_t>(owner)];
           auto &ew = is_up ? cs.mtp_blk.exp_up : cs.mtp_blk.exp_down;
-          std::lock_guard<std::mutex> lk(cs.upload_mtx);
-          cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-          cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
+          cs.upload_bytes_2(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size(),
+                            ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size());
         }
       };
       load_mtp_exp(true);
@@ -7767,9 +7819,8 @@ class TpModel final : public TpStepModel {
           }
           auto &cs = cs_[static_cast<size_t>(owner)];
           auto &ew = is_up ? cs.mtp_blk.exp_up : cs.mtp_blk.exp_down;
-          std::lock_guard<std::mutex> lk(cs.upload_mtx);
-          cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-          cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
+          cs.upload_bytes_2(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size(),
+                            ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size());
         }
       };
       load_mtp_gguf_exp(true, rptr("ffn_up_exps.weight"));
@@ -7818,9 +7869,8 @@ class TpModel final : public TpStepModel {
     for (auto &f : futs) f.get();
     S.df_head_w4_codes = S.alloc<uint8_t>(code_bytes);
     S.df_head_w4_scales = S.alloc<sycl::half>(scale_elems);
-    S.q->memcpy(S.df_head_w4_codes, packed.data(), code_bytes);
-    S.q->memcpy(S.df_head_w4_scales, scales.data(), scale_elems * sizeof(uint16_t));
-    S.q->wait_and_throw();
+    S.upload_bytes_2(S.df_head_w4_codes, packed.data(), code_bytes,
+                     S.df_head_w4_scales, scales.data(), scale_elems * sizeof(uint16_t));
   }
 
   void load_pack_weights(const std::string &dir, bool use_int8, bool use_int8_full) {
@@ -7843,10 +7893,10 @@ class TpModel final : public TpStepModel {
         S.iq2s_grid_d = S.alloc<uint64_t>(1024);
         S.iq3s_grid_d = S.alloc<uint32_t>(512);
         S.iq_ksigns_d = S.alloc<uint8_t>(128);
-        S.q->memcpy(S.iq2xxs_grid_d, iq::kIq2xxsGrid, sizeof(iq::kIq2xxsGrid));
-        S.q->memcpy(S.iq2s_grid_d, iq::kIq2sGrid, sizeof(iq::kIq2sGrid));
-        S.q->memcpy(S.iq3s_grid_d, iq::kIq3sGrid, sizeof(iq::kIq3sGrid));
-        S.q->memcpy(S.iq_ksigns_d, iq::kSignsIq2xs, sizeof(iq::kSignsIq2xs)).wait_and_throw();
+        S.upload_bytes(S.iq2xxs_grid_d, iq::kIq2xxsGrid, sizeof(iq::kIq2xxsGrid));
+        S.upload_bytes(S.iq2s_grid_d, iq::kIq2sGrid, sizeof(iq::kIq2sGrid));
+        S.upload_bytes(S.iq3s_grid_d, iq::kIq3sGrid, sizeof(iq::kIq3sGrid));
+        S.upload_bytes(S.iq_ksigns_d, iq::kSignsIq2xs, sizeof(iq::kSignsIq2xs));
       }
     }
     const int lh_gdp = kGdpHeadsTotal / C_;
@@ -7856,8 +7906,7 @@ class TpModel final : public TpStepModel {
 
     auto upload_f32 = [](CardState &S, const void *src, size_t count) -> float * {
       float *dst = S.alloc<float>(count);
-      std::lock_guard<std::mutex> lk(S.upload_mtx);
-      S.q->memcpy(dst, src, count * sizeof(float)).wait_and_throw();
+      S.upload_bytes(dst, src, count * sizeof(float));
       return dst;
     };
 
@@ -7910,9 +7959,10 @@ class TpModel final : public TpStepModel {
         if (!is_dsa) {
           B.gdp_history = S.alloc<float>(size_t(num_slots_) * 3 * gdp_ch);
           B.gdp_state = S.alloc<float>(size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey);
-          std::lock_guard<std::mutex> lk(S.upload_mtx);
-          S.q->memset(B.gdp_history, 0, size_t(num_slots_) * 3 * gdp_ch * sizeof(float));
-          S.q->memset(B.gdp_state, 0, size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey * sizeof(float)).wait_and_throw();
+          S.uploader.run_locked([&]() {
+            S.q->memset(B.gdp_history, 0, size_t(num_slots_) * 3 * gdp_ch * sizeof(float));
+            S.q->memset(B.gdp_state, 0, size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey * sizeof(float)).wait_and_throw();
+          });
         } else {
           alloc_dsa_block_kv(S, B);
         }
@@ -8127,9 +8177,7 @@ class TpModel final : public TpStepModel {
               auto &cs = cs_[static_cast<size_t>(owner)];
               auto &ew = is_up ? cs.blocks[static_cast<size_t>(b_id)].exp_up
                                : cs.blocks[static_cast<size_t>(b_id)].exp_down;
-              std::lock_guard<std::mutex> lk(cs.upload_mtx);
-              cs.q->memcpy(ew.iq_blocks + size_t(local_base) * exp_bytes, staging.data(), staging.size())
-                  .wait_and_throw();
+              cs.upload_bytes(ew.iq_blocks + size_t(local_base) * exp_bytes, staging.data(), staging.size());
             }
             ++iq_tensors_;
             if (fmt == 1)
@@ -8169,9 +8217,8 @@ class TpModel final : public TpStepModel {
             auto &cs = cs_[static_cast<size_t>(owner)];
             auto &ew = is_up ? cs.blocks[static_cast<size_t>(b_id)].exp_up
                              : cs.blocks[static_cast<size_t>(b_id)].exp_down;
-            std::lock_guard<std::mutex> lk(cs.upload_mtx);
-            cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-            cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
+            cs.upload_bytes_2(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size(),
+                              ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size());
           }
           ++mxfp4_tensors_;
         };
@@ -8193,6 +8240,10 @@ class TpModel final : public TpStepModel {
           failed.store(true);
           std::lock_guard<std::mutex> lk(fail_mtx);
           if (fail_msg.empty()) fail_msg = ex.what();
+        } catch (...) {
+          failed.store(true);
+          std::lock_guard<std::mutex> lk(fail_mtx);
+          if (fail_msg.empty()) fail_msg = "unknown exception during pack block load";
         }
       }));
     }
@@ -8249,8 +8300,7 @@ class TpModel final : public TpStepModel {
 
     auto upload_f32 = [](CardState &S, const void *src, size_t count) -> float * {
       float *dst = S.alloc<float>(count);
-      std::lock_guard<std::mutex> lk(S.upload_mtx);
-      S.q->memcpy(dst, src, count * sizeof(float)).wait_and_throw();
+      S.upload_bytes(dst, src, count * sizeof(float));
       return dst;
     };
 
@@ -8285,9 +8335,10 @@ class TpModel final : public TpStepModel {
         if (!is_dsa) {
           B.gdp_history = S.alloc<float>(size_t(num_slots_) * 3 * gdp_ch);
           B.gdp_state = S.alloc<float>(size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey);
-          std::lock_guard<std::mutex> lk(S.upload_mtx);
-          S.q->memset(B.gdp_history, 0, size_t(num_slots_) * 3 * gdp_ch * sizeof(float));
-          S.q->memset(B.gdp_state, 0, size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey * sizeof(float)).wait_and_throw();
+          S.uploader.run_locked([&]() {
+            S.q->memset(B.gdp_history, 0, size_t(num_slots_) * 3 * gdp_ch * sizeof(float));
+            S.q->memset(B.gdp_state, 0, size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey * sizeof(float)).wait_and_throw();
+          });
         } else {
           alloc_dsa_block_kv(S, B);
         }
@@ -8875,6 +8926,30 @@ public:
       load_pack_weights(cfg.dir, use_int8, use_int8_full);
     else
       load_gguf_weights(cfg.dir, use_int8, use_int8_full, router_gemm);
+
+    // Issue #108: verify every card copy engine survived parallel load (catch silent bcs resets) and free stage RAM.
+    for (int c = 0; c < C_; ++c) {
+      auto &S = cs_[static_cast<size_t>(c)];
+      constexpr size_t kProbe = arch::nemochonk::kLoadHealthProbeBytes;
+      std::array<uint8_t, kProbe> tx{}, rx{};
+      arch::nemochonk::fill_upload_health_pattern(tx.data(), kProbe, c);
+      uint8_t *probe_d = nullptr;
+      S.uploader.run_locked([&]() {
+        probe_d = sycl::aligned_alloc_device<uint8_t>(64, kProbe, *S.q);
+        ensure(probe_d != nullptr, "post-load health probe alloc failed on card " + std::to_string(c));
+        try {
+          S.q->memcpy(probe_d, tx.data(), kProbe).wait_and_throw();
+          S.q->memcpy(rx.data(), probe_d, kProbe).wait_and_throw();
+        } catch (...) {
+          sycl::free(probe_d, *S.q);
+          throw;
+        }
+        sycl::free(probe_d, *S.q);
+      });
+      ensure(arch::nemochonk::verify_upload_health_pattern(rx.data(), kProbe, c),
+             "post-load copy-engine health check failed on card " + std::to_string(c));
+      S.release_upload_stage();
+    }
 
     int n_dsa = 0, n_gdp = 0;
     for (int i = 0; i < 40; ++i) { if (cs_[0].blocks[static_cast<size_t>(i)].is_dsa) ++n_dsa; else ++n_gdp; }

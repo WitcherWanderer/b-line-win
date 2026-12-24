@@ -142,9 +142,7 @@ class MuseParser final : public OutputParser {
       if (v1 == string_view::npos) break;
       pos = v1 + pend.size();
     }
-    // The template's examples call "tool.function", so the model sometimes writes "read.read" for a plain "read".
-    if (const size_t dot = name.rfind('.'); tools_ && dot != std::string::npos && !known(name) && known(name.substr(dot + 1)))
-      name.erase(0, dot + 1);
+    if (tools_ && !known(name)) name = declared_name(name);
     if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
       first_ = true;
       emit(Delta::content, raw, out);
@@ -164,6 +162,19 @@ class MuseParser final : public OutputParser {
       if (n && *n == name) return true;
     }
     return false;
+  }
+
+  // Muse occasionally qualifies an un-namespaced declared tool as "Read.Read", "functions.Read",
+  // "tools.Read", or "default.Read". Resolve only when the written name is undeclared, contains
+  // a single dot, the prefix is redundant, and the leaf matches a declared tool.
+  std::string declared_name(const std::string &name) const {
+    const size_t dot = name.find('.');
+    if (dot == std::string::npos || name.find('.', dot + 1) != std::string::npos || !schemas_ || !schemas_->is_array())
+      return name;
+    const std::string ns = name.substr(0, dot), leaf = name.substr(dot + 1);
+    if (leaf.empty()) return name;
+    const bool redundant = ns == leaf || ns == "functions" || ns == "tools" || ns == "default";
+    return redundant && known(leaf) ? leaf : name;
   }
 
   const bool tools_, no_calls_;

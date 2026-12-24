@@ -118,11 +118,13 @@ class Marker {
 
   // A message's content as one string (a template that does not iterate the parts): the text parts marked, the media
   // placeholders (kImagePart / kVideoPart: the template's own scaffold) as they are.
-  std::string joined(const Message &m, std::string_view sep) const {
+  std::string joined(const Message &m, std::string_view sep, std::string_view img_ph = {}) const {
     std::string s;
     for (size_t k = 0; k < m.parts.size(); ++k) {
       if (k) s += sep;
-      s += k < m.image.size() && m.image[k] ? m.parts[k] : mark(m.parts[k]);
+      const bool is_img = (k < m.image.size() && m.image[k] == 1);
+      const bool is_med = (k < m.image.size() && m.image[k] != 0);
+      s += is_img && !img_ph.empty() ? std::string(img_ph) : (is_med ? m.parts[k] : mark(m.parts[k]));
     }
     return s;
   }
@@ -332,8 +334,10 @@ class Qwen3Chat final : public text::ChatFormat {
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
-  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer)
-      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer) {}
+  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer,
+            std::string image_placeholder = {})
+      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer),
+        image_placeholder_(std::move(image_placeholder)) {}
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     if (opt.spans) opt.spans->clear();
@@ -364,7 +368,7 @@ class JinjaChat final : public text::ChatFormat {
         }
         o.set("content", std::move(c));
       } else {
-        o.set("content", Value::string(mk.on() ? mk.joined(m, "\n") : m.joined("\n")));
+        o.set("content", Value::string((mk.on() || !image_placeholder_.empty()) ? mk.joined(m, "\n", image_placeholder_) : m.joined("\n")));
       }
       if (m.reasoning) o.set("reasoning_content", mk.value(*m.reasoning));
       if (!m.calls.empty()) {
@@ -508,13 +512,14 @@ class JinjaChat final : public text::ChatFormat {
   std::shared_ptr<const text::jinja::Template> tpl_;
   Value globals_;
   bool keep_developer_;
+  std::string image_placeholder_;
 };
 
 }  // namespace
 
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl, json::Value globals,
-                                                   bool keep_developer) {
-  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer);
+                                                   bool keep_developer, std::string image_placeholder) {
+  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer, std::move(image_placeholder));
 }
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
