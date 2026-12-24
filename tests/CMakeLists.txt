@@ -88,6 +88,9 @@ xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 
 target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-in test-time MoE top-k + token_alpha (Eq. 4): the routing math vs a full-softmax reference, the lane algorithm, default identity, bounds / refusals, Config
 target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(ds41-vision-host TIMEOUT 120 LIBS xenithium_ds41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-ds41-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-ds41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(inkling2-vision-host TIMEOUT 120 LIBS xenithium_arch xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-inkling2-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
