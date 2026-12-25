@@ -11,6 +11,7 @@ To build and run it, see the [main README](../README.md).
 | `xl_shared.cpp` | the launch-profile table shared by the program and the 256-GRF kernel DLL |
 | `serve.ps1`, `serve-muse.ps1` | start the server with Qwen4 or Muse-Glimmer |
 | `prep-muse.py` | adds the layer norms to the small Muse-Glimmer base pack |
+| `gpucache.py` | used by `build.py`: keeps compiled GPU code in `build-win/gpu-cache` and reuses it when its input, options and compiler are the same (safe to delete) |
 | `main_win.cpp` | a small speed probe (`build.py probe`) |
 
 Intel's GPU compiler crashes on two multi-card functions in `src/kernels/comm/wire.cpp`, so the Windows build leaves those out.

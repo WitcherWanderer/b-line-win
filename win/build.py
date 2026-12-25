@@ -1,5 +1,6 @@
 # Builds the native Windows server (or the speed probe) into build-win/.  usage: build.py [server|probe]   See win/README.md.
 import subprocess,sys,pathlib,os,re,time
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent)); import gpucache
 S=pathlib.Path(__file__).resolve().parent.parent; W=S/'win'; B=S/'build-win'; B.mkdir(exist_ok=True)
 if ' ' in str(S): sys.exit('put the repository in a folder without spaces in its path')
 PF=os.environ.get('ProgramFiles(x86)','C:/Program Files (x86)'); ONE=os.environ.get('BLINE_ONEAPI',PF+'\\Intel\\oneAPI\\2026.0')
@@ -73,7 +74,7 @@ for o in objs['dev']+objs['host']:
 def closure(start):
     sel=list(start); have=set(sel); dd=set().union(*(sy[o][0] for o in sel)); i=0
     while i<len(sel):
-        for u in sy[sel[i]][1]:
+        for u in sorted(sy[sel[i]][1]):  # sorted: the files' order decides how the GPU code is laid out
             if u not in dd and u in own and own[u] not in have: have.add(own[u]); sel.append(own[u]); dd|=sy[own[u]][0]
         i+=1
     return sel,dd
@@ -88,11 +89,11 @@ ex_=sorted(s for s in und if s not in exed and s in xd)
 print('exe objects',len(exe),'of',len(objs['dev']+objs['host']),'| dll extra objects',[o for o in dll if '/xl/' not in o],'| exports',len(ex_))
 old_def=(B/'xl.def').read_text() if (B/'xl.def').exists() else ''
 (B/'xl.def').write_text('LIBRARY xenithium_kernels_xl\nEXPORTS\n'+'\n'.join('  '+s for s in ex_)+'\n')
-def link(name,args):
-    t=time.time(); p=subprocess.run(['icpx']+args,cwd=B,env=env,creationflags=LOW,capture_output=True,text=True,errors='replace')
-    tx=p.stdout+p.stderr; (B/f'link-{name}.log').write_text(tx,encoding='utf8')
-    print('link',name,'rc',p.returncode,round(time.time()-t),'s')
-    if p.returncode: print('\n'.join(l[:300] for l in tx.splitlines() if 'error' in l.lower() or 'unresolved' in l)[:6000]); sys.exit(1)
+def link(name,args,njobs):
+    t=time.time(); rc,tx,n,new=gpucache.link(args,B,env,S/'build-win/gpu-cache',njobs,LOW)
+    (B/f'link-{name}.log').write_text(tx,encoding='utf8')
+    print('link',name,'rc',rc,round(time.time()-t),'s |',f'{new} of {n} GPU images compiled' if n else 'GPU code unchanged, reused',flush=True)
+    if rc: print('\n'.join(l[:300] for l in tx.splitlines() if 'error' in l.lower() or 'unresolved' in l)[:6000]); sys.exit(1)
 sd='-L'+q(W/'sdk/lib')
 bk=['-Xsycl-target-backend=spir64_gen']
 DLL=B/'xenithium_kernels_xl.dll'
@@ -105,8 +106,8 @@ if _p.returncode:
     if need_dll: (B/'xl.def').write_text(old_def)
     print('\n'.join(l[:300] for l in _p.stdout.splitlines() if 'error' in l.lower())[:6000]); sys.exit(1)
 OUT={'server':'bline-server.exe','probe':'bline-probe.exe'}[TARGET]
-jobs=[('exe',[*T.split(),'-fsycl-max-parallel-link-jobs=8',*bk,'-device bmg',*exe,'xl_import.lib','clang_rt_builtins.lib',sd,'-lze_loader','-lws2_32','-lwinmm','-lsecur32','-lwindowscodecs','-lole32','-o',OUT])]
-if need_dll: jobs.append(('dll',['-shared',*T.split(),'-fsycl-max-parallel-link-jobs=6',*bk,'-device bmg -options -doubleGRF',*dll,'-ldnnl',sd,'-lze_loader','-Xlinker','/DEF:xl.def','-Xlinker','/IMPLIB:xenithium_kernels_xl.lib','-o','xenithium_kernels_xl.dll']))
+jobs=[('exe',[*T.split(),*bk,'-device bmg',*exe,'xl_import.lib','clang_rt_builtins.lib',sd,'-lze_loader','-lws2_32','-lwinmm','-lsecur32','-lwindowscodecs','-lole32','-o',OUT],8)]
+if need_dll: jobs.append(('dll',['-shared',*T.split(),*bk,'-device bmg -options -doubleGRF',*dll,'-ldnnl',sd,'-lze_loader','-Xlinker','/DEF:xl.def','-Xlinker','/IMPLIB:xenithium_kernels_xl.lib','-o','xenithium_kernels_xl.dll'],6))
 def go(j):
     try: link(*j); return 0
     except SystemExit: return 1
