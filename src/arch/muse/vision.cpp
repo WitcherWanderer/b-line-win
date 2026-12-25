@@ -577,6 +577,7 @@ struct MuseVisionEncoder::Impl {
   bool cpu_offload = false;
   int threads = 16;
   std::mutex enc_mu;
+  core::GpuTurn turn;
 
   // Host weights (used in CPU offload mode; released after GPU upload in GPU mode)
   struct CpuQ8Mat {
@@ -832,6 +833,7 @@ struct MuseVisionEncoder::Impl {
     const int N = g.n_patches, M = g.n_merged;
     const int H = cfg.hidden, I = cfg.intermediate, Pdim = cfg.patch_dim();
     const int heads = cfg.heads, hd = cfg.head_dim();
+    fab->compute(0).wait();  // what the engine's last pass left running (its thread waits for its turn now)
     ensure_gpu_scratch(N, M);
     sycl::queue &q = *vis_q;
 
@@ -1022,11 +1024,14 @@ MuseVisionEncoder::MuseVisionEncoder(Fabric *fab, const std::string &pack_dir, b
 MuseVisionEncoder::~MuseVisionEncoder() = default;
 const VisionPackConfig &MuseVisionEncoder::config() const { return impl_->cfg; }
 const VisionStats &MuseVisionEncoder::stats() const { return impl_->stats; }
+core::GpuTurn *MuseVisionEncoder::gpu_turn() const { return impl_->cpu_offload ? nullptr : &impl_->turn; }
 
 void MuseVisionEncoder::encode_patches(const float *pv, int gh, int gw, std::vector<uint16_t> &out_bf16, double &encode_ms) {
   std::lock_guard<std::mutex> lk(impl_->enc_mu);
   const auto t0 = std::chrono::steady_clock::now();
   const GridPlan plan = build_grid_plan(impl_->cfg, gh, gw);
+  // On Windows the server stops answering when this runs while the engine decodes, so the two take turns.
+  const core::GpuTurn::Hold turn(gpu_turn(), core::GpuTurn::encoder);
   if (impl_->cpu_offload) impl_->run_cpu(pv, plan, out_bf16);
   else impl_->run_gpu(pv, plan, out_bf16);
   encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

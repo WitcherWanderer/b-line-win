@@ -60,6 +60,7 @@
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/gpu_turn.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/model/kv_spill.hpp"
 
@@ -74,6 +75,8 @@ class StepModel {
   // Whether a prompt id >= vocab() (an image / video row) names the same content for as long as the process lives. Then the
   // prefix cache reuses a prompt past its images; otherwise it stops at the first one (a reused id could be another image).
   virtual bool media_ids_unique() const { return false; }
+  // Set when an image encoder on another thread uses the same card: the engine then holds a turn per loop pass.
+  virtual GpuTurn *gpu_turn() const { return nullptr; }
   virtual int max_rows() const = 0;         // rows per decode step (one per sequence here)
   // Rows a step of `sequences` sequences may carry, <= max_rows(): a model whose largest step shape pays only from some
   // sequence count on keeps the smaller budget below it (the drafts per sequence and the unequal layouts follow it).

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "xenithium/arch/muse/image_rows.hpp"
+#include "xenithium/core/gpu_turn.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/util/video.hpp"
 #include "xenithium/util/image.hpp"
@@ -70,6 +71,7 @@ class MuseVisionEncoder {
 
   const VisionPackConfig &config() const;
   const VisionStats &stats() const;
+  core::GpuTurn *gpu_turn() const;  // null when it runs on the CPU
 
   // Preprocess + encode one RGB image into [n_merged][text_hidden] bf16 (perception_emb_norm applied).
   bool encode_image(const util::Image &img, int64_t max_pixels, std::vector<uint16_t> &out_bf16, int &n_merged,
@@ -97,6 +99,7 @@ class MuseVisionStore {
   int64_t max_pixels() const { return max_pixels_; }
   const VisionPackConfig &config() const { return enc_->config(); }
   const VisionStats &stats() const { return enc_->stats(); }
+  core::GpuTurn *gpu_turn() const { return enc_->gpu_turn(); }
 
   // The image's virtual token IDs [base, base + count) + RAII lease; encoded unless its rows are still held. The ids
   // stand for the image's content while the server runs (image_rows.hpp), so the prefix cache may compare them.

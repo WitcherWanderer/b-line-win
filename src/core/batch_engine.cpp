@@ -2672,6 +2672,7 @@ void BatchEngine::loop() {
       cancels.swap(cancels_);
       drops.swap(drops_);
     }
+    const GpuTurn::Hold turn(m_.gpu_turn(), GpuTurn::engine);  // until the end of this pass
     if (!drops.empty()) {  // c809: another engine overwrites these slots' sequences: their parked state and snapshots go (a busy slot is not touched: the caller only asks while nothing runs)
       for (int s : drops)
         if (!busy(s)) pc_evict(s);

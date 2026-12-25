@@ -3468,6 +3468,7 @@ void EngineModel::snap_free(int id) {
 }
 
 void EngineModel::set_vision_store(MuseVisionStore *store) { impl_->vision_store = store; }
+core::GpuTurn *EngineModel::gpu_turn() const { return impl_->vision_store ? impl_->vision_store->gpu_turn() : nullptr; }
 
 void EngineModel::set_engram_graft(engram_graft::GraftLayer *graft) {
   if (impl_->graft != graft) {

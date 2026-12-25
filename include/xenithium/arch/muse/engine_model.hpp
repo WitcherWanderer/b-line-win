@@ -153,6 +153,7 @@ class EngineModel final : public core::StepModel {
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);
+  core::GpuTurn *gpu_turn() const override;
 
   // Optional clean-room Layer-1 Engram graft runtime (non-owning; nullptr = disabled, zero overhead).
   void set_engram_graft(engram_graft::GraftLayer *graft);
